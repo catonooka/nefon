@@ -270,6 +270,13 @@ private:
     );
     void disarm_lazy_photon();
     void maybe_lazy_refresh_decode();
+    // Re-arm LazyPHOTON over the compressed range of a restored PHOTON leaf
+    // (see prefill_with_prefix_cache).
+    void arm_lazy_photon_from_leaf(const int64_t* tokens, int total_M, const PrefixRingCache::LeafInfo& leaf);
+    // GDN anchor (state right after the exact front) for a restored leaf's span refreshes.
+    // Runs before the leaf restore; leaves the compute stream synchronized.
+    void resolve_photon_anchor(const int64_t* tokens, int comp_start);
+    static constexpr int kMaxFrontRebuild = 4096; // largest exact front re-run for an anchor
 
     // Stationary 30-layer GDN anchor snapshot [30, 32, 128, 128] FP16 (30 MiB static arena) captured after Exact Front Anchor!
     half* d_photon_gdn_anchor_f16_ = nullptr;
@@ -283,6 +290,7 @@ private:
     int                  lazy_triggers_used_   = 0; // bounded on-demand refresh bursts used so far
     std::vector<int64_t> lazy_prompt_tokens_;       // host copy of prompt token IDs (~256 KiB @ 32K)
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
+    std::vector<int>     lazy_exact_tiles_;         // compressed tiles made exact so far (leaf memory)
 
     bool initialized_ = false;
 };
