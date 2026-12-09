@@ -101,12 +101,18 @@ struct EngineRuntimeConfig {
     bool load_photon = false;            // Milestone 4 Post-L2 PHOTON adapter (~80 MiB <= 248 MiB)
     std::string photon_path;             // Path to .hfp adapter file
     bool photon_mode_b = false;          // false = Mode A Skip-KV (high recall); true = Mode B RecGen (8x KV)
-    bool alloc_prefix_ring = true;       // 24 GiB HugePage DRAM Prefix Imprint Ring
+    bool alloc_prefix_ring = true;       // HugePage DRAM Prefix Imprint Ring
+    size_t prefix_ring_gib = 24;         // Configurable PrefixRing size in GiB
     bool alloc_tier2_cold_kv = false;    // 20 GiB HugePage Tier-2 Cold QSA KV spillover
     int vram_kv_cap_override = 0;        // Optional artificial VRAM KV cap (tokens) for Tier-2 spillover testing
     bool strict_hugepages = false;       // Prefer MAP_HUGETLB (2MB HugePages); auto-fallback to THP if unreserved
     int max_prefill_chunk = 1024;
     int photon_threshold = 8192;         // Exact 1x if N <= 4096, PHOTON if N >= 8192
+    // Tokens at the start of a PHOTON prompt kept exact (system prompt, tool schemas).
+    // 512 is what the engine always used: cold prefill costs nothing extra. Raise it to
+    // 2048-10240 when cold turns must see a large <tools> block exactly; a cache-hit
+    // turn does not depend on it.
+    int photon_front_exact = 512;
 };
 
 } // namespace hf
