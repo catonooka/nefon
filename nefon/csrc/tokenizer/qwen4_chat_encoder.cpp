@@ -212,6 +212,19 @@ std::vector<int64_t> Qwen4ChatEncoder::render_tokens(
     return ids;
 }
 
+size_t Qwen4ChatEncoder::system_prefix_len(const int64_t* ids, size_t n) const {
+    const auto hdr = tok_.tokenize_segment("<|im_start|>system\n", true);
+    const auto end = tok_.tokenize_segment("<|im_end|>\n", true);
+    size_t pos = 0;
+    while (pos + hdr.size() <= n && std::equal(hdr.begin(), hdr.end(), ids + pos)) {
+        const int64_t* e = std::find(ids + pos, ids + n, tok_.im_end_id());
+        if (e == ids + n) break;
+        pos = static_cast<size_t>(e - ids) + 1;
+        if (pos < n && end.size() > 1 && ids[pos] == end[1]) ++pos;
+    }
+    return pos;
+}
+
 static std::string infer_schema_type(const nlohmann::json& schema) {
     if (!schema.is_object()) return "";
     if (schema.contains("type")) {
@@ -383,7 +396,7 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     {"type", "function"},
                     {"function", {
                         {"name", fn_name},
-                        {"arguments", args.dump()}
+                        {"arguments", args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}
                     }}
                 });
             }
@@ -396,7 +409,9 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     if (j.is_object() && j.contains("name") && j["name"].is_string()) {
                         std::string fn_name = strip_ws(j["name"].get<std::string>());
                         nlohmann::json args = j.contains("arguments") ? j["arguments"] : nlohmann::json::object();
-                        std::string args_str = args.is_string() ? args.get<std::string>() : args.dump();
+                        std::string args_str = args.is_string()
+                            ? args.get<std::string>()
+                            : args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                         if (!fn_name.empty()) {
                             out_tool_calls.push_back({
                                 {"id", id_prefix + std::to_string(++call_idx)},
