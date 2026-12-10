@@ -156,6 +156,85 @@ inline void apply_tool_choice_to_tools(const ToolChoiceSpec& spec, nlohmann::jso
     }
 }
 
+inline bool parse_allow_parallel_tool_calls(const nlohmann::json& body, bool is_anthropic) {
+    if (!is_anthropic) {
+        if (body.contains("parallel_tool_calls") && body["parallel_tool_calls"].is_boolean()) {
+            return body["parallel_tool_calls"].get<bool>();
+        }
+        return true;
+    }
+    if (body.contains("tool_choice") && body["tool_choice"].is_object()) {
+        const auto& tc = body["tool_choice"];
+        if (tc.contains("disable_parallel_tool_use") && tc["disable_parallel_tool_use"].is_boolean()) {
+            return !tc["disable_parallel_tool_use"].get<bool>();
+        }
+    }
+    return true;
+}
+
+inline void enforce_tool_call_cap(nlohmann::json& tool_calls, bool allow_parallel) {
+    if (!allow_parallel && tool_calls.is_array() && tool_calls.size() > 1) {
+        tool_calls.erase(tool_calls.begin() + 1, tool_calls.end());
+    }
+}
+
+// Compute effective thinking token budget so short max_tokens requests (e.g. 128..384)
+// still force </think> cleanly with enough headroom for an answer or tool call.
+inline int compute_think_budget_limit(bool start_in_think, int cfg_budget, int max_tokens) {
+    if (!start_in_think || cfg_budget < 0 || max_tokens <= 32) return 0;
+    const int answer_reserve = std::min(256, std::max(32, max_tokens / 2));
+    const int cap = max_tokens - answer_reserve;
+    const int raw_limit = (cfg_budget > 0) ? cfg_budget : (max_tokens / 2);
+    return std::max(0, std::min(raw_limit, cap));
+}
+
+// Preserve original JSON key order inside Anthropic assistant tool_use.input objects
+// (nlohmann::json sorts object keys on parse, which would break multi-turn KV prefix identity).
+inline void preserve_anthropic_tool_input_order(const std::string& raw_body, nlohmann::json& o_msgs) {
+    bool has_tool_calls = false;
+    if (o_msgs.is_array()) {
+        for (const auto& m : o_msgs) {
+            if (m.is_object() && m.value("role", "") == "assistant" &&
+                m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].empty()) {
+                has_tool_calls = true;
+                break;
+            }
+        }
+    }
+    if (!has_tool_calls || raw_body.empty()) return;
+    try {
+        auto obody = nlohmann::ordered_json::parse(raw_body);
+        if (!obody.contains("messages") || !obody["messages"].is_array()) return;
+        std::vector<std::string> ordered_inputs;
+        for (const auto& m : obody["messages"]) {
+            if (!m.is_object() || m.value("role", "") != "assistant") continue;
+            if (!m.contains("content") || !m["content"].is_array()) continue;
+            for (const auto& blk : m["content"]) {
+                if (!blk.is_object() || blk.value("type", "") != "tool_use") continue;
+                std::string args_str = "{}";
+                if (blk.contains("input")) {
+                    args_str = blk["input"].is_string()
+                        ? blk["input"].get<std::string>()
+                        : blk["input"].dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
+                }
+                ordered_inputs.push_back(std::move(args_str));
+            }
+        }
+        size_t idx = 0;
+        for (auto& m : o_msgs) {
+            if (!m.is_object() || m.value("role", "") != "assistant") continue;
+            if (!m.contains("tool_calls") || !m["tool_calls"].is_array()) continue;
+            for (auto& tc : m["tool_calls"]) {
+                if (idx >= ordered_inputs.size()) return;
+                if (tc.is_object() && tc.contains("function") && tc["function"].is_object()) {
+                    tc["function"]["arguments"] = ordered_inputs[idx];
+                }
+                ++idx;
+            }
+        }
+    } catch (...) {}
+}
+
 inline nlohmann::json make_models_response(
     const std::string& model_id,
     int engine_context_cap,
@@ -391,10 +470,10 @@ inline nlohmann::json make_openai_usage(size_t prompt_tokens, int completion_tok
 class ToolCallStreamParser {
 public:
     ToolCallStreamParser(const nlohmann::json& tools, std::string id_prefix)
-        : ToolCallStreamParser(tools, std::move(id_prefix), tools.is_array() && !tools.empty()) {}
+        : ToolCallStreamParser(tools, std::move(id_prefix), tools.is_array() && !tools.empty(), 0) {}
 
-    ToolCallStreamParser(const nlohmann::json& tools, std::string id_prefix, bool enabled)
-        : tools_(tools), id_prefix_(std::move(id_prefix)), enabled_(enabled) {}
+    ToolCallStreamParser(const nlohmann::json& tools, std::string id_prefix, bool enabled, int max_tools = 0)
+        : tools_(tools), id_prefix_(std::move(id_prefix)), enabled_(enabled), max_tools_(max_tools) {}
 
     template <typename EmitContentFn, typename EmitToolFn>
     void feed(const std::string& delta, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
@@ -402,10 +481,16 @@ public:
             if (!delta.empty()) on_content(delta);
             return;
         }
+        if (reached_tool_cap()) return;
         static const std::string OPEN = "<tool_call>";
         static const std::string CLOSE = "</tool_call>";
         buf_ += delta;
         while (!buf_.empty()) {
+            if (reached_tool_cap()) {
+                buf_.clear();
+                in_call_ = false;
+                break;
+            }
             if (!in_call_) {
                 size_t pos = buf_.find(OPEN);
                 if (pos != std::string::npos) {
@@ -438,6 +523,7 @@ public:
                 Qwen4ChatEncoder::parse_tool_calls(block, dummy_clean, parsed, tools_, id_prefix_);
                 if (parsed.is_array()) {
                     for (auto& tc : parsed) {
+                        if (reached_tool_cap()) break;
                         tc["index"] = tool_idx_;
                         tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
                         ++tool_idx_;
@@ -450,7 +536,7 @@ public:
 
     template <typename EmitContentFn, typename EmitToolFn>
     void finish(EmitContentFn&& on_content, EmitToolFn&& on_tool) {
-        if (!enabled_ || buf_.empty()) {
+        if (!enabled_ || buf_.empty() || reached_tool_cap()) {
             buf_.clear();
             in_call_ = false;
             return;
@@ -467,6 +553,7 @@ public:
             Qwen4ChatEncoder::parse_tool_calls(block, dummy_clean, parsed, tools_, id_prefix_);
             if (parsed.is_array() && !parsed.empty()) {
                 for (auto& tc : parsed) {
+                    if (reached_tool_cap()) break;
                     tc["index"] = tool_idx_;
                     tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
                     ++tool_idx_;
@@ -481,6 +568,7 @@ public:
     }
 
     bool emitted_any_tool() const { return tool_idx_ > 0; }
+    bool reached_tool_cap() const { return max_tools_ > 0 && tool_idx_ >= max_tools_; }
     bool in_call() const { return in_call_; }
     bool is_buffering() const { return in_call_; }
     bool enabled() const { return enabled_; }
@@ -523,9 +611,51 @@ private:
     nlohmann::json tools_;
     std::string id_prefix_;
     bool enabled_ = true;
+    int max_tools_ = 0;
     std::string buf_;
     bool in_call_ = false;
     int tool_idx_ = 0;
+};
+
+// Bounded rolling window for streaming stop-sequence detection (O(1) memory & time per token).
+struct StreamingStopWindow {
+    std::vector<std::string> stops;
+    size_t max_len = 0;
+    std::string tail;
+
+    explicit StreamingStopWindow(const std::vector<std::string>& stop_list) : stops(stop_list) {
+        for (const auto& s : stops) max_len = std::max(max_len, s.size());
+    }
+
+    bool active() const { return max_len > 0; }
+
+    // Feeds `delta`. Returns true if a stop sequence matched, trimming `out_safe_prefix` to the
+    // part of `delta` preceding the stop sequence (when the match begins within `delta`).
+    bool feed(const std::string& delta, std::string& out_safe_prefix) {
+        if (!active() || delta.empty()) {
+            out_safe_prefix = delta;
+            return false;
+        }
+        const size_t prev_len = tail.size();
+        tail += delta;
+        size_t best = std::string::npos;
+        for (const auto& s : stops) {
+            if (s.empty()) continue;
+            size_t p = tail.find(s);
+            if (p != std::string::npos && (best == std::string::npos || p < best)) best = p;
+        }
+        if (best != std::string::npos) {
+            if (best > prev_len) out_safe_prefix = delta.substr(0, best - prev_len);
+            else out_safe_prefix.clear();
+            tail.clear();
+            return true;
+        }
+        out_safe_prefix = delta;
+        if (tail.size() > max_len) {
+            tail.erase(0, tail.size() - max_len);
+        }
+        return false;
+    }
 };
 
 // Periodic SSE keep-alive tracker during long buffered <tool_call> generation

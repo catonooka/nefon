@@ -464,6 +464,81 @@ void test_stream_parser_hardening() {
     }
 }
 
+void test_parallel_tool_cap_and_helpers() {
+    // 1. OpenAI parallel_tool_calls & Anthropic disable_parallel_tool_use
+    check(parse_allow_parallel_tool_calls(json::object(), false) == true, "OpenAI default parallel_tool_calls=true");
+    check(parse_allow_parallel_tool_calls(json{{"parallel_tool_calls", false}}, false) == false,
+          "OpenAI parallel_tool_calls=false respected");
+    check(parse_allow_parallel_tool_calls(json::object(), true) == true, "Anthropic default parallel_tool_use=true");
+    check(parse_allow_parallel_tool_calls(json{{"tool_choice", {{"type", "auto"}, {"disable_parallel_tool_use", true}}}}, true) == false,
+          "Anthropic disable_parallel_tool_use=true respected");
+
+    // 2. Non-stream cap
+    json tcs = json::array({{{"id", "c1"}}, {{"id", "c2"}}, {{"id", "c3"}}});
+    enforce_tool_call_cap(tcs, false);
+    check(tcs.size() == 1 && tcs[0]["id"] == "c1", "enforce_tool_call_cap trims to 1 call");
+
+    // 3. Streaming parser max_tools=1 cap
+    {
+        ToolCallStreamParser p(sample_tools(), "call_", true, 1);
+        std::string content;
+        json emitted = json::array();
+        std::string two_calls =
+            "<tool_call><function=read_file><parameter=path>/a</parameter></function></tool_call>"
+            "<tool_call><function=read_file><parameter=path>/b</parameter></function></tool_call>";
+        p.feed(two_calls,
+               [&](const std::string& s) { content += s; },
+               [&](const json& tc) { emitted.push_back(tc); });
+        p.finish([&](const std::string& s) { content += s; },
+                 [&](const json& tc) { emitted.push_back(tc); });
+        check(emitted.size() == 1 && p.reached_tool_cap(),
+              "ToolCallStreamParser(max_tools=1) emits exactly 1 call and sets reached_tool_cap()");
+    }
+
+    // 4. ThinkBudget short max_tokens headroom
+    check(compute_think_budget_limit(true, 0, 192) == 96, "ThinkBudget max_tokens=192 -> limit=96 (not disabled!)");
+    check(compute_think_budget_limit(true, 0, 256) == 128, "ThinkBudget max_tokens=256 -> limit=128");
+    check(compute_think_budget_limit(true, 0, 1024) == 512, "ThinkBudget max_tokens=1024 auto -> limit=512");
+    check(compute_think_budget_limit(true, 900, 1024) == 768, "ThinkBudget max_tokens=1024 cfg=900 -> capped at 768");
+    check(compute_think_budget_limit(true, -1, 1024) == 0, "ThinkBudget cfg=-1 disabled");
+    check(compute_think_budget_limit(false, 0, 1024) == 0, "ThinkBudget start_in_think=false disabled");
+
+    // 5. StreamingStopWindow bounded memory & safe prefix preservation
+    {
+        StreamingStopWindow sw({"<END>", "STOP"});
+        std::string safe;
+        check(!sw.feed("hello world ", safe) && safe == "hello world ", "StopWindow passes non-stop chunk");
+        check(!sw.feed("part <EN", safe) && safe == "part <EN", "StopWindow passes partial prefix");
+        check(sw.feed("D> trailing", safe) && safe.empty(), "StopWindow catches cross-chunk <END>");
+        StreamingStopWindow sw2({"STOP"});
+        check(sw2.feed("prefixSTOPsuffix", safe) && safe == "prefix",
+              "StopWindow preserves prefix before in-chunk stop sequence");
+    }
+
+    // 6. preserve_anthropic_tool_input_order keeps exact key order
+    {
+        std::string raw_body = R"({
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "write_file",
+                     "input": {"z_key": 1, "a_key": 2, "m_key": 3}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}
+                ]}
+            ]
+        })";
+        json body = json::parse(raw_body);
+        json o_msgs, tools;
+        convert_anthropic_to_openai(body, o_msgs, tools);
+        preserve_anthropic_tool_input_order(raw_body, o_msgs);
+        std::string args = o_msgs[1]["tool_calls"][0]["function"]["arguments"].get<std::string>();
+        check(args == R"({"z_key":1,"a_key":2,"m_key":3})",
+              "preserve_anthropic_tool_input_order preserves z_key -> a_key -> m_key");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -477,6 +552,7 @@ int main() {
     test_p2_3_anthropic_parity();
     test_p2_4_sse_keep_alive();
     test_stream_parser_hardening();
+    test_parallel_tool_cap_and_helpers();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

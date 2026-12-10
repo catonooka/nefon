@@ -100,9 +100,8 @@ struct ThinkBudget {
     // cfg_budget: >0 fixed token budget, 0 = half of max_tokens, <0 disabled.
     static ThinkBudget make(bool start_in_think, int cfg_budget, int max_tokens, const Qwen4Tokenizer& tok) {
         ThinkBudget b;
-        int limit = cfg_budget > 0 ? cfg_budget : max_tokens / 2;
-        limit = std::min(limit, max_tokens - 256); // always leave room for the answer
-        if (cfg_budget < 0 || limit <= 0 || !start_in_think) return b;
+        const int limit = compute_think_budget_limit(start_in_think, cfg_budget, max_tokens);
+        if (limit <= 0) return b;
         b.in_think = true;
         b.limit = limit;
         b.close_id = tok.think_close_id();
@@ -557,6 +556,8 @@ void OpenAiHttpServer::run() {
             copts.preserve_thinking = (*ctk)["preserve_thinking"].get<bool>();
         }
         nlohmann::json tools = (body.contains("tools") && body["tools"].is_array()) ? body["tools"] : nlohmann::json::array();
+        const bool allow_parallel = parse_allow_parallel_tool_calls(body, /*is_anthropic=*/false);
+        const int max_tools_cap = allow_parallel ? 0 : 1;
 
         std::vector<int64_t> prompt_ids;
         bool start_in_think = true;
@@ -734,6 +735,7 @@ void OpenAiHttpServer::run() {
                 std::string clean_content;
                 nlohmann::json tool_calls;
                 parse_tool_calls_if_enabled(acc_content, clean_content, tool_calls, tools, call_prefix);
+                enforce_tool_call_cap(tool_calls, allow_parallel);
                 if (!tool_calls.empty()) finish_reason = "tool_calls";
 
                 nlohmann::json msg = {{"role", "assistant"}, {"content", clean_content}};
@@ -794,7 +796,7 @@ void OpenAiHttpServer::run() {
                     const auto& tdefs = *sp_tools;
                     const auto& stop_list = *sp_stops;
 
-                    ToolCallStreamParser tc_parser(tdefs, call_prefix);
+                    ToolCallStreamParser tc_parser(tdefs, call_prefix, tdefs.is_array() && !tdefs.empty(), max_tools_cap);
                     auto steady_now_ms = []() -> int64_t {
                         return std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -839,7 +841,7 @@ void OpenAiHttpServer::run() {
                     ThinkSplit splitter(start_in_think);
                     Utf8StreamDecoder utf8;
                     std::string finish_reason = "length";
-                    std::string acc_content_stop;
+                    StreamingStopWindow stop_win(stop_list);
                     int out_tokens = 0;
 
                     // Initial role delta
@@ -897,15 +899,19 @@ void OpenAiHttpServer::run() {
                                 });
                             }
                             if (!dc.empty()) {
-                                if (!stop_list.empty()) {
-                                    acc_content_stop += dc;
-                                    size_t cut = std::string::npos;
-                                    if (has_stop_match(acc_content_stop, stop_list, cut)) {
-                                        finish_reason = "stop";
-                                        return false;
-                                    }
+                                std::string safe_dc = dc;
+                                bool hit_stop = stop_win.active() && stop_win.feed(dc, safe_dc);
+                                if (!safe_dc.empty()) {
+                                    tc_parser.feed(safe_dc, emit_content_delta, emit_tool_delta);
                                 }
-                                tc_parser.feed(dc, emit_content_delta, emit_tool_delta);
+                                if (hit_stop) {
+                                    finish_reason = "stop";
+                                    return false;
+                                }
+                                if (tc_parser.reached_tool_cap()) {
+                                    finish_reason = "tool_calls";
+                                    return false;
+                                }
                             }
                         }
                         return out_tokens < max_tokens;
@@ -1106,6 +1112,8 @@ void OpenAiHttpServer::run() {
 
         nlohmann::json o_msgs, tools;
         ChatEncodeOptions copts = parse_anthropic_think_opts(body);
+        const bool allow_parallel = parse_allow_parallel_tool_calls(body, /*is_anthropic=*/true);
+        const int max_tools_cap = allow_parallel ? 0 : 1;
         std::vector<int64_t> prompt_ids;
         bool start_in_think = false;
         ToolChoiceSpec tool_choice;
@@ -1114,6 +1122,7 @@ void OpenAiHttpServer::run() {
         bool prefill_forced_tool = false;
         try {
             convert_anthropic_to_openai(body, o_msgs, tools);
+            preserve_anthropic_tool_input_order(req.body, o_msgs);
             tool_choice = parse_tool_choice(body, tools, /*is_anthropic=*/true);
             apply_tool_choice_to_tools(tool_choice, tools);
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
@@ -1260,6 +1269,7 @@ void OpenAiHttpServer::run() {
                 std::string clean_content;
                 nlohmann::json tool_calls;
                 parse_tool_calls_if_enabled(acc_content, clean_content, tool_calls, tools, call_prefix);
+                enforce_tool_call_cap(tool_calls, allow_parallel);
 
                 nlohmann::json content_blocks = nlohmann::json::array();
                 if (!acc_reasoning.empty()) {
@@ -1342,7 +1352,7 @@ void OpenAiHttpServer::run() {
                     const auto& tdefs = *sp_tools;
                     const auto& stop_list = *sp_stops;
 
-                    ToolCallStreamParser tc_parser(tdefs, call_prefix);
+                    ToolCallStreamParser tc_parser(tdefs, call_prefix, tdefs.is_array() && !tdefs.empty(), max_tools_cap);
                     auto steady_now_ms = []() -> int64_t {
                         return std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1489,7 +1499,7 @@ void OpenAiHttpServer::run() {
                     }
                     Utf8StreamDecoder utf8;
                     std::string stop_reason = "max_tokens";
-                    std::string acc_content_stop;
+                    StreamingStopWindow stop_win(stop_list);
                     int out_tokens = 0;
 
                     SamplingParams sp{};
@@ -1509,15 +1519,19 @@ void OpenAiHttpServer::run() {
                             auto [dr, dc] = splitter.feed(piece);
                             if (!dr.empty()) emit_think_delta(dr);
                             if (!dc.empty()) {
-                                if (!stop_list.empty()) {
-                                    acc_content_stop += dc;
-                                    size_t cut = std::string::npos;
-                                    if (has_stop_match(acc_content_stop, stop_list, cut)) {
-                                        stop_reason = "stop_sequence";
-                                        return false;
-                                    }
+                                std::string safe_dc = dc;
+                                bool hit_stop = stop_win.active() && stop_win.feed(dc, safe_dc);
+                                if (!safe_dc.empty()) {
+                                    tc_parser.feed(safe_dc, emit_text_delta, emit_tool_block);
                                 }
-                                tc_parser.feed(dc, emit_text_delta, emit_tool_block);
+                                if (hit_stop) {
+                                    stop_reason = "stop_sequence";
+                                    return false;
+                                }
+                                if (tc_parser.reached_tool_cap()) {
+                                    stop_reason = "tool_use";
+                                    return false;
+                                }
                             }
                         }
                         return out_tokens < max_tokens;
