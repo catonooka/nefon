@@ -36,7 +36,8 @@ json tools() {
          "overwrite":{"type":"boolean"},
          "recursive":{"type":"boolean"},
          "limit":{"type":"integer"},
-         "label":{"type":"string"}}}}},
+         "label":{"type":"string"},
+         "meta":{"type":"object"}}}}},
       {"type":"function","function":{"name":"no_schema",
        "parameters":{"type":"object","properties":{}}}}
     ])");
@@ -139,6 +140,53 @@ int main() {
             auto a1 = json::parse(calls[1]["function"]["arguments"].get<std::string>());
             check(a0["content"] == "a </parameter> b </tool_call> c" && a1["content"] == "second",
                   "both parallel calls preserve exact parameter values");
+        }
+    }
+
+    // P1-4: parameter key order is preserved across parse_tool_calls -> encode_segments
+    // so multi-turn KV prefix / in-place session-resume does not break from alphabetical reordering.
+    {
+        // Model emits "path" BEFORE "content" (reverse alphabetical) and nested object keys z -> a
+        std::string raw = call("write_file", {
+            {"path", "/tmp/order.py"},
+            {"content", "print(1)"},
+            {"meta", "{\"z\":1,\"a\":2}"}
+        });
+        std::string clean;
+        json calls;
+        Qwen4ChatEncoder::parse_tool_calls(raw, clean, calls, tools(), "call_");
+        check(calls.size() == 1, "P1-4 parsed 1 tool call");
+        if (calls.size() == 1) {
+            const std::string args_str = calls[0]["function"]["arguments"].get<std::string>();
+            const size_t pos_path = args_str.find("\"path\"");
+            const size_t pos_content = args_str.find("\"content\"");
+            const size_t pos_meta = args_str.find("\"meta\"");
+            const size_t pos_z = args_str.find("\"z\"");
+            const size_t pos_a = args_str.find("\"a\"");
+            check(pos_path != std::string::npos && pos_content != std::string::npos &&
+                  pos_meta != std::string::npos && pos_path < pos_content && pos_content < pos_meta,
+                  "parse_tool_calls preserves emission order: path -> content -> meta");
+            check(pos_z != std::string::npos && pos_a != std::string::npos && pos_z < pos_a,
+                  "parse_tool_calls preserves nested object key order: z -> a");
+
+            // Round-trip back through encode_segments: <parameter=path> must precede <parameter=content>
+            Qwen4Tokenizer dummy_tok;
+            Qwen4ChatEncoder enc(dummy_tok);
+            json msgs = json::array({
+                {{"role", "user"}, {"content", "write it"}},
+                {{"role", "assistant"}, {"content", ""}, {"tool_calls", calls}},
+                {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "ok"}}
+            });
+            ChatEncodeOptions opts;
+            auto segs = enc.encode_segments(msgs, tools(), opts);
+            std::string rendered;
+            for (const auto& sg : segs) rendered += sg.text;
+            const size_t p_path = rendered.find("<parameter=path>");
+            const size_t p_content = rendered.find("<parameter=content>");
+            const size_t p_meta = rendered.find("<parameter=meta>");
+            check(p_path != std::string::npos && p_content != std::string::npos &&
+                  p_meta != std::string::npos && p_path < p_content && p_content < p_meta,
+                  "encode_segments re-emits parameters in exact emission order (path -> content -> meta)");
         }
     }
 

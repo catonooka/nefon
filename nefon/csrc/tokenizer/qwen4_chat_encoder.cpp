@@ -150,24 +150,31 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
             if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
                 for (const auto& tc : m["tool_calls"]) {
                     std::string fn_name;
-                    nlohmann::json args;
+                    nlohmann::json args_raw;
                     if (tc.contains("function") && tc["function"].is_object()) {
                         fn_name = tc["function"].value("name", "");
-                        args = tc["function"].value("arguments", nlohmann::json::object());
+                        args_raw = tc["function"].value("arguments", nlohmann::json::object());
                     } else {
                         fn_name = tc.value("name", "");
-                        args = tc.value("arguments", nlohmann::json::object());
+                        args_raw = tc.value("arguments", nlohmann::json::object());
                     }
-                    if (args.is_string()) {
-                        std::string as = strip_ws(args.get<std::string>());
-                        if (as.empty()) {
-                            args = nlohmann::json::object();
-                        } else {
+                    // Parse arguments with ordered_json so key order matches the model's emission
+                    // order instead of alphabetical sorting, preserving KV prefix cache / session-resume.
+                    nlohmann::ordered_json args = nlohmann::ordered_json::object();
+                    if (args_raw.is_string()) {
+                        std::string as = strip_ws(args_raw.get<std::string>());
+                        if (!as.empty()) {
                             try {
-                                args = nlohmann::json::parse(as);
+                                args = nlohmann::ordered_json::parse(as);
                             } catch (...) {
-                                args = nlohmann::json::object();
+                                args = nlohmann::ordered_json::object();
                             }
+                        }
+                    } else if (args_raw.is_object()) {
+                        try {
+                            args = nlohmann::ordered_json::parse(args_raw.dump());
+                        } catch (...) {
+                            args = nlohmann::ordered_json::object();
                         }
                     }
                     std::string body = "<function=" + fn_name + ">\n";
@@ -299,17 +306,17 @@ static bool boolean_from_text(const std::string& raw, bool& out) {
     return false;
 }
 
-static nlohmann::json decode_tool_param_value(const std::string& raw, const nlohmann::json& prop_schema) {
+static nlohmann::ordered_json decode_tool_param_value(const std::string& raw, const nlohmann::json& prop_schema) {
     const std::string kind = infer_schema_type(prop_schema);
     if (kind == "string") return raw;
     if (kind == "boolean") {
         bool b = false;
-        if (boolean_from_text(raw, b)) return nlohmann::json(b);
+        if (boolean_from_text(raw, b)) return nlohmann::ordered_json(b);
     }
     try {
         // A number typed as a quoted string ("50") is the same drift; read past the quotes.
         const std::string text = (kind == "integer" || kind == "number") ? unquote_json_string(raw) : raw;
-        nlohmann::json val = nlohmann::json::parse(text);
+        nlohmann::ordered_json val = nlohmann::ordered_json::parse(text);
         if (kind == "integer") {
             if (val.is_number_integer()) return val;
             if (val.is_number_float()) {
@@ -318,11 +325,11 @@ static nlohmann::json decode_tool_param_value(const std::string& raw, const nloh
             }
             return raw;
         }
-        if (kind == "number")  return val.is_number() ? val : nlohmann::json(raw);
-        if (kind == "boolean") return val.is_boolean() ? val : nlohmann::json(raw);
-        if (kind == "object")  return val.is_object() ? val : nlohmann::json(raw);
-        if (kind == "array")   return val.is_array() ? val : nlohmann::json(raw);
-        if (kind == "null")    return val.is_null() ? val : nlohmann::json(raw);
+        if (kind == "number")  return val.is_number() ? val : nlohmann::ordered_json(raw);
+        if (kind == "boolean") return val.is_boolean() ? val : nlohmann::ordered_json(raw);
+        if (kind == "object")  return val.is_object() ? val : nlohmann::ordered_json(raw);
+        if (kind == "array")   return val.is_array() ? val : nlohmann::ordered_json(raw);
+        if (kind == "null")    return val.is_null() ? val : nlohmann::ordered_json(raw);
         return val;
     } catch (...) {
         return raw;
@@ -445,7 +452,7 @@ void Qwen4ChatEncoder::parse_tool_calls(
         if (fn_pos != std::string::npos && fn_end != std::string::npos) {
             std::string fn_name = strip_ws(block.substr(fn_pos + 10, fn_end - (fn_pos + 10)));
             nlohmann::json props = find_tool_properties(tools, fn_name);
-            nlohmann::json args = nlohmann::json::object();
+            nlohmann::ordered_json args = nlohmann::ordered_json::object();
             size_t fn_close = block.rfind("</function>");
             if (fn_close != std::string::npos && fn_close <= fn_end) fn_close = std::string::npos;
             std::string body = (fn_close != std::string::npos)
@@ -476,7 +483,7 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     {"type", "function"},
                     {"function", {
                         {"name", fn_name},
-                        {"arguments", args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}
+                        {"arguments", args.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace)}
                     }}
                 });
             }
@@ -485,13 +492,13 @@ void Qwen4ChatEncoder::parse_tool_calls(
             std::string trimmed = strip_ws(block);
             if (!trimmed.empty() && trimmed.front() == '{') {
                 try {
-                    auto j = nlohmann::json::parse(trimmed);
+                    auto j = nlohmann::ordered_json::parse(trimmed);
                     if (j.is_object() && j.contains("name") && j["name"].is_string()) {
                         std::string fn_name = strip_ws(j["name"].get<std::string>());
-                        nlohmann::json args = j.contains("arguments") ? j["arguments"] : nlohmann::json::object();
+                        nlohmann::ordered_json args = j.contains("arguments") ? j["arguments"] : nlohmann::ordered_json::object();
                         std::string args_str = args.is_string()
                             ? args.get<std::string>()
-                            : args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                            : args.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
                         if (!fn_name.empty()) {
                             out_tool_calls.push_back({
                                 {"id", id_prefix + std::to_string(++call_idx)},
