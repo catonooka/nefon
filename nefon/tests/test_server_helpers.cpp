@@ -312,6 +312,64 @@ void test_p2_1_default_max_tokens_cli() {
     }
 }
 
+void test_p2_3_anthropic_parity() {
+    // 1. thinking.budget_tokens
+    {
+        const json b = {{"thinking", {{"type", "enabled"}, {"budget_tokens", 1024}}}};
+        check(resolve_anthropic_think_budget(b, -1) == 1024,
+              "Anthropic thinking.budget_tokens overrides default server think_budget");
+        const json b_adaptive = {{"thinking", {{"type", "adaptive"}}}};
+        check(resolve_anthropic_think_budget(b_adaptive, 512) == 512,
+              "Anthropic thinking without budget_tokens falls back to server default");
+    }
+    // 2. output_config.effort -> ChatEncodeOptions.reasoning_effort + enable_thinking
+    {
+        const json b_max = {{"thinking", {{"type", "adaptive"}}}, {"output_config", {{"effort", "max"}}}};
+        auto opts = parse_anthropic_think_opts(b_max);
+        check(opts.enable_thinking.has_value() && *opts.enable_thinking == true && opts.reasoning_effort == "max",
+              "Anthropic thinking=adaptive + output_config.effort=max maps cleanly");
+        check(Qwen4ChatEncoder::normalize_thinking_controls(opts.enable_thinking, opts.reasoning_effort) == "xhigh",
+              "output_config.effort=max normalizes to Qwen4 xhigh");
+
+        const json b_low = {{"output_config", {{"effort", "LOW"}}}};
+        auto opts_low = parse_anthropic_think_opts(b_low);
+        check(opts_low.enable_thinking.has_value() && *opts_low.enable_thinking == true &&
+              Qwen4ChatEncoder::normalize_thinking_controls(opts_low.enable_thinking, opts_low.reasoning_effort) == "low",
+              "Anthropic output_config.effort=LOW enables thinking at low effort");
+
+        const json b_none = json::object();
+        auto opts_def = parse_anthropic_think_opts(b_none);
+        check(opts_def.enable_thinking.has_value() && *opts_def.enable_thinking == false,
+              "Anthropic default without thinking/effort keeps enable_thinking=false");
+    }
+    // 3. tool_result.is_error preserved
+    {
+        const json req = {
+            {"messages", {{
+                {"role", "user"},
+                {"content", {
+                    {{"type", "tool_result"}, {"tool_use_id", "toolu_1"}, {"is_error", true}, {"content", "FileNotFoundError: /tmp/x"}},
+                    {{"type", "tool_result"}, {"tool_use_id", "toolu_2"}, {"is_error", false}, {"content", "ok"}}
+                }}
+            }}}
+        };
+        json o_msgs, o_tools;
+        convert_anthropic_to_openai(req, o_msgs, o_tools);
+        check(o_msgs.size() == 2, "Anthropic tool_result blocks map to 2 tool messages");
+        check(o_msgs[0]["content"] == "[tool error] FileNotFoundError: /tmp/x",
+              "Anthropic tool_result is_error=true prefixes [tool error]");
+        check(o_msgs[1]["content"] == "ok",
+              "Anthropic tool_result is_error=false keeps content clean");
+    }
+    // 4. seed parsing
+    {
+        check(parse_request_seed(json{{"seed", 42}}, 999) == 42ULL,
+              "Anthropic seed integer is honored");
+        check(parse_request_seed(json::object(), 999) == 999ULL,
+              "Missing seed uses fallback");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -322,6 +380,7 @@ int main() {
     test_p1_3_photon_threshold_cli();
     test_p1_5_models_context_length();
     test_p2_1_default_max_tokens_cli();
+    test_p2_3_anthropic_parity();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

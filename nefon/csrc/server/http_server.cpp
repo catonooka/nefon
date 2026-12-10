@@ -48,159 +48,6 @@ static std::string make_anthropic_msg_id(uint64_t seq) {
 
 // Convert Anthropic Messages API request (`system`, `messages`, `tools`) into OpenAI-style
 // messages + tools consumable by Qwen4ChatEncoder::render_tokens!
-static void convert_anthropic_to_openai(
-    const nlohmann::json& body,
-    nlohmann::json& out_messages,
-    nlohmann::json& out_tools
-) {
-    out_messages = nlohmann::json::array();
-    out_tools    = nlohmann::json::array();
-
-    // 1. Top-level `system` (string OR array of {type:"text", text:...})
-    if (body.contains("system")) {
-        const auto& sys = body["system"];
-        std::string sys_text;
-        if (sys.is_string()) {
-            sys_text = sys.get<std::string>();
-        } else if (sys.is_array()) {
-            for (const auto& blk : sys) {
-                if (blk.is_object() && blk.value("type", "") == "text" && blk.contains("text") && blk["text"].is_string()) {
-                    if (!sys_text.empty()) sys_text += "\n\n";
-                    sys_text += blk["text"].get<std::string>();
-                }
-            }
-        }
-        if (!sys_text.empty()) {
-            out_messages.push_back({{"role", "system"}, {"content", sys_text}});
-        }
-    }
-
-    // 2. `messages` array
-    if (body.contains("messages") && body["messages"].is_array()) {
-        for (const auto& m : body["messages"]) {
-            if (!m.is_object()) continue;
-            const std::string role = m.value("role", "user");
-            if (!m.contains("content")) {
-                out_messages.push_back({{"role", role}, {"content", ""}});
-                continue;
-            }
-            const auto& content = m["content"];
-            if (content.is_string()) {
-                out_messages.push_back({{"role", role}, {"content", content.get<std::string>()}});
-                continue;
-            }
-            if (!content.is_array()) {
-                out_messages.push_back({{"role", role}, {"content", content.dump()}});
-                continue;
-            }
-
-            if (role == "assistant") {
-                std::string text_acc, think_acc;
-                nlohmann::json tcalls = nlohmann::json::array();
-                for (const auto& blk : content) {
-                    if (!blk.is_object()) continue;
-                    const std::string btype = blk.value("type", "");
-                    if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
-                        text_acc += blk["text"].get<std::string>();
-                    } else if (btype == "thinking" && blk.contains("thinking") && blk["thinking"].is_string()) {
-                        think_acc += blk["thinking"].get<std::string>();
-                    } else if (btype == "tool_use") {
-                        const std::string tid   = blk.value("id", "");
-                        const std::string tname = blk.value("name", "");
-                        std::string args_str = "{}";
-                        if (blk.contains("input")) {
-                            args_str = blk["input"].is_string() ? blk["input"].get<std::string>() : blk["input"].dump();
-                        }
-                        tcalls.push_back({
-                            {"id", tid},
-                            {"type", "function"},
-                            {"function", {{"name", tname}, {"arguments", args_str}}}
-                        });
-                    }
-                }
-                nlohmann::json omsg = {{"role", "assistant"}, {"content", text_acc}};
-                if (!think_acc.empty()) omsg["reasoning_content"] = think_acc;
-                if (!tcalls.empty())    omsg["tool_calls"] = tcalls;
-                out_messages.push_back(std::move(omsg));
-            } else {
-                // User message: may contain tool_result blocks and/or text blocks
-                std::string user_text;
-                bool emitted_tool = false;
-                for (const auto& blk : content) {
-                    if (!blk.is_object()) continue;
-                    const std::string btype = blk.value("type", "");
-                    if (btype == "tool_result") {
-                        std::string tr_text;
-                        if (blk.contains("content")) {
-                            const auto& trc = blk["content"];
-                            if (trc.is_string()) {
-                                tr_text = trc.get<std::string>();
-                            } else if (trc.is_array()) {
-                                for (const auto& sb : trc) {
-                                    if (sb.is_object() && sb.value("type", "") == "text" && sb.contains("text") && sb["text"].is_string()) {
-                                        if (!tr_text.empty()) tr_text += "\n";
-                                        tr_text += sb["text"].get<std::string>();
-                                    }
-                                }
-                            } else if (!trc.is_null()) {
-                                tr_text = trc.dump();
-                            }
-                        }
-                        out_messages.push_back({
-                            {"role", "tool"},
-                            {"tool_call_id", blk.value("tool_use_id", "")},
-                            {"content", tr_text}
-                        });
-                        emitted_tool = true;
-                    } else if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
-                        if (!user_text.empty()) user_text += "\n";
-                        user_text += blk["text"].get<std::string>();
-                    }
-                }
-                if (!user_text.empty() || !emitted_tool) {
-                    out_messages.push_back({{"role", "user"}, {"content", user_text}});
-                }
-            }
-        }
-    }
-
-    // 3. `tools` array ({name, description, input_schema} -> OpenAI function tool)
-    if (body.contains("tools") && body["tools"].is_array()) {
-        for (const auto& t : body["tools"]) {
-            if (!t.is_object()) continue;
-            const std::string tname = t.value("name", "");
-            if (tname.empty()) continue;
-            nlohmann::json params = (t.contains("input_schema") && t["input_schema"].is_object())
-                ? t["input_schema"]
-                : nlohmann::json{{"type", "object"}, {"properties", nlohmann::json::object()}};
-            out_tools.push_back({
-                {"type", "function"},
-                {"function", {
-                    {"name", tname},
-                    {"description", t.value("description", "")},
-                    {"parameters", std::move(params)}
-                }}
-            });
-        }
-    }
-}
-
-static ChatEncodeOptions parse_anthropic_think_opts(const nlohmann::json& body) {
-    ChatEncodeOptions copts;
-    copts.add_generation_prompt = true;
-    copts.preserve_thinking = false;
-    if (body.contains("thinking") && body["thinking"].is_object()) {
-        const std::string ttype = body["thinking"].value("type", "disabled");
-        copts.enable_thinking = (ttype != "disabled");
-    } else if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
-        copts.enable_thinking = body["enable_thinking"].get<bool>();
-    } else {
-        // Strict Anthropic Messages API: emit thinking blocks only when explicitly requested
-        copts.enable_thinking = false;
-    }
-    return copts;
-}
-
 static bool has_stop_match(const std::string& text, const std::vector<std::string>& stops, size_t& cut_pos) {
     cut_pos = std::string::npos;
     for (const auto& s : stops) {
@@ -1233,7 +1080,9 @@ void OpenAiHttpServer::run() {
         }
         max_tokens = std::clamp(max_tokens, 1, cfg_.cap_max_tokens);
         const std::string req_model = body.value("model", cfg_.model_id);
-        uint64_t seed = static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const int anthropic_think_budget = resolve_anthropic_think_budget(body, cfg_.think_budget);
+        const uint64_t seed = parse_request_seed(
+            body, static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
 
         std::vector<std::string> stops;
         if (body.contains("stop_sequences") && body["stop_sequences"].is_array()) {
@@ -1309,7 +1158,7 @@ void OpenAiHttpServer::run() {
                 const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
 
-                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -1605,7 +1454,7 @@ void OpenAiHttpServer::run() {
                         queue_ev("content_block_stop", {{"type", "content_block_stop"}, {"index", tidx}});
                     };
 
-                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                    auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
                     ToolCallStreamParser tc_parser(tdefs, call_prefix);
