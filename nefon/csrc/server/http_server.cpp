@@ -640,18 +640,19 @@ void OpenAiHttpServer::apply_visual_override(const std::vector<int64_t>& prompt_
     const int64_t image_pad = tok_.special_token_id("<|image_pad|>");
     const int64_t video_pad = tok_.special_token_id("<|video_pad|>");
     const size_t H = vision_->config().out_hidden_size;
-    std::vector<int64_t> positions;
-    positions.reserve(visual_rows.size() / H + 1);
+    // Count pad tokens to validate the embedding row count. Pads are matched by
+    // TOKEN ID inside the DMA (not by position), so chunked prefill can't desync
+    // them; rows are consumed in order via a persistent cursor.
+    size_t pads = 0;
     for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        if (prompt_ids[i] == image_pad || prompt_ids[i] == video_pad)
-            positions.push_back(static_cast<int64_t>(i));
+        if (prompt_ids[i] == image_pad || prompt_ids[i] == video_pad) ++pads;
     }
-    if (positions.size() * H != visual_rows.size()) {
+    if (pads * H != visual_rows.size()) {
         throw std::runtime_error("visual pad/embedding count mismatch: " +
-                                 std::to_string(positions.size()) + " pads vs " +
+                                 std::to_string(pads) + " pads vs " +
                                  std::to_string(visual_rows.size() / H) + " embedding rows");
     }
-    engine_.set_visual_embedding_override(std::move(positions), visual_rows);
+    engine_.set_visual_embedding_override(image_pad, video_pad, visual_rows);
 }
 
 int64_t OpenAiHttpServer::sample_token_from_logits(

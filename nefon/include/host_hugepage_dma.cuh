@@ -91,12 +91,14 @@ public:
     bool has_disjoint_heads() const { return disjoint_heads_; }
 
     // --- Visual embedding override -----------------------------------------
-    // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE]) at
-    // ABSOLUTE prompt positions (e.g. the <|image_pad|>/<|video_pad|> tokens of
-    // a multimodal request). During the next embedding gather, rows at those
-    // positions replace the embed_tokens table lookup. Call
+    // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE]) for the
+    // <|image_pad|>/<|video_pad|> tokens of a multimodal request. During the next
+    // embedding gather, pad tokens (matched by TOKEN ID, not position) replace the
+    // embed_tokens table lookup with the next ViT row, consumed in order via a
+    // cursor that persists across prefill chunks. Call
     // clear_visual_embedding_override() once the request is done.
-    void set_visual_embedding_override(std::vector<int64_t> positions,
+    void set_visual_embedding_override(int64_t image_pad_id,
+                                       int64_t video_pad_id,
                                        std::vector<float> rows);
     void clear_visual_embedding_override();
     bool has_visual_embedding_override() const { return !visual_override_rows_.empty(); }
@@ -141,9 +143,13 @@ private:
     // Pinned host staging buffers for low-latency DMA bursts
     __nv_bfloat16* h_embed_stage_ = nullptr;
 
-    // Visual embedding override: absolute prompt position -> row index into
-    // visual_override_rows_ (FP32, [N, HIDDEN_SIZE]). Empty = no override.
-    std::unordered_map<int64_t, size_t> visual_override_idx_;
+    // Visual embedding override. Pads are matched by TOKEN ID (not absolute
+    // position) so chunked prefill can't desync them; rows are consumed in order
+    // via visual_override_cursor_ (persists across chunks). Empty rows = no
+    // override.
+    int64_t visual_override_image_pad_id_ = -1;
+    int64_t visual_override_video_pad_id_ = -1;
+    size_t  visual_override_cursor_ = 0;
     std::vector<float> visual_override_rows_;
     int16_t* h_ngram_stage_ = nullptr;
     int32_t* h_ngram_inv_stage_ = nullptr;

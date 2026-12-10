@@ -264,17 +264,19 @@ void f32_row_to_bf16(const float* src, __nv_bfloat16* dst, int n) {
 
 } // namespace
 
-void HostHugePageDma::set_visual_embedding_override(std::vector<int64_t> positions,
+void HostHugePageDma::set_visual_embedding_override(int64_t image_pad_id,
+                                                    int64_t video_pad_id,
                                                     std::vector<float> rows) {
-    visual_override_idx_.clear();
+    visual_override_image_pad_id_ = image_pad_id;
+    visual_override_video_pad_id_ = video_pad_id;
+    visual_override_cursor_ = 0;
     visual_override_rows_ = std::move(rows);
-    for (size_t i = 0; i < positions.size(); ++i) {
-        visual_override_idx_[positions[i]] = i;
-    }
 }
 
 void HostHugePageDma::clear_visual_embedding_override() {
-    visual_override_idx_.clear();
+    visual_override_image_pad_id_ = -1;
+    visual_override_video_pad_id_ = -1;
+    visual_override_cursor_ = 0;
     visual_override_rows_.clear();
 }
 
@@ -295,19 +297,23 @@ int HostHugePageDma::prefetch_tokens_async(
     // 1. Gather BF16 token embeddings from 2 MB HugePages -> pinned stage -> async DMA
     if (fetch_embed && d_embed_dst != nullptr) {
         const __nv_bfloat16* emb_base = embed_table_ptr();
+        const bool has_visual = !visual_override_rows_.empty();
         for (int i = 0; i < seq_len; ++i) {
-            const int64_t abs_pos = static_cast<int64_t>(ctx_len) + i;
-            auto ov = visual_override_idx_.find(abs_pos);
-            if (ov != visual_override_idx_.end() &&
-                ov->second * ModelConfig::HIDDEN_SIZE < visual_override_rows_.size()) {
-                // Visual override: precomputed ViT embedding row (FP32 -> BF16).
+            int64_t tid = history_ids[ctx_len + i];
+            // Visual override: when this token is an image/video pad, replace the
+            // embed_tokens lookup with the next precomputed ViT row (FP32 -> BF16).
+            // Pads are matched by TOKEN ID (not position) so chunked prefill can't
+            // desync them; rows are consumed in order via the persistent cursor.
+            if (has_visual &&
+                (tid == visual_override_image_pad_id_ || tid == visual_override_video_pad_id_) &&
+                visual_override_cursor_ * ModelConfig::HIDDEN_SIZE < visual_override_rows_.size()) {
                 f32_row_to_bf16(visual_override_rows_.data() +
-                                    ov->second * ModelConfig::HIDDEN_SIZE,
+                                    visual_override_cursor_ * ModelConfig::HIDDEN_SIZE,
                                 h_embed_stage_ + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
                                 ModelConfig::HIDDEN_SIZE);
+                ++visual_override_cursor_;
                 continue;
             }
-            int64_t tid = history_ids[ctx_len + i];
             if (tid < 0 || tid >= ModelConfig::VOCAB_SIZE) tid = ModelConfig::PLE_EOS_TOKEN_ID;
             std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
                         emb_base + static_cast<size_t>(tid) * ModelConfig::HIDDEN_SIZE,
@@ -374,21 +380,24 @@ int HostHugePageDma::prefetch_spans_async(
 
     // 1. Gather BF16 embeddings across all spans in contiguous order
     const __nv_bfloat16* emb_base = embed_table_ptr();
+    const bool has_visual = !visual_override_rows_.empty();
     for (int sp = 0; sp < num_spans; ++sp) {
         const int p0 = span_starts[sp];
         if (p0 < 0) throw std::runtime_error("HostHugePageDma: negative span start");
         for (int i = 0; i < span_len; ++i) {
-            const int64_t abs_pos = static_cast<int64_t>(p0) + i;
-            auto ov = visual_override_idx_.find(abs_pos);
-            if (ov != visual_override_idx_.end() &&
-                ov->second * ModelConfig::HIDDEN_SIZE < visual_override_rows_.size()) {
+            int64_t tid = full_tokens[p0 + i];
+            // Visual override: match pads by TOKEN ID (not position) so chunked
+            // prefill can't desync them; consume rows in order via the cursor.
+            if (has_visual &&
+                (tid == visual_override_image_pad_id_ || tid == visual_override_video_pad_id_) &&
+                visual_override_cursor_ * ModelConfig::HIDDEN_SIZE < visual_override_rows_.size()) {
                 f32_row_to_bf16(visual_override_rows_.data() +
-                                    ov->second * ModelConfig::HIDDEN_SIZE,
+                                    visual_override_cursor_ * ModelConfig::HIDDEN_SIZE,
                                 h_embed_stage_ + static_cast<size_t>(sp * span_len + i) * ModelConfig::HIDDEN_SIZE,
                                 ModelConfig::HIDDEN_SIZE);
+                ++visual_override_cursor_;
                 continue;
             }
-            int64_t tid = full_tokens[p0 + i];
             if (tid < 0 || tid >= ModelConfig::VOCAB_SIZE) tid = EOS;
             std::memcpy(h_embed_stage_ + static_cast<size_t>(sp * span_len + i) * ModelConfig::HIDDEN_SIZE,
                         emb_base + static_cast<size_t>(tid) * ModelConfig::HIDDEN_SIZE,

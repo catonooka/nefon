@@ -895,9 +895,10 @@ void HyperFoldEngine::reset_state() {
     ple_dma_in_flight_ = false;
 }
 
-void HyperFoldEngine::set_visual_embedding_override(std::vector<int64_t> positions,
+void HyperFoldEngine::set_visual_embedding_override(int64_t image_pad_id,
+                                                    int64_t video_pad_id,
                                                     std::vector<float> rows) {
-    host_dma_.set_visual_embedding_override(std::move(positions), std::move(rows));
+    host_dma_.set_visual_embedding_override(image_pad_id, video_pad_id, std::move(rows));
 }
 
 void HyperFoldEngine::clear_visual_embedding_override() {

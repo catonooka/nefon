@@ -47,11 +47,15 @@ public:
 
     // --- Multimodal (visual) support ----------------------------------------
     // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE], e.g.
-    // from VisionTower::embed) at ABSOLUTE prompt positions — typically the
-    // <|image_pad|>/<|video_pad|> tokens of a multimodal request. The override
-    // replaces the embed_tokens table lookup during the next embedding gather.
-    // Clear it with clear_visual_embedding_override() once the request is done.
-    void set_visual_embedding_override(std::vector<int64_t> positions,
+    // from VisionTower::embed) for the <|image_pad|>/<|video_pad|> tokens of a
+    // multimodal request. The override replaces the embed_tokens table lookup
+    // during the next embedding gather. Because prefill runs in chunks, pads are
+    // matched by TOKEN ID (not absolute position) and rows are consumed in order
+    // via a cursor that persists across chunks. `image_pad_id`/`video_pad_id`
+    // identify the pad tokens. Clear with clear_visual_embedding_override() once
+    // the request is done.
+    void set_visual_embedding_override(int64_t image_pad_id,
+                                       int64_t video_pad_id,
                                        std::vector<float> rows);
     void clear_visual_embedding_override();
 
