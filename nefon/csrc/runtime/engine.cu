@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "photon_prefix_layout.hpp"
+#include "prefix_ring_cache.cuh"
 #include "session_policy.hpp"
 #if defined(NEFON_USE_HIP)
 #include "hip_uma_guard.hpp"
@@ -1512,6 +1513,9 @@ bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
       if (!should_run_as_guest(sess_len, M, footprint, cfg_.photon_threshold, consecutive_guests_)) {
           consecutive_guests_ = 0;
           return false; // incoming request takes over the session slot
+      }
+
+      const int protect = std::min(footprint, static_cast<int>(session_prompt_.size()));
     const int chunks = (protect + B - 1) / B;
     if (chunks * B > kv_.max_tokens) return false;
 
@@ -1600,22 +1604,21 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     int restored = 0;
     Hash128 cur_hash{};
     PrefixRingCache::LeafInfo leaf{};
-      if (use_prefix_cache && use_ring) {
-          reset_state();
-          Hash128 hit_hash{};
-          int hit_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
-          if (hit_len > 0) {
-              // The leaf's compressed middle needs the front anchor for its span refreshes,
-              // and resolving it has to precede the restore (see resolve_photon_anchor).
-              if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
-                  leaf.comp_end > leaf.comp_start) {
-                  resolve_photon_anchor(tokens, leaf.comp_start);
-              }
-              restored = prefix_ring_.restore_prefix(
-                  hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
-              if (restored > 0) {
-                  cur_hash = hit_hash;
-                  append_recent_tokens(tokens, restored);
+    if (use_prefix_cache && use_ring) {
+        reset_state();
+        if (ring_len > 0) {
+            // The leaf's compressed middle needs the front anchor for its span refreshes,
+            // and resolving it has to precede the restore (see resolve_photon_anchor).
+            if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
+                leaf.comp_end > leaf.comp_start) {
+                resolve_photon_anchor(tokens, leaf.comp_start);
+            }
+            restored = prefix_ring_.restore_prefix(
+                hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
+            if (restored > 0) {
+                cur_hash = hit_hash;
+                append_recent_tokens(tokens, restored);
+            }
         }
     } else if (resume_len > 0) {
         restored = resume_session(tokens, M);

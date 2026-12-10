@@ -46,164 +46,11 @@ static std::string make_anthropic_msg_id(uint64_t seq) {
     return buf;
 }
 
-// Convert Anthropic Messages API request (`system`, `messages`, `tools`) into OpenAI-style
-// messages + tools consumable by Qwen4ChatEncoder::render_tokens!
-static void convert_anthropic_to_openai(
-    const nlohmann::json& body,
-    nlohmann::json& out_messages,
-    nlohmann::json& out_tools
-) {
-    out_messages = nlohmann::json::array();
-    out_tools    = nlohmann::json::array();
+// (convert_anthropic_to_openai and parse_anthropic_think_opts are defined
+//  in server_helpers.hpp and included above.)
 
-    // 1. Top-level `system` (string OR array of {type:"text", text:...})
-    if (body.contains("system")) {
-        const auto& sys = body["system"];
-        std::string sys_text;
-        if (sys.is_string()) {
-            sys_text = sys.get<std::string>();
-        } else if (sys.is_array()) {
-            for (const auto& blk : sys) {
-                if (blk.is_object() && blk.value("type", "") == "text" && blk.contains("text") && blk["text"].is_string()) {
-                    if (!sys_text.empty()) sys_text += "\n\n";
-                    sys_text += blk["text"].get<std::string>();
-                }
-            }
-        }
-        if (!sys_text.empty()) {
-            out_messages.push_back({{"role", "system"}, {"content", sys_text}});
-        }
-    }
+// (parse_anthropic_think_opts is defined in server_helpers.hpp)
 
-    // 2. `messages` array
-    if (body.contains("messages") && body["messages"].is_array()) {
-        for (const auto& m : body["messages"]) {
-            if (!m.is_object()) continue;
-            const std::string role = m.value("role", "user");
-            if (!m.contains("content")) {
-                out_messages.push_back({{"role", role}, {"content", ""}});
-                continue;
-            }
-            const auto& content = m["content"];
-            if (content.is_string()) {
-                out_messages.push_back({{"role", role}, {"content", content.get<std::string>()}});
-                continue;
-            }
-            if (!content.is_array()) {
-                out_messages.push_back({{"role", role}, {"content", content.dump()}});
-                continue;
-            }
-
-            if (role == "assistant") {
-                std::string text_acc, think_acc;
-                nlohmann::json tcalls = nlohmann::json::array();
-                for (const auto& blk : content) {
-                    if (!blk.is_object()) continue;
-                    const std::string btype = blk.value("type", "");
-                    if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
-                        text_acc += blk["text"].get<std::string>();
-                    } else if (btype == "thinking" && blk.contains("thinking") && blk["thinking"].is_string()) {
-                        think_acc += blk["thinking"].get<std::string>();
-                    } else if (btype == "tool_use") {
-                        const std::string tid   = blk.value("id", "");
-                        const std::string tname = blk.value("name", "");
-                        std::string args_str = "{}";
-                        if (blk.contains("input")) {
-                            args_str = blk["input"].is_string() ? blk["input"].get<std::string>() : blk["input"].dump();
-                        }
-                        tcalls.push_back({
-                            {"id", tid},
-                            {"type", "function"},
-                            {"function", {{"name", tname}, {"arguments", args_str}}}
-                        });
-                    }
-                }
-                nlohmann::json omsg = {{"role", "assistant"}, {"content", text_acc}};
-                if (!think_acc.empty()) omsg["reasoning_content"] = think_acc;
-                if (!tcalls.empty())    omsg["tool_calls"] = tcalls;
-                out_messages.push_back(std::move(omsg));
-            } else {
-                // User message: tool_result blocks become separate "tool"
-                // messages; text/image/video blocks are collected into an
-                // OpenAI-style content array (prepare_visuals expands the
-                // visual ones into vision placeholders downstream).
-                nlohmann::json user_blocks = nlohmann::json::array();
-                bool emitted_tool = false;
-                for (const auto& blk : content) {
-                    if (!blk.is_object()) continue;
-                    const std::string btype = blk.value("type", "");
-                    if (btype == "tool_result") {
-                        std::string tr_text;
-                        if (blk.contains("content")) {
-                            const auto& trc = blk["content"];
-                            if (trc.is_string()) {
-                                tr_text = trc.get<std::string>();
-                            } else if (trc.is_array()) {
-                                for (const auto& sb : trc) {
-                                    if (sb.is_object() && sb.value("type", "") == "text" && sb.contains("text") && sb["text"].is_string()) {
-                                        if (!tr_text.empty()) tr_text += "\n";
-                                        tr_text += sb["text"].get<std::string>();
-                                    }
-                                }
-                            } else if (!trc.is_null()) {
-                                tr_text = trc.dump();
-                            }
-                        }
-                        out_messages.push_back({
-                            {"role", "tool"},
-                            {"tool_call_id", blk.value("tool_use_id", "")},
-                            {"content", tr_text}
-                        });
-                        emitted_tool = true;
-                    } else if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
-                        user_blocks.push_back({{"type", "text"}, {"text", blk["text"].get<std::string>()}});
-                    } else if (btype == "image" || btype == "video") {
-                        user_blocks.push_back(blk);  // pass through for prepare_visuals
-                    }
-                }
-                if (!user_blocks.empty() || !emitted_tool) {
-                    out_messages.push_back({{"role", "user"}, {"content", std::move(user_blocks)}});
-                }
-            }
-        }
-    }
-
-    // 3. `tools` array ({name, description, input_schema} -> OpenAI function tool)
-    if (body.contains("tools") && body["tools"].is_array()) {
-        for (const auto& t : body["tools"]) {
-            if (!t.is_object()) continue;
-            const std::string tname = t.value("name", "");
-            if (tname.empty()) continue;
-            nlohmann::json params = (t.contains("input_schema") && t["input_schema"].is_object())
-                ? t["input_schema"]
-                : nlohmann::json{{"type", "object"}, {"properties", nlohmann::json::object()}};
-            out_tools.push_back({
-                {"type", "function"},
-                {"function", {
-                    {"name", tname},
-                    {"description", t.value("description", "")},
-                    {"parameters", std::move(params)}
-                }}
-            });
-        }
-    }
-}
-
-static ChatEncodeOptions parse_anthropic_think_opts(const nlohmann::json& body) {
-    ChatEncodeOptions copts;
-    copts.add_generation_prompt = true;
-    copts.preserve_thinking = false;
-    if (body.contains("thinking") && body["thinking"].is_object()) {
-        const std::string ttype = body["thinking"].value("type", "disabled");
-        copts.enable_thinking = (ttype != "disabled");
-    } else if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
-        copts.enable_thinking = body["enable_thinking"].get<bool>();
-    } else {
-        // Strict Anthropic Messages API: emit thinking blocks only when explicitly requested
-        copts.enable_thinking = false;
-    }
-    return copts;
-}
 
 static bool has_stop_match(const std::string& text, const std::vector<std::string>& stops, size_t& cut_pos) {
     cut_pos = std::string::npos;
@@ -229,95 +76,9 @@ static int json_int_or(const nlohmann::json& obj, const char* key, int def) {
     return def;
 }
 
-// Incremental SSE splitter separating normal assistant text from <tool_call>...</tool_call> blocks
-// so OpenAI-compatible coding agents (e.g. omp) receive streaming delta.content AND delta.tool_calls!
-class ToolCallStreamParser {
-public:
-    ToolCallStreamParser(const nlohmann::json& tools, std::string id_prefix)
-        : tools_(tools), id_prefix_(std::move(id_prefix)) {}
+// (ToolCallStreamParser is defined in server_helpers.hpp, included above.)
 
-    template <typename EmitContentFn, typename EmitToolFn>
-    void feed(const std::string& delta, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
-        static const std::string OPEN = "<tool_call>";
-        static const std::string CLOSE = "</tool_call>";
-        buf_ += delta;
-        while (!buf_.empty()) {
-            if (!in_call_) {
-                size_t pos = buf_.find(OPEN);
-                if (pos != std::string::npos) {
-                    if (pos > 0) on_content(buf_.substr(0, pos));
-                    buf_.erase(0, pos + OPEN.size());
-                    in_call_ = true;
-                    continue;
-                }
-                // Hold back only a trailing suffix that could be a partial "<tool_call>"
-                size_t safe = buf_.size();
-                for (size_t k = std::min(OPEN.size() - 1, buf_.size()); k >= 1; --k) {
-                    if (buf_.compare(buf_.size() - k, k, OPEN, 0, k) == 0) {
-                        safe = buf_.size() - k;
-                        break;
-                    }
-                }
-                if (safe > 0) {
-                    on_content(buf_.substr(0, safe));
-                    buf_.erase(0, safe);
-                }
-                break;
-            } else {
-                size_t pos = buf_.find(CLOSE);
-                if (pos == std::string::npos) break;
-                std::string block = OPEN + buf_.substr(0, pos) + CLOSE;
-                buf_.erase(0, pos + CLOSE.size());
-                in_call_ = false;
-                std::string dummy_clean;
-                nlohmann::json parsed;
-                Qwen4ChatEncoder::parse_tool_calls(block, dummy_clean, parsed, tools_, id_prefix_);
-                if (parsed.is_array()) {
-                    for (auto& tc : parsed) {
-                        tc["index"] = tool_idx_;
-                        tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
-                        ++tool_idx_;
-                        on_tool(tc);
-                    }
-                }
-            }
-        }
-    }
 
-    template <typename EmitContentFn, typename EmitToolFn>
-    void finish(EmitContentFn&& on_content, EmitToolFn&& on_tool) {
-        if (buf_.empty()) return;
-        if (!in_call_) {
-            on_content(buf_);
-        } else {
-            std::string block = "<tool_call>" + buf_ + "</tool_call>";
-            std::string dummy_clean;
-            nlohmann::json parsed;
-            Qwen4ChatEncoder::parse_tool_calls(block, dummy_clean, parsed, tools_, id_prefix_);
-            if (parsed.is_array() && !parsed.empty()) {
-                for (auto& tc : parsed) {
-                    tc["index"] = tool_idx_;
-                    tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
-                    ++tool_idx_;
-                    on_tool(tc);
-                }
-            } else {
-                on_content("<tool_call>" + buf_);
-            }
-        }
-        buf_.clear();
-        in_call_ = false;
-    }
-
-    bool emitted_any_tool() const { return tool_idx_ > 0; }
-
-private:
-    nlohmann::json tools_;
-    std::string id_prefix_;
-    std::string buf_;
-    bool in_call_ = false;
-    int tool_idx_ = 0;
-};
 
 struct BusyGuard {
     std::atomic<bool>& flag;
@@ -474,6 +235,114 @@ OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
 }
 
 bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
+                                       nlohmann::json& out_messages,
+                                       std::vector<float>& out_rows) const {
+    if (!messages.is_array()) return false;
+
+    // Resolve a visual block's fetchable source (mirrors extract_visual_attachments).
+    auto resolve_source = [](const nlohmann::json& part, VisualKind kind) -> std::string {
+        const bool is_image = (kind == VisualKind::Image);
+        const char* obj_key = is_image ? "image_url" : "video_url";
+        if (part.contains(obj_key) && part[obj_key].is_object()) {
+            return part[obj_key].value("url", "");
+        }
+        if (part.contains("source") && part["source"].is_object()) {
+            const auto& src = part["source"];
+            if (src.value("type", "") == "base64" && src.contains("data")) {
+                const std::string mt = is_image ? src.value("media_type", "image/png")
+                                                : src.value("media_type", "video/mp4");
+                return "data:" + mt + ";base64," + src["data"].get<std::string>();
+            }
+            if (src.contains("url")) return src["url"].get<std::string>();
+        }
+        // Anthropic-style list of frame images under "video".
+        if (!is_image && part.contains("video") && part["video"].is_array()) {
+            for (const auto& fr : part["video"]) {
+                if (fr.is_object() && fr.contains("source") && fr["source"].is_object()) {
+                    const auto& src = fr["source"];
+                    if (src.value("type", "") == "base64" && src.contains("data")) {
+                        const std::string mt = src.value("media_type", "image/png");
+                        return "data:" + mt + ";base64," + src["data"].get<std::string>();
+                    }
+                }
+            }
+        }
+        return "";
+    };
+
+    const VideoDecodeOptions dopts;      // defaults: 16 frames, side 448
+    const VisualPreprocessConfig pcfg;   // Qwen4 preprocessor defaults
+    const size_t H = vision_->config().out_hidden_size;
+
+    bool any = false;
+    out_messages = messages;  // deep copy
+    for (auto& m : out_messages) {
+        if (!m.is_object() || !m.contains("content")) continue;
+        auto& content = m["content"];
+        if (!content.is_array()) continue;
+        for (auto& part : content) {
+            if (!part.is_object()) continue;
+            const std::string t = part.value("type", "");
+            VisualKind kind;
+            if (t == "image" || t == "image_url") kind = VisualKind::Image;
+            else if (t == "video" || t == "video_url") kind = VisualKind::Video;
+            else continue;
+
+            const std::string source = resolve_source(part, kind);
+            if (source.empty()) continue;
+            any = true;
+
+            VisualAttachment att;
+            att.kind = kind;
+            att.source = source;
+
+            VideoClip clip;
+            if (kind == VisualKind::Image) {
+                clip.kind = VisualKind::Image;
+                clip.source = source;
+                clip.frames.push_back(load_image(source, dopts, pcfg));
+            } else {
+                clip = decode_video(source, dopts, pcfg);
+            }
+            const auto pp = preprocess_clip(clip, pcfg);
+            const auto plan = plan_visual_tokens(clip, pcfg);
+            auto rows = vision_->embed(pp);
+
+            // Sanity: rows must equal pads * HIDDEN before we splice them in.
+            const int pads = (kind == VisualKind::Image) ? plan.n_image_pads : plan.n_video_pads;
+            if (static_cast<int>(rows.size()) != pads * static_cast<int>(H)) {
+                throw std::runtime_error("vision embedding row/pad count mismatch (" +
+                                         std::to_string(rows.size()) + " vs " +
+                                         std::to_string(pads) + "*" + std::to_string(H) + ")");
+            }
+            out_rows.insert(out_rows.end(), rows.begin(), rows.end());
+
+            // Replace the block with a text block holding the full placeholder.
+            part = {{"type", "text"}, {"text", build_visual_placeholder(att, plan)}};
+        }
+    }
+    return any;
+}
+
+void OpenAiHttpServer::apply_visual_override(const std::vector<int64_t>& prompt_ids,
+                                             const std::vector<float>& visual_rows) const {
+    const int64_t image_pad = tok_.special_token_id("<|image_pad|>");
+    const int64_t video_pad = tok_.special_token_id("<|video_pad|>");
+    const size_t H = vision_->config().out_hidden_size;
+    // Count pad tokens to validate the embedding row count. Pads are matched by
+    // TOKEN ID inside the DMA (not by position), so chunked prefill can't desync
+    // them; rows are consumed in order via a persistent cursor.
+    size_t pads = 0;
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        if (prompt_ids[i] == image_pad || prompt_ids[i] == video_pad) ++pads;
+    }
+    if (pads * H != visual_rows.size()) {
+        throw std::runtime_error("visual pad/embedding count mismatch: " +
+                                 std::to_string(pads) + " pads vs " +
+                                 std::to_string(visual_rows.size() / H) + " embedding rows");
+    }
+    engine_.set_visual_embedding_override(image_pad, video_pad, visual_rows);
+}
 
 int64_t OpenAiHttpServer::sample_token_from_logits(
     const std::vector<float>& logits,
@@ -758,6 +627,17 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                // Multimodal: extract visual attachments and get ViT embedding rows.
+                nlohmann::json render_msgs = body["messages"];
+                std::vector<float> visual_rows;
+                bool has_visuals = false;
+                try {
+                    has_visuals = prepare_visuals(render_msgs, render_msgs, visual_rows);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[Vision] prepare_visuals failed, falling back to text-only: %s\n", e.what());
+                    has_visuals = false;
+                    visual_rows.clear();
+                }
                 // Multimodal: inject ViT embeddings at the pad positions and
                 // bypass the prefix ring — identical token IDs can carry
                 // different visual content, so a restored prefix would hold
@@ -945,6 +825,24 @@ void OpenAiHttpServer::run() {
                     const auto& stop_list = *sp_stops;
 
                     ToolCallStreamParser tc_parser(tdefs, call_prefix, tdefs.is_array() && !tdefs.empty(), max_tools_cap);
+                    // Multimodal: extract visual attachments and get ViT embedding rows.
+                    nlohmann::json render_msgs = body["messages"];
+                    std::vector<float> visual_rows;
+                    bool has_visuals = false;
+                    try {
+                        has_visuals = prepare_visuals(render_msgs, render_msgs, visual_rows);
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "[Vision] prepare_visuals failed, falling back to text-only: %s\n", e.what());
+                        has_visuals = false;
+                        visual_rows.clear();
+                    }
+                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                    auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
+                    ThinkSplit splitter(start_in_think);
+                    Utf8StreamDecoder utf8;
+                    std::string finish_reason = "length";
+                    StreamingStopWindow stop_win(stop_list);
+                    auto t_prefill = std::chrono::steady_clock::now();
                     auto steady_now_ms = []() -> int64_t {
                         return std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1015,6 +913,7 @@ void OpenAiHttpServer::run() {
                             {"choices", {{{"index", 0}, {"delta", {{"tool_calls", nlohmann::json::array({tc})}}}, {"finish_reason", nullptr}}}}
                         });
                     };
+                    // (tc_parser already declared above)
                     if (prefill_forced_tool) {
                         tc_parser.feed(forced_tool_text, emit_content_delta, emit_tool_delta);
                     }
@@ -1337,6 +1236,17 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                // Multimodal: extract visual attachments and get ViT embedding rows.
+                nlohmann::json render_msgs = body["messages"];
+                std::vector<float> visual_rows;
+                bool has_visuals = false;
+                try {
+                    has_visuals = prepare_visuals(render_msgs, render_msgs, visual_rows);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[Vision] prepare_visuals failed, falling back to text-only: %s\n", e.what());
+                    has_visuals = false;
+                    visual_rows.clear();
+                }
                 // Multimodal: inject ViT embeddings at the pad positions and
                 // bypass the prefix ring — identical token IDs can carry
                 // different visual content, so a restored prefix would hold
@@ -1351,6 +1261,14 @@ void OpenAiHttpServer::run() {
                     /*use_prefix_cache=*/!has_visuals,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
                 if (has_visuals) engine_.clear_visual_embedding_override();
+
+                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
+                ThinkSplit splitter(start_in_think);
+                Utf8StreamDecoder utf8;
+                std::string acc_reasoning, acc_content, acc_raw;
+                if (prefill_forced_tool) acc_content = forced_tool_text;
+
                 std::string stop_reason = "max_tokens";
                 int out_tokens = 0;
 
@@ -1522,6 +1440,26 @@ void OpenAiHttpServer::run() {
                     const auto& tdefs = *sp_tools;
                     const auto& stop_list = *sp_stops;
 
+                    // (tc_parser already declared above)
+                    // Multimodal: extract visual attachments and get ViT embedding rows.
+                    nlohmann::json render_msgs = body["messages"];
+                    std::vector<float> visual_rows;
+                    bool has_visuals = false;
+                    try {
+                        has_visuals = prepare_visuals(render_msgs, render_msgs, visual_rows);
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "[Vision] prepare_visuals failed, falling back to text-only: %s\n", e.what());
+                        has_visuals = false;
+                        visual_rows.clear();
+                    }
+                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                    auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
+                    ThinkSplit splitter(start_in_think);
+                    Utf8StreamDecoder utf8;
+                    std::string finish_reason = "length";
+                    std::string stop_reason = "max_tokens";
+                    int out_tokens = 0;
+                    StreamingStopWindow stop_win(stop_list);
                     ToolCallStreamParser tc_parser(tdefs, call_prefix, tdefs.is_array() && !tdefs.empty(), max_tools_cap);
                     auto steady_now_ms = []() -> int64_t {
                         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1670,16 +1608,6 @@ void OpenAiHttpServer::run() {
                         queue_ev("content_block_stop", {{"type", "content_block_stop"}, {"index", tidx}});
                     };
 
-                    auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
-                    auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
-                    ThinkSplit splitter(start_in_think);
-                    if (prefill_forced_tool) {
-                        tc_parser.feed(forced_tool_text, emit_text_delta, emit_tool_block);
-                    }
-                    Utf8StreamDecoder utf8;
-                    std::string stop_reason = "max_tokens";
-                    StreamingStopWindow stop_win(stop_list);
-                    int out_tokens = 0;
 
                     SamplingParams sp{};
                     sp.temperature = temperature;

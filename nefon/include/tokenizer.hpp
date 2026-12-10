@@ -3,6 +3,31 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
+#include <vector>
+#include <unordered_map>
+
+struct pcre2_real_code_8;
+typedef struct pcre2_real_code_8 pcre2_code_8;
+
+namespace hf {
+
+// Returns the byte offset of the first invalid UTF-8 byte sequence in `s`,
+// or `s.size()` if the entire string is valid RFC 3629 UTF-8.
+size_t find_invalid_utf8(std::string_view s);
+
+// Transparent string hash so unordered_map::find accepts std::string_view directly.
+struct TransparentStringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+struct TransparentStringEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
+
 // 100% Pure C++20 Qwen4 BPE Tokenizer (zero Python at runtime).
 // Loads tiktoken.model (248,044 base BPE ranks) + tokenizer_config.json (276 special tokens)
 // and pre-tokenizes with PCRE2 UTF-8/UCP matching tokenization_qwen4.py bit-for-bit.
@@ -35,8 +60,19 @@ public:
     // Returns -1 when the token is not present in tokenizer_config.json.
     int64_t special_token_id(std::string_view name) const;
 
+    bool is_stop_token(int64_t id) const {
+        return id == im_end_id_ || id == eot_id_;
+    }
+
+    // BPE-encode a single pre-tokenized piece (no special-token handling).
+    void bpe_encode_piece(std::string_view piece, std::vector<int64_t>& out) const;
+
+    // Encode ordinary text (no special tokens) into token IDs.
+    void encode_ordinary(std::string_view text, std::vector<int64_t>& out) const;
+
     std::vector<std::string> decoder_;
     std::vector<bool> is_special_;
+    std::unordered_map<std::string, int64_t, TransparentStringHash, TransparentStringEq> encoder_;  // piece -> token ID
 
     // Special tokens sorted longest-first for greedy literal scan when allow_special == true
     std::vector<std::pair<std::string, int32_t>> specials_;

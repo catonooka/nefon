@@ -17,8 +17,8 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 8902;
     std::string model_id = "qwen4-35b-a3b-heretic-exl3-4bpw";
-    int default_max_tokens = 8192;
-    int cap_max_tokens = 65536;
+    int default_max_tokens = 4096;
+    int cap_max_tokens = 32768;
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
     std::string model_dir;        // model weights dir; enables the vision tower
     // Cap on <think> tokens per request, so a turn still ends in an answer or tool call:

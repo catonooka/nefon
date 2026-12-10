@@ -286,6 +286,40 @@ void Qwen4Tokenizer::bpe_encode_piece(std::string_view piece, std::vector<int64_
     }
 }
 
+size_t find_invalid_utf8(std::string_view s) {
+    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char b0 = p[i];
+        if (b0 < 0x80) {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= n || (p[i + 1] & 0xC0) != 0x80) return i;
+            i += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= n) return i;
+            const unsigned char b1 = p[i + 1], b2 = p[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return i;
+            if (b0 == 0xE0 && b1 < 0xA0) return i; // overlong
+            if (b0 == 0xED && b1 >= 0xA0) return i; // UTF-16 surrogate U+D800..U+DFFF
+            i += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= n) return i;
+            const unsigned char b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return i;
+            if (b0 == 0xF0 && b1 < 0x90) return i; // overlong
+            if (b0 == 0xF4 && b1 > 0x8F) return i; // > U+10FFFF
+            i += 4;
+        } else {
+            return i;
+        }
+    }
+    return n;
+}
+
 void Qwen4Tokenizer::encode_ordinary(std::string_view text, std::vector<int64_t>& out) const {
     if (text.empty()) return;
     pcre2_match_data* md = pcre2_match_data_create_from_pattern(regex_, nullptr);
