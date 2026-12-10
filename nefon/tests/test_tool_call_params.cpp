@@ -190,6 +190,50 @@ int main() {
         }
     }
 
+    // P2-2: _reorder_tool_results reorders consecutive tool messages to match
+    // preceding assistant.tool_calls[].id order (matching encoding_qwen4.py).
+    {
+        Qwen4Tokenizer dummy_tok;
+        Qwen4ChatEncoder enc(dummy_tok);
+        ChatEncodeOptions opts;
+        json msgs = json::array({
+            {{"role", "user"}, {"content", "check 3 files"}},
+            {{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({
+                {{"id", "call_A"}, {"type", "function"}, {"function", {{"name", "read"}, {"arguments", "{\"p\":\"a\"}"}}}},
+                {{"id", "call_B"}, {"type", "function"}, {"function", {{"name", "read"}, {"arguments", "{\"p\":\"b\"}"}}}},
+                {{"id", "call_C"}, {"type", "function"}, {"function", {{"name", "read"}, {"arguments", "{\"p\":\"c\"}"}}}}
+            })}},
+            // Async tool executor returned results out of order: C, A, B
+            {{"role", "tool"}, {"tool_call_id", "call_C"}, {"content", "RESULT_C"}},
+            {{"role", "tool"}, {"tool_call_id", "call_A"}, {"content", "RESULT_A"}},
+            {{"role", "tool"}, {"tool_call_id", "call_B"}, {"content", "RESULT_B"}}
+        });
+        auto segs = enc.encode_segments(msgs, tools(), opts);
+        std::string rendered;
+        for (const auto& sg : segs) rendered += sg.text;
+        const size_t pA = rendered.find("RESULT_A");
+        const size_t pB = rendered.find("RESULT_B");
+        const size_t pC = rendered.find("RESULT_C");
+        check(pA != std::string::npos && pB != std::string::npos && pC != std::string::npos &&
+              pA < pB && pB < pC,
+              "P2-2 reorders out-of-order parallel tool results to match tool_calls[].id (A -> B -> C)");
+
+        // Unresolved tool_call_id leaves the run untouched in original order
+        json msgs_unresolved = json::array({
+            {{"role", "user"}, {"content", "check"}},
+            {{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({
+                {{"id", "call_A"}, {"type", "function"}, {"function", {{"name", "read"}, {"arguments", "{}"}}}}
+            })}},
+            {{"role", "tool"}, {"tool_call_id", "call_UNKNOWN"}, {"content", "RES_UNK"}},
+            {{"role", "tool"}, {"tool_call_id", "call_A"}, {"content", "RES_A"}}
+        });
+        auto segs2 = enc.encode_segments(msgs_unresolved, tools(), opts);
+        std::string rendered2;
+        for (const auto& sg : segs2) rendered2 += sg.text;
+        check(rendered2.find("RES_UNK") < rendered2.find("RES_A"),
+              "P2-2 leaves tool result run untouched when any tool_call_id is unresolved");
+    }
+
     std::printf("== tool call params: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

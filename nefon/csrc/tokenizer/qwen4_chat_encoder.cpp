@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace hf {
 
@@ -70,6 +71,84 @@ std::string Qwen4ChatEncoder::normalize_thinking_controls(
     return re.empty() ? "high" : re;
 }
 
+static nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
+    // Faithful port of encoding_qwen4.py::_reorder_tool_results:
+    // Reorder each run of consecutive `tool` messages to match the preceding
+    // assistant's `tool_calls` order by `tool_call_id == tool_calls[].id`.
+    // Runs with missing/unknown ids are left untouched; side-effect free and idempotent.
+    nlohmann::json out = nlohmann::json::array();
+    std::unordered_map<std::string, size_t> id_index;
+
+    auto extract_id = [](const nlohmann::json& obj, const char* primary, const char* fallback) -> std::string {
+        const nlohmann::json* v = nullptr;
+        if (obj.contains(primary) && !obj[primary].is_null()) v = &obj[primary];
+        else if (fallback && obj.contains(fallback) && !obj[fallback].is_null()) v = &obj[fallback];
+        if (!v) return "";
+        if (v->is_string()) return v->get<std::string>();
+        return v->dump();
+    };
+
+    const size_t n = messages.size();
+    size_t i = 0;
+    while (i < n) {
+        const auto& m = messages[i];
+        const std::string role = m.value("role", "");
+        if (role == "assistant") {
+            id_index.clear();
+            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                const auto& tcs = m["tool_calls"];
+                for (size_t pos = 0; pos < tcs.size(); ++pos) {
+                    if (!tcs[pos].is_object()) continue;
+                    std::string cid = extract_id(tcs[pos], "id", "call_id");
+                    if (!cid.empty() && !id_index.count(cid)) {
+                        id_index.emplace(std::move(cid), pos);
+                    }
+                }
+            }
+            out.push_back(m);
+            ++i;
+            continue;
+        }
+        if (role != "tool") {
+            out.push_back(m);
+            ++i;
+            continue;
+        }
+
+        struct RunItem {
+            size_t pos;
+            size_t orig;
+            const nlohmann::json* msg;
+        };
+        std::vector<RunItem> run;
+        bool unresolved = false;
+        size_t off = 0;
+        while (i < n && messages[i].value("role", "") == "tool") {
+            const auto& tm = messages[i];
+            std::string cid = extract_id(tm, "tool_call_id", "id");
+            auto it = cid.empty() ? id_index.end() : id_index.find(cid);
+            if (it == id_index.end()) {
+                unresolved = true;
+                run.push_back({0, off, &tm});
+            } else {
+                run.push_back({it->second, off, &tm});
+            }
+            ++off;
+            ++i;
+        }
+        if (!unresolved) {
+            std::stable_sort(run.begin(), run.end(), [](const RunItem& a, const RunItem& b) {
+                if (a.pos != b.pos) return a.pos < b.pos;
+                return a.orig < b.orig;
+            });
+        }
+        for (const auto& item : run) {
+            out.push_back(*item.msg);
+        }
+    }
+    return out;
+}
+
 std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
     const nlohmann::json& messages,
     const nlohmann::json& tools,
@@ -89,6 +168,8 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
         }
         msgs.push_back(std::move(mc));
     }
+
+    msgs = reorder_tool_results(msgs);
 
     if (!opts.preserve_thinking) {
         int last_user = -1;
