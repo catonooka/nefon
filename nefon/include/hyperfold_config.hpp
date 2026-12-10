@@ -115,7 +115,13 @@ struct EngineRuntimeConfig {
     int prefix_kv_pct = 67;              // % of PrefixRing bytes allocated to KV chunks (67 = 2/3 default, 85 recommended for 200K+ multi-user)
     std::string prefix_spill_dir;        // Optional L3 NVMe cold spillover directory (empty = disabled)
     size_t prefix_spill_gib = 64;        // L3 NVMe disk budget in GiB when prefix_spill_dir is set
-    bool alloc_tier2_cold_kv = false;    // 20 GiB HugePage Tier-2 Cold QSA KV spillover
+    bool alloc_tier2_cold_kv = false;    // HugePage Tier-2 Cold QSA KV spillover
+    int tier2_max_tokens = 0;            // Optional exact Tier-2 cold token capacity (0 => default 20 GiB = ~1.86M tok)
+    int t2_cache_blks = -1;              // Optional CLOCK-1 cache blocks/layer (-1 => env/default 8192)
+    bool t2_idx_int8 = false;            // Opt-in INT8 + FP16-scale VRAM Tier-2 idx_pool (0.317 KiB/tok; enabled by --min-vram or --t2-idx-int8)
+    bool t2_idx_explicit = false;        // True when --t2-idx-int8 or --t2-idx-fp16 was explicitly specified
+    bool min_vram = false;               // Opt-in minimal-VRAM 500K mode (auto-sizes GPU static arena + Tier-2 DRAM + INT8 idx)
+    bool vram_arena_explicit = false;    // True when --vram-arena-mib was explicitly specified
     int vram_kv_cap_override = 0;        // Optional artificial VRAM KV cap (tokens) for Tier-2 spillover testing
     bool strict_hugepages = false;       // Prefer MAP_HUGETLB (2MB HugePages); auto-fallback to THP if unreserved
     int max_prefill_chunk = 1024;

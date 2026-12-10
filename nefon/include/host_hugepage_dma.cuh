@@ -41,7 +41,8 @@ public:
 
     void init(int device_id, int max_batch_tokens, bool strict_hugepages,
               bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib = 24,
-              bool mmap_ngram = false, const std::string& prefix_ring_file = "");
+              bool mmap_ngram = false, const std::string& prefix_ring_file = "",
+              size_t tier2_kv_bytes = (20ULL << 30));
     void release();
 
     struct NgramMmapShardDesc {

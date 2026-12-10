@@ -149,6 +149,9 @@ struct Tier2ColdKvPool {
     static constexpr int LOCAL_RING_TOKENS = 4096;
     static constexpr int LOCAL_RING_MASK   = LOCAL_RING_TOKENS - 1;
     bool      has_vram_idx            = false;
+    bool      has_vram_idx_i8         = false;
+    int8_t*   d_idx_i8                = nullptr; // [10, cold_blks, 128] INT8 quantized VRAM idx_pool (0.3125 KiB/tok!)
+    half*     d_idx_sc                = nullptr; // [10, cold_blks] FP16 per-block max-abs/127 scale (0.0049 KiB/tok!)
     int       cache_blocks_per_layer  = 0;     // e.g., 8192 blocks = 32,768 tok/layer (~325 MiB total)
     int8_t*   d_ring_k                = nullptr; // [10, 4096, 2, 256] (20 MiB VRAM)
     int8_t*   d_ring_v                = nullptr; // [10, 4096, 2, 256] (20 MiB VRAM)
@@ -171,7 +174,10 @@ struct Tier2ColdKvPool {
     bool owns_mapping = false;
     void init_from_mapped_region(void* mapped_host_ptr, size_t bytes, int vram_cap_tokens);
     void init(int vram_cap_tokens, size_t max_host_bytes, bool strict_hugepages = false);
-    void init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_per_layer, bool vram_idx);
+    void init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_per_layer, bool vram_idx,
+                            bool idx_i8 = true, size_t min_kv_reserve_bytes = (768ULL << 20));
+    static size_t estimate_host_bytes_for_tokens(int cold_tokens);
+    static size_t estimate_vram_hot_tier_bytes(int cold_tokens, int cache_blks_per_layer, bool vram_idx, bool idx_i8);
     void reset_cache(cudaStream_t stream);
     void destroy();
     ~Tier2ColdKvPool() { destroy(); }

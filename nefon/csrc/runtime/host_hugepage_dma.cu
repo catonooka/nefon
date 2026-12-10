@@ -115,7 +115,7 @@ HostHugePageDma::~HostHugePageDma() {
 
 void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_hugepages,
                            bool alloc_prefix_ring, bool alloc_tier2_cold_kv, size_t prefix_ring_gib,
-                           bool mmap_ngram, const std::string& prefix_ring_file) {
+                           bool mmap_ngram, const std::string& prefix_ring_file, size_t tier2_kv_bytes) {
     release();
     device_id_ = device_id;
     max_tokens_ = max_batch_tokens;
@@ -146,9 +146,9 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
         }
     }
 
-    // 4. Optional 20 GiB Tier-2 Overflow Cold QSA KV Pool
-    if (alloc_tier2_cold_kv) {
-        tier2_kv_region_ = alloc_hugepage(20ULL << 30, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+    // 4. Optional Tier-2 Overflow Cold QSA KV Pool (default 20 GiB, or exact size for --tier2-max-tokens)
+    if (alloc_tier2_cold_kv && tier2_kv_bytes > 0) {
+        tier2_kv_region_ = alloc_hugepage(tier2_kv_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
     }
 
     // Pinned host staging buffers for low-latency DMA bursts

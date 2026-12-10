@@ -775,6 +775,48 @@ void test_mmap_memory_cli() {
     check(threw, "CLI rejects combining --prefix-ring-file and --prefix-spill-dir");
 }
 
+void test_min_vram_opt_in_cli() {
+    // 1. Default invocation MUST keep min_vram / tier2 / t2_idx_int8 OFF (strictly opt-in!)
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt = parse_serve_cli(3, argv);
+        check(!opt.ecfg.min_vram && !opt.ecfg.alloc_tier2_cold_kv && !opt.ecfg.t2_idx_int8 &&
+                  opt.ecfg.vram_arena_mib == 24256 && opt.ecfg.tier2_max_tokens == 0 &&
+                  opt.ecfg.vram_kv_cap_override == 0 && opt.ecfg.t2_cache_blks == -1,
+              "default CLI leaves minimal-VRAM 500K mode strictly disabled");
+    }
+
+    // 2. Single --min-vram flag activates the optimized 500K preset
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--min-vram"};
+        auto opt = parse_serve_cli(4, argv);
+        check(opt.ecfg.min_vram && opt.ecfg.alloc_tier2_cold_kv && opt.ecfg.t2_idx_int8 &&
+                  opt.ecfg.tier2_max_tokens == 512000 && opt.ecfg.vram_kv_cap_override == 2048 &&
+                  opt.ecfg.t2_cache_blks == 12288,
+              "--min-vram activates opt-in 500K minimal-VRAM preset");
+    }
+
+    // 3. Explicit per-knob overrides beat --min-vram preset defaults
+    {
+        const char* argv[] = {
+            "nefon-serve", "--model", "/tmp/m", "--min-vram",
+            "--t2-idx-fp16", "--t2-cache-blks", "4096", "--tier2-max-tokens", "600000", "--vram-kv-cap", "4096"
+        };
+        auto opt = parse_serve_cli(11, argv);
+        check(opt.ecfg.min_vram && opt.ecfg.alloc_tier2_cold_kv && !opt.ecfg.t2_idx_int8 &&
+                  opt.ecfg.t2_cache_blks == 4096 && opt.ecfg.tier2_max_tokens == 600000 &&
+                  opt.ecfg.vram_kv_cap_override == 4096,
+              "--min-vram respects explicit user overrides (--t2-idx-fp16, --t2-cache-blks, etc.)");
+    }
+    // 4. --ssd-kv-dir / --ssd-kv-gib (3-tier research names) alias upstream's L3 spillover flags
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--ssd-kv-dir", "/tmp/ssd", "--ssd-kv-gib", "32"};
+        auto opt = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(opt.ecfg.prefix_spill_dir == "/tmp/ssd" && opt.ecfg.prefix_spill_gib == 32 && opt.unknown_flags.empty(),
+              "CLI --ssd-kv-dir/--ssd-kv-gib alias --prefix-spill-dir/--prefix-spill-gib");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -794,6 +836,7 @@ int main() {
     test_adaptive_spec_controller();
     test_photon_dsa_and_prefill_cli();
     test_multimodal_cli_and_anthropic_blocks();
+    test_min_vram_opt_in_cli();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

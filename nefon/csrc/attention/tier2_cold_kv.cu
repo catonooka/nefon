@@ -115,29 +115,105 @@ void Tier2ColdKvPool::init(int vram_cap_tokens, size_t max_host_bytes, bool stri
                  cold_max_tokens, vram_token_cap + cold_max_tokens);
 }
 
-void Tier2ColdKvPool::init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_per_layer, bool vram_idx) {
+size_t Tier2ColdKvPool::estimate_host_bytes_for_tokens(int cold_tokens) {
+    if (cold_tokens <= 0) return 20ULL << 30;
+    constexpr size_t PAGE_TOK = QsaPagedKvCache::PAGE_SIZE;
+    constexpr size_t BLK_PAGE = QsaPagedKvCache::BLOCKS_PAGE;
+    const size_t pages = (static_cast<size_t>(cold_tokens) + PAGE_TOK - 1) / PAGE_TOK;
+    const size_t BYTES_PER_PAGE_10L =
+        10ULL * (2ULL * PAGE_TOK * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::HEAD_DIM * sizeof(int8_t) +
+                 2ULL * PAGE_TOK * QsaPagedKvCache::KV_HEADS * QsaPagedKvCache::GROUPS_HEAD * sizeof(half) +
+                 1ULL * BLK_PAGE * QsaPagedKvCache::IDX_DIM * sizeof(half));
+    // Add 8 MiB headroom for init_from_mapped_region's 4 MiB subtraction + 4 KiB alignments + 2 MiB HugePage align
+    return align_up(pages * BYTES_PER_PAGE_10L + (8ULL << 20), 2ULL << 20);
+}
+
+size_t Tier2ColdKvPool::estimate_vram_hot_tier_bytes(int cold_tokens, int cache_blks_per_layer, bool vram_idx, bool idx_i8) {
+    if (cold_tokens <= 0) return 0;
+    constexpr size_t PAGE_TOK = QsaPagedKvCache::PAGE_SIZE;
+    const size_t aligned_toks = ((static_cast<size_t>(cold_tokens) + PAGE_TOK - 1) / PAGE_TOK) * PAGE_TOK;
+    const size_t cold_blks = aligned_toks >> 2;
+    size_t total = 0;
+    if (vram_idx) {
+        if (idx_i8) {
+            total += align_up(10ULL * cold_blks * 128ULL * sizeof(int8_t), 256);
+            total += align_up(10ULL * cold_blks * sizeof(half), 256);
+        } else {
+            total += align_up(10ULL * cold_blks * 128ULL * sizeof(half), 256);
+        }
+    }
+    if (cache_blks_per_layer > 0) {
+        const size_t cblks = static_cast<size_t>(cache_blks_per_layer);
+        const size_t ctoks = cblks * 4ULL;
+        const size_t kv_b  = align_up(10ULL * ctoks * 2ULL * 256ULL * sizeof(int8_t), 256);
+        const size_t sc_b  = align_up(10ULL * ctoks * 2ULL * 8ULL   * sizeof(half),   256);
+        const size_t b2s_b = align_up(10ULL * cold_blks * sizeof(int32_t), 256);
+        const size_t s2b_b = align_up(10ULL * cblks * sizeof(int32_t), 256);
+        const size_t ref_b = align_up(10ULL * cblks * sizeof(uint8_t), 256);
+        const size_t gen_b = align_up(10ULL * cblks * sizeof(uint32_t), 256);
+        const size_t ctl_b = align_up(10ULL * sizeof(int32_t), 256)
+                           + align_up(10ULL * sizeof(uint32_t), 256)
+                           + align_up(MAX_MISS_PER_CALL * sizeof(int32_t), 256) * 2
+                           + 256;
+        const size_t r_kv_b = align_up(10ULL * LOCAL_RING_TOKENS * 2ULL * 256ULL * sizeof(int8_t), 256);
+        const size_t r_sc_b = align_up(10ULL * LOCAL_RING_TOKENS * 2ULL * 8ULL   * sizeof(half),   256);
+        total += kv_b * 2 + sc_b * 2 + r_kv_b * 2 + r_sc_b * 2 + b2s_b + s2b_b + ref_b + gen_b + ctl_b;
+    }
+    return total;
+}
+
+void Tier2ColdKvPool::init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_per_layer, bool vram_idx,
+                                         bool idx_i8, size_t min_kv_reserve_bytes) {
     if (!enabled || cold_max_tokens <= 0) return;
 
     const size_t cold_blks = static_cast<size_t>(cold_max_tokens) >> 2;
     size_t vram_idx_bytes = 0;
     if (vram_idx) {
-        // 10 layers * cold_blks * 128 * sizeof(half) = 0.625 KiB/token
-        vram_idx_bytes = align_up(10ULL * cold_blks * 128ULL * sizeof(half), 256);
-        // Ensure we leave at least ~1.2 GiB in arena for KV + hot cache
-        const size_t avail = arena.remaining();
-        if (avail > vram_idx_bytes + (768ULL << 20)) {
-            d_idx_pool = static_cast<half*>(arena.alloc(vram_idx_bytes, "t2_vram_idx_pool", 256));
-            has_vram_idx = true;
+        if (idx_i8) {
+            const size_t i8_b = align_up(10ULL * cold_blks * 128ULL * sizeof(int8_t), 256);
+            const size_t sc_b = align_up(10ULL * cold_blks * sizeof(half), 256);
+            vram_idx_bytes = i8_b + sc_b;
+            const size_t avail = arena.remaining();
+            if (avail > vram_idx_bytes + min_kv_reserve_bytes) {
+                d_idx_i8 = static_cast<int8_t*>(arena.alloc(i8_b, "t2_vram_idx_i8", 256));
+                d_idx_sc = static_cast<half*>(arena.alloc(sc_b, "t2_vram_idx_sc", 256));
+                has_vram_idx = true;
+                has_vram_idx_i8 = true;
+            } else {
+                const size_t max_idx_budget = (avail > min_kv_reserve_bytes) ? (avail - min_kv_reserve_bytes) : 0;
+                const size_t per_page = 10ULL * QsaPagedKvCache::BLOCKS_PAGE * (128ULL * sizeof(int8_t) + sizeof(half));
+                const size_t max_pages = max_idx_budget / per_page;
+                if (max_pages >= 256) {
+                    cold_max_tokens = static_cast<int>(max_pages * QsaPagedKvCache::PAGE_SIZE);
+                    const size_t adj_blks = static_cast<size_t>(cold_max_tokens) >> 2;
+                    const size_t ai8 = align_up(10ULL * adj_blks * 128ULL * sizeof(int8_t), 256);
+                    const size_t asc = align_up(10ULL * adj_blks * sizeof(half), 256);
+                    vram_idx_bytes = ai8 + asc;
+                    d_idx_i8 = static_cast<int8_t*>(arena.alloc(ai8, "t2_vram_idx_i8", 256));
+                    d_idx_sc = static_cast<half*>(arena.alloc(asc, "t2_vram_idx_sc", 256));
+                    has_vram_idx = true;
+                    has_vram_idx_i8 = true;
+                }
+            }
         } else {
-            // Cap cold_max_tokens so VRAM idx_pool fits comfortably (e.g. 1M cold tokens = 640 MiB)
-            const size_t max_idx_budget = (avail > (1024ULL << 20)) ? (avail - (1024ULL << 20)) : 0;
-            const size_t max_pages = max_idx_budget / (10ULL * QsaPagedKvCache::BLOCKS_PAGE * 128ULL * sizeof(half));
-            if (max_pages >= 256) {
-                cold_max_tokens = static_cast<int>(max_pages * QsaPagedKvCache::PAGE_SIZE);
-                const size_t adj_blks = static_cast<size_t>(cold_max_tokens) >> 2;
-                vram_idx_bytes = align_up(10ULL * adj_blks * 128ULL * sizeof(half), 256);
+            // 10 layers * cold_blks * 128 * sizeof(half) = 0.625 KiB/token
+            vram_idx_bytes = align_up(10ULL * cold_blks * 128ULL * sizeof(half), 256);
+            const size_t avail = arena.remaining();
+            if (avail > vram_idx_bytes + min_kv_reserve_bytes) {
                 d_idx_pool = static_cast<half*>(arena.alloc(vram_idx_bytes, "t2_vram_idx_pool", 256));
                 has_vram_idx = true;
+                has_vram_idx_i8 = false;
+            } else {
+                const size_t max_idx_budget = (avail > min_kv_reserve_bytes) ? (avail - min_kv_reserve_bytes) : 0;
+                const size_t max_pages = max_idx_budget / (10ULL * QsaPagedKvCache::BLOCKS_PAGE * 128ULL * sizeof(half));
+                if (max_pages >= 256) {
+                    cold_max_tokens = static_cast<int>(max_pages * QsaPagedKvCache::PAGE_SIZE);
+                    const size_t adj_blks = static_cast<size_t>(cold_max_tokens) >> 2;
+                    vram_idx_bytes = align_up(10ULL * adj_blks * 128ULL * sizeof(half), 256);
+                    d_idx_pool = static_cast<half*>(arena.alloc(vram_idx_bytes, "t2_vram_idx_pool", 256));
+                    has_vram_idx = true;
+                    has_vram_idx_i8 = false;
+                }
             }
         }
     }
@@ -160,7 +236,8 @@ void Tier2ColdKvPool::init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_p
         const size_t r_kv_b = align_up(10ULL * LOCAL_RING_TOKENS * 2ULL * 256ULL * sizeof(int8_t), 256);
         const size_t r_sc_b = align_up(10ULL * LOCAL_RING_TOKENS * 2ULL * 8ULL   * sizeof(half),   256);
         const size_t need  = kv_b * 2 + sc_b * 2 + r_kv_b * 2 + r_sc_b * 2 + b2s_b + s2b_b + ref_b + gen_b + ctl_b;
-        if (arena.remaining() > need + (256ULL << 20)) {
+        const size_t kv_guard = std::min(min_kv_reserve_bytes, size_t(256ULL << 20));
+        if (arena.remaining() >= need + kv_guard) {
             d_ring_k      = static_cast<int8_t*>(arena.alloc(r_kv_b, "t2_ring_k", 256));
             d_ring_v      = static_cast<int8_t*>(arena.alloc(r_kv_b, "t2_ring_v", 256));
             d_ring_ks     = static_cast<half*>(arena.alloc(r_sc_b, "t2_ring_ks", 256));
@@ -186,7 +263,7 @@ void Tier2ColdKvPool::init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_p
 
     std::fprintf(stderr,
                  "[Tier2 VRAM Hot Tier] vram_idx=%s (%.1f MiB for %d cold tok) | CLOCK-1 cache=%d blks/L (%d tok/L, %.1f MiB VRAM)\n",
-                 has_vram_idx ? "ON" : "OFF",
+                 has_vram_idx ? (has_vram_idx_i8 ? "ON-INT8" : "ON-FP16") : "OFF",
                  double(vram_idx_bytes) / (1024.0 * 1024.0),
                  cold_max_tokens,
                  cache_blocks_per_layer,
@@ -218,7 +295,10 @@ void Tier2ColdKvPool::destroy() {
     d_k_scale = nullptr;
     d_v_scale = nullptr;
     d_idx_pool = nullptr;
+    d_idx_i8 = nullptr;
+    d_idx_sc = nullptr;
     has_vram_idx = false;
+    has_vram_idx_i8 = false;
     cache_blocks_per_layer = 0;
     d_ring_k = nullptr;
     d_ring_v = nullptr;

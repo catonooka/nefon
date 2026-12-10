@@ -1097,14 +1097,66 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     cublasSetStream(cublas_, stream_compute_);
     g_exl3_prefill_cublas = cublas_;
 
+    // Resolve Tier-2 sizing and optional --min-vram auto-arena sizing
+    const size_t tier2_kv_bytes = cfg_.alloc_tier2_cold_kv
+        ? Tier2ColdKvPool::estimate_host_bytes_for_tokens(cfg_.tier2_max_tokens)
+        : 0ULL;
+    int resolved_t2_cache_blks = (cfg_.t2_cache_blks >= 0) ? cfg_.t2_cache_blks : 8192;
+    if (cfg_.t2_cache_blks < 0) {
+        if (const char* cb_env = std::getenv("NEFON_T2_CACHE_BLKS")) {
+            resolved_t2_cache_blks = std::max(0, std::atoi(cb_env));
+        }
+    }
+    const char* opt_env_init = std::getenv("NEFON_TIER2_VRAM_OPT");
+    const bool enable_vram_opt_init = (opt_env_init == nullptr || std::atoi(opt_env_init) != 0);
+    const char* vi_env_init = std::getenv("NEFON_T2_VRAM_IDX");
+    const bool vram_idx_init = (vi_env_init == nullptr || std::atoi(vi_env_init) != 0);
+    bool t2_idx_i8_init = cfg_.t2_idx_int8;
+    if (const char* i8_env = std::getenv("NEFON_T2_IDX_INT8")) {
+        t2_idx_i8_init = (std::atoi(i8_env) != 0);
+    }
+
+    size_t target_arena_bytes = cfg_.vram_arena_mib << 20;
+    const size_t desired_scratch_bytes = (cfg_.max_prefill_chunk > 1024)
+        ? (cfg_.min_vram ? (720ULL << 20) : (768ULL << 20))
+        : (cfg_.min_vram ? (432ULL << 20) : (480ULL << 20));
+    if (cfg_.min_vram && !cfg_.vram_arena_explicit) {
+        // Compute tight minimal VRAM arena: fixed weights/dfly2/photon/state/scratch + Tier-2 hot tier + exact vram_kv_cap!
+        const size_t fixed_weights_bytes = 17636ULL << 20; // Qwen4-35B-A3B EXL3 4bpw (~17,634.95 MiB)
+        const size_t dfly2_bytes   = (cfg_.load_dfly2 && !cfg_.dfly2_path.empty()) ? (117ULL << 20) : 0ULL;
+        const size_t photon_bytes  = (cfg_.load_photon && !cfg_.photon_path.empty()) ? (144ULL << 20) : 0ULL;
+        const size_t state_bytes   = 125ULL << 20;
+        const size_t mtp_bytes     = cfg_.load_mtp ? (450ULL << 20) : 0ULL;
+        const size_t scratch_b     = desired_scratch_bytes;
+        const int est_cold_toks    = cfg_.alloc_tier2_cold_kv
+            ? (cfg_.tier2_max_tokens > 0 ? cfg_.tier2_max_tokens : 1863680)
+            : 0;
+        const size_t t2_hot_bytes  = (cfg_.alloc_tier2_cold_kv && enable_vram_opt_init)
+            ? Tier2ColdKvPool::estimate_vram_hot_tier_bytes(est_cold_toks, resolved_t2_cache_blks, vram_idx_init, t2_idx_i8_init)
+            : 0ULL;
+        const int req_vram_toks    = (cfg_.vram_kv_cap_override > 0) ? cfg_.vram_kv_cap_override : 4096;
+        const size_t req_pages     = (static_cast<size_t>(req_vram_toks) + QsaPagedKvCache::PAGE_SIZE - 1) / QsaPagedKvCache::PAGE_SIZE;
+        const size_t kv_cap_bytes  = req_pages * 2949120ULL + (8ULL << 20); // 2.8125 MiB/page + metadata
+        const size_t pad_bytes     = 16ULL << 20; // alignment + kv_guard safety margin (guarantees CLOCK-1 never skips!)
+        target_arena_bytes = align_up(fixed_weights_bytes + dfly2_bytes + photon_bytes + state_bytes +
+                                      mtp_bytes + scratch_b + t2_hot_bytes + kv_cap_bytes + pad_bytes, 1ULL << 20);
+        std::fprintf(stderr,
+                     "[MinVRAM] Auto-sized StaticGpuArena to %.1f MiB (%.2f GiB) [Tier2Hot=%.1f MiB, VramKV=%zu tok (%.1f MiB)]\n",
+                     double(target_arena_bytes) / (1024.0 * 1024.0),
+                     double(target_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     double(t2_hot_bytes) / (1024.0 * 1024.0),
+                     req_pages * QsaPagedKvCache::PAGE_SIZE,
+                     double(kv_cap_bytes) / (1024.0 * 1024.0));
+    }
+
     // 1. Static Contiguous GPU Arena (zero runtime cudaMalloc after init!)
-    arena_.init(cfg_.device_id, cfg_.vram_arena_mib << 20);
+    arena_.init(cfg_.device_id, target_arena_bytes);
     arena_.enable_l2_persistence((45ULL << 20) / 10); // 4.5 MiB (auto-clamped to device max ~4.12 MiB)
 
     // 2. Host 2 MB HugePages DMA Subsystem (10.07 GiB Engram + 0.95 GiB Embed + optional Prefix Ring/Tier2)
     host_dma_.init(cfg_.device_id, cfg_.max_prefill_chunk, cfg_.strict_hugepages,
                    cfg_.alloc_prefix_ring, cfg_.alloc_tier2_cold_kv, cfg_.prefix_ring_gib,
-                   cfg_.mmap_ngram, cfg_.prefix_ring_file);
+                   cfg_.mmap_ngram, cfg_.prefix_ring_file, tier2_kv_bytes);
     if (cfg_.alloc_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
         prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes(), cfg_.prefix_kv_pct);
         if (!cfg_.prefix_spill_dir.empty()) {
@@ -1150,9 +1202,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         init_mtp_kv_cache(mtp_kv_, arena_, 16384);
     }
 
-    // 5. Allocate Static Compute Scratch & Graph Pool (Arena Partition 5: 480 MiB for MC<=1024, 768 MiB for MC=2048)
+    // 5. Allocate Static Compute Scratch & Graph Pool (Arena Partition 5: 480 MiB for MC<=1024, 768 MiB for MC=2048;
+    //    --min-vram: 432 MiB / 720 MiB so upstream's MC-scaled MoE prefill scratch budget still fits)
     const int MC = cfg_.max_prefill_chunk;
-    scratch_bytes_ = (MC > 1024) ? (768ULL << 20) : (480ULL << 20);
+    scratch_bytes_ = cfg_.min_vram ? desired_scratch_bytes : ((MC > 1024) ? (768ULL << 20) : (480ULL << 20));
     scratch_base_ = arena_.alloc(scratch_bytes_, "compute_scratch_pool", 256);
     ScratchBumpAllocator sb(scratch_base_, scratch_bytes_);
 
@@ -1213,16 +1266,14 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     // 6. Optional Tier-2 Cold KV + Tier-1 VRAM Hot Tier (VRAM Indexer + CLOCK-1 Block Cache)
     if (cfg_.alloc_tier2_cold_kv && host_dma_.tier2_kv_ptr() != nullptr) {
         tier2_kv_.init_from_mapped_region(host_dma_.tier2_kv_ptr(), host_dma_.tier2_kv_bytes(), 0);
-        const char* opt_env = std::getenv("NEFON_TIER2_VRAM_OPT");
-        const bool enable_vram_opt = (opt_env == nullptr || std::atoi(opt_env) != 0);
-        if (enable_vram_opt) {
-            int cache_blks = 8192; // default 32,768 tokens/layer (~359 MiB VRAM -> 95-98% hit!)
-            if (const char* cb_env = std::getenv("NEFON_T2_CACHE_BLKS")) {
-                cache_blks = std::max(0, std::atoi(cb_env));
+        if (enable_vram_opt_init) {
+            size_t min_kv_res = (768ULL << 20);
+            if (cfg_.min_vram || cfg_.vram_kv_cap_override > 0) {
+                const int req_vram_toks = (cfg_.vram_kv_cap_override > 0) ? cfg_.vram_kv_cap_override : 4096;
+                const size_t req_pages = (static_cast<size_t>(req_vram_toks) + QsaPagedKvCache::PAGE_SIZE - 1) / QsaPagedKvCache::PAGE_SIZE;
+                min_kv_res = req_pages * 2949120ULL + (10ULL << 20);
             }
-            const char* vi_env = std::getenv("NEFON_T2_VRAM_IDX");
-            const bool vram_idx = (vi_env == nullptr || std::atoi(vi_env) != 0);
-            tier2_kv_.init_vram_hot_tier(arena_, cache_blks, vram_idx);
+            tier2_kv_.init_vram_hot_tier(arena_, resolved_t2_cache_blks, vram_idx_init, t2_idx_i8_init, min_kv_res);
         }
     }
 
@@ -2364,8 +2415,9 @@ void HyperFoldEngine::probe_refresh_for_question(const int64_t* tokens, int pos,
     const int blk_lo = lazy_comp_start_ / 4;
     const int blk_hi = lazy_comp_end_ / 4;
     const size_t probe_bytes = static_cast<size_t>(blk_hi) * sizeof(float);
-    if (blk_hi <= blk_lo || !photon_.loaded || work_scratch_bytes_ <= (352ULL << 20) ||
-        probe_bytes > work_scratch_bytes_ - (352ULL << 20)) {
+    const size_t aux_off = (work_scratch_bytes_ >= (368ULL << 20)) ? (352ULL << 20) : (work_scratch_bytes_ - (12ULL << 20));
+    if (blk_hi <= blk_lo || !photon_.loaded || work_scratch_bytes_ <= (304ULL << 20) ||
+        probe_bytes > work_scratch_bytes_ - aux_off) {
         return;
     }
 
@@ -2384,7 +2436,7 @@ void HyperFoldEngine::probe_refresh_for_question(const int64_t* tokens, int pos,
     const int saved_kv_len = kv_.seq_len;
 
     uint8_t* ws = static_cast<uint8_t*>(d_work_scratch_);
-    float* d_blk_excess = reinterpret_cast<float*>(ws + (352ULL << 20)); // disjoint from the forward scratch
+    float* d_blk_excess = reinterpret_cast<float*>(ws + aux_off); // disjoint from the forward scratch
     HF_CUDA_CHECK(cudaMemsetAsync(d_blk_excess, 0, probe_bytes, stream_compute_));
     QsaPhotonCoarseHooks probe_hooks{};
     probe_hooks.probe_blk_excess    = d_blk_excess;
@@ -3054,11 +3106,8 @@ void HyperFoldEngine::refresh_compressed_spans_exact(
         }
         s_off += batch_n;
     }
-    // Invalidate Tier-2 CLOCK-1 VRAM hot cache so freshly refreshed exact 1x KV blocks in Tier-2 DRAM
-    // are never shadowed by stale compressed PHOTON blocks cached during the Stage 3a probe!
-    if (tier2_kv_.enabled && tier2_kv_.cache_blocks_per_layer > 0) {
-        tier2_kv_.reset_cache(stream_compute_);
-    }
+    // Note: Stage 3b surgically invalidates each refreshed span's blocks inside launch_qsa_forward
+    // right after writing exact 1x KV to Tier-2 DRAM — keeping ~99% of CLOCK-1 warm for Token #1 of decode!
 }
 
 void HyperFoldEngine::maybe_lazy_refresh_decode() {
@@ -3427,9 +3476,11 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     void*  scratch_l02     = ws + (64ULL << 20);
     void*  scratch_l339    = ws + (32ULL << 20);
     static constexpr int MAX_SIG_TILES = 10240;
-    const bool collect_tile_sigs = (align_unit == 48) && (work_scratch_bytes_ >= (368ULL << 20)) &&
+    const size_t aux_off = (work_scratch_bytes_ >= (368ULL << 20)) ? (352ULL << 20) : (work_scratch_bytes_ - (12ULL << 20));
+    const size_t sig_off = (work_scratch_bytes_ >= (368ULL << 20)) ? (342ULL << 20) : (work_scratch_bytes_ - (24ULL << 20));
+    const bool collect_tile_sigs = (align_unit == 48) && (work_scratch_bytes_ >= (324ULL << 20)) &&
                                    ((N_pre / 48) <= MAX_SIG_TILES);
-    half* d_tile_sigs = collect_tile_sigs ? reinterpret_cast<half*>(ws + (342ULL << 20)) : nullptr;
+    half* d_tile_sigs = collect_tile_sigs ? reinterpret_cast<half*>(ws + sig_off) : nullptr;
 
     int pos = 0;
     while (pos < N_pre) {
@@ -3837,8 +3888,8 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     const int kv_blk_start = eff_start / 4;
     const int kv_blk_end   = (eff_start + N_pre) / 4;
     const size_t probe_bytes = static_cast<size_t>(kv_blk_end) * sizeof(float);
-    const bool probe_fits = (work_scratch_bytes_ > (352ULL << 20)) &&
-                            (probe_bytes <= work_scratch_bytes_ - (352ULL << 20));
+    const bool probe_fits = (work_scratch_bytes_ > (304ULL << 20)) &&
+                            (probe_bytes <= work_scratch_bytes_ - aux_off);
     if (cfg_.photon_mode_b || N_tail < 256 || N_pre < 64 || !probe_fits) {
         return forward_tokens(suffix_tokens + N_pre, N_tail, compute_logits, nullptr);
     }
@@ -4100,7 +4151,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
     const int saved_kv_len = kv_.seq_len; // == eff_start + N_pre + N_tail_pre == total_M - N_probe!
 
     // Stage 3a: Probe final 256 tokens (measuring QSA indexer spikes for last 128 query positions!)
-    float* d_blk_excess = reinterpret_cast<float*>(ws + (352ULL << 20)); // disjoint from [0..340 MiB) forward scratch!
+    float* d_blk_excess = reinterpret_cast<float*>(ws + aux_off); // disjoint from forward scratch!
     HF_CUDA_CHECK(cudaMemsetAsync(d_blk_excess, 0, probe_bytes, stream_compute_));
 
     QsaPhotonCoarseHooks probe_hooks{};
@@ -4147,7 +4198,7 @@ const float* HyperFoldEngine::prefill_photon_post_l2_range(
         if (collect_tile_sigs && n_tiles >= 8) {
             // Tiled cuBLAS FP16 Tensor-Core k-NN cosine similarity [T_ROW, n_tiles] (0.04 ms!)
             constexpr int T_ROW = 256;
-            float* d_sim_mat = reinterpret_cast<float*>(ws + (352ULL << 20)); // up to 256 * 10240 * 4B = 10 MiB
+            float* d_sim_mat = reinterpret_cast<float*>(ws + aux_off); // up to 256 * 10240 * 4B = 10 MiB
             float* d_nov_out = d_sim_mat + static_cast<size_t>(T_ROW) * n_tiles;
             cublasSetStream(cublas_, stream_compute_);
             const float one = 1.0f, zero = 0.0f;

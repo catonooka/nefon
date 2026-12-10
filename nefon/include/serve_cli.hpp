@@ -147,6 +147,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.ecfg.prefix_spill_gib = gib;
         }
         else if (a == "--tier2-kv") opt.ecfg.alloc_tier2_cold_kv = true;
+        else if (a == "--tier2-max-tokens") opt.ecfg.tier2_max_tokens = std::stoi(next());
+        else if (a == "--t2-cache-blks") opt.ecfg.t2_cache_blks = std::stoi(next());
+        else if (a == "--t2-idx-fp16") { opt.ecfg.t2_idx_int8 = false; opt.ecfg.t2_idx_explicit = true; }
+        else if (a == "--t2-idx-int8") { opt.ecfg.t2_idx_int8 = true; opt.ecfg.t2_idx_explicit = true; }
+        else if (a == "--min-vram") opt.ecfg.min_vram = true;
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--dflash2") { opt.ecfg.load_dflash2 = true; opt.ecfg.dflash2_path = next(); }
@@ -227,7 +232,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--no-photon-v4-mask") opt.photon_v4_mask = 0;
         else if (a == "--photon-dsa-debug") opt.photon_dsa_debug = 1;
         else if (a == "--vram-kv-cap") opt.ecfg.vram_kv_cap_override = std::stoi(next());
-        else if (a == "--vram-arena-mib") { opt.ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next())); opt.vram_arena_explicit = true; }
+        else if (a == "--vram-arena-mib") { opt.ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next())); opt.ecfg.vram_arena_explicit = true; }
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
         else if (a == "--default-max-tokens") {
             int dmt = std::stoi(next());
@@ -281,6 +286,15 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else {
             opt.unknown_flags.push_back(a);
         }
+    }
+    // Opt-in --min-vram preset: activates minimal-VRAM 500K context mode (Tier-2 DRAM + INT8 idx + tight arena)
+    // without changing any defaults when --min-vram is NOT passed.
+    if (opt.ecfg.min_vram) {
+        opt.ecfg.alloc_tier2_cold_kv = true;
+        if (!opt.ecfg.t2_idx_explicit) opt.ecfg.t2_idx_int8 = true;
+        if (opt.ecfg.tier2_max_tokens <= 0) opt.ecfg.tier2_max_tokens = 512000;
+        if (opt.ecfg.vram_kv_cap_override <= 0) opt.ecfg.vram_kv_cap_override = 2048;
+        if (opt.ecfg.t2_cache_blks < 0) opt.ecfg.t2_cache_blks = 12288;
     }
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
     if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)

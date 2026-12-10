@@ -225,7 +225,31 @@ void pack_tier2_chunk_to_host(
     }
 
     const int cblk_start = ctok_start >> 2;
-    if (t2.has_vram_idx) {
+    if (t2.has_vram_idx && t2.has_vram_idx_i8 && t2.d_idx_i8 != nullptr && t2.d_idx_sc != nullptr) {
+        const size_t t2_sc_blk_stride = static_cast<size_t>(t2.cold_max_tokens >> 2);
+        std::vector<int8_t> tmp_i8(10ULL * B * 128);
+        std::vector<half>   tmp_sc(10ULL * B);
+        for (int l = 0; l < 10; ++l) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                tmp_i8.data() + static_cast<size_t>(l) * B * 128,
+                t2.d_idx_i8 + l * t2_idx_stride + static_cast<size_t>(cblk_start) * 128,
+                B * 128, cudaMemcpyDeviceToHost, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                tmp_sc.data() + static_cast<size_t>(l) * B,
+                t2.d_idx_sc + l * t2_sc_blk_stride + static_cast<size_t>(cblk_start),
+                B * sizeof(half), cudaMemcpyDeviceToHost, stream));
+        }
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        half* dst_idx = reinterpret_cast<half*>(h_dst + idx_base);
+        for (int l = 0; l < 10; ++l) {
+            for (size_t b = 0; b < B; ++b) {
+                const float sc = __half2float(tmp_sc[static_cast<size_t>(l) * B + b]);
+                const int8_t* src_row = tmp_i8.data() + (static_cast<size_t>(l) * B + b) * 128;
+                half* dst_row = dst_idx + (static_cast<size_t>(l) * B + b) * 128;
+                for (int d = 0; d < 128; ++d) dst_row[d] = __float2half(float(src_row[d]) * sc);
+            }
+        }
+    } else if (t2.has_vram_idx) {
         for (int l = 0; l < 10; ++l) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 h_dst + idx_base + static_cast<size_t>(l) * B * 128 * 2,
@@ -282,7 +306,43 @@ void unpack_host_chunk_to_tier2(
     }
 
     const int cblk_start = ctok_start >> 2;
-    if (t2.has_vram_idx) {
+    if (t2.has_vram_idx && t2.has_vram_idx_i8 && t2.d_idx_i8 != nullptr && t2.d_idx_sc != nullptr) {
+        const size_t t2_sc_blk_stride = static_cast<size_t>(t2.cold_max_tokens >> 2);
+        std::vector<int8_t> tmp_i8(10ULL * B * 128);
+        std::vector<half>   tmp_sc(10ULL * B);
+        const half* src_idx = reinterpret_cast<const half*>(h_src + idx_base);
+        for (int l = 0; l < 10; ++l) {
+            for (size_t b = 0; b < B; ++b) {
+                const half* src_row = src_idx + (static_cast<size_t>(l) * B + b) * 128;
+                float mx = 0.0f;
+                for (int d = 0; d < 128; ++d) {
+                    float a = std::fabs(__half2float(src_row[d]));
+                    if (a > mx) mx = a;
+                }
+                const float sc = (mx > 1e-8f) ? (mx / 127.0f) : 1.0f;
+                const float inv_sc = 1.0f / sc;
+                tmp_sc[static_cast<size_t>(l) * B + b] = __float2half(sc);
+                int8_t* dst_row = tmp_i8.data() + (static_cast<size_t>(l) * B + b) * 128;
+                for (int d = 0; d < 128; ++d) {
+                    float q = std::nearbyint(__half2float(src_row[d]) * inv_sc);
+                    if (q > 127.0f) q = 127.0f;
+                    if (q < -127.0f) q = -127.0f;
+                    dst_row[d] = static_cast<int8_t>(q);
+                }
+            }
+        }
+        for (int l = 0; l < 10; ++l) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                t2.d_idx_i8 + l * t2_idx_stride + static_cast<size_t>(cblk_start) * 128,
+                tmp_i8.data() + static_cast<size_t>(l) * B * 128,
+                B * 128, cudaMemcpyHostToDevice, stream_dma));
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                t2.d_idx_sc + l * t2_sc_blk_stride + static_cast<size_t>(cblk_start),
+                tmp_sc.data() + static_cast<size_t>(l) * B,
+                B * sizeof(half), cudaMemcpyHostToDevice, stream_dma));
+        }
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_dma));
+    } else if (t2.has_vram_idx) {
         for (int l = 0; l < 10; ++l) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 t2.d_idx_pool + l * t2_idx_stride + static_cast<size_t>(cblk_start) * 128,
