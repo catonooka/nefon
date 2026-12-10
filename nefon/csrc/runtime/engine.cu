@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "photon_prefix_layout.hpp"
+#include "session_policy.hpp"
 #if defined(NEFON_USE_HIP)
 #include "hip_uma_guard.hpp"
 #endif
@@ -1478,18 +1479,25 @@ void HyperFoldEngine::remember_session_refinement(bool resumed) {
 }
 
 bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
-    constexpr int GUEST_MAX_TOKENS = 8192; // <= 4 KV chunks = ~90 MiB of host RAM
     constexpr int B = PrefixRingCache::BLOCK_TOKENS;
     if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || !cfg_.session_resume || session_prompt_.empty() ||
         ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
-    if (footprint > GUEST_MAX_TOKENS || M >= cfg_.photon_threshold) return false;
 
-    const int n = std::min<int>(M, static_cast<int>(session_prompt_.size()));
+    const int sess_len = static_cast<int>(session_prompt_.size());
+    const int n = std::min<int>(M, sess_len);
     const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
                                      session_prompt_.begin());
-    if (lcp >= ckpt_sys_.len) return false; // same agent: this request becomes the session
+    if (lcp >= ckpt_sys_.len) {
+        consecutive_guests_ = 0;
+        return false; // same agent: this request continues the session
+    }
 
-    const int protect = std::min(footprint, static_cast<int>(session_prompt_.size()));
+    if (!should_run_as_guest(sess_len, M, footprint, cfg_.photon_threshold, consecutive_guests_)) {
+        consecutive_guests_ = 0;
+        return false; // incoming request takes over the session slot
+    }
+
+    const int protect = std::min(footprint, sess_len);
     const int chunks = (protect + B - 1) / B;
     if (chunks * B > kv_.max_tokens) return false;
 
@@ -1510,8 +1518,9 @@ bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
     stash_.sess_tiles      = std::exchange(sess_tiles_, std::vector<int>{});
     stash_.sess_anchor     = std::exchange(sess_anchor_f16_, std::vector<uint8_t>{});
     guest_ = true;
-    std::fprintf(stderr, "[Session] guest request (%d tokens, shares %d with the session): %d-token session kept\n",
-                 M, lcp, static_cast<int>(stash_.prompt.size()));
+    ++consecutive_guests_;
+    std::fprintf(stderr, "[Session] guest request (%d tokens, shares %d with the session, guest #%d): %d-token session kept\n",
+                 M, lcp, consecutive_guests_, static_cast<int>(stash_.prompt.size()));
     return true;
 }
 

@@ -1,6 +1,7 @@
 // Unit tests for HTTP server helpers (tool-call gating, tool_choice, usage, Anthropic mapping, SSE keep-alive). CPU only.
 
 #include "server_helpers.hpp"
+#include "session_policy.hpp"
 #include "serve_cli.hpp"
 #include "json.hpp"
 
@@ -539,6 +540,29 @@ void test_parallel_tool_cap_and_helpers() {
     }
 }
 
+void test_session_guest_policy() {
+    // T8 scenario: 5000-token active session, 40-token title guest -> MUST protect
+    check(should_run_as_guest(5000, 40, 64, 8192, 0) == true,
+          "guest policy protects 5000-token session against 40-token title helper");
+    // Hermes long session (32K) + 1500-token summarizer -> MUST protect
+    check(should_run_as_guest(32000, 1500, 2500, 8192, 0) == true,
+          "guest policy protects 32K session against 1500-token side request");
+    // Short 341-token session + 709-token Hermes multi-turn -> MUST NOT hold short session hostage
+    check(should_run_as_guest(341, 709, 1500, 8192, 0) == false,
+          "guest policy lets 709-token conversation replace 341-token short session");
+    // 2161-token session + 6840-token new conversation -> MUST take over
+    check(should_run_as_guest(2161, 6840, 7050, 8192, 0) == false,
+          "guest policy lets larger 6840-token conversation replace 2161-token session");
+    // 4000-token session + 2500-token new conversation (> half session) -> MUST take over
+    check(should_run_as_guest(4000, 2500, 3000, 8192, 0) == false,
+          "guest policy lets >=50%-sized new conversation replace old session");
+    // 3 consecutive unrelated guests -> 4th takes over stale session
+    check(should_run_as_guest(10000, 500, 1000, 8192, 2) == true,
+          "guest policy protects up to 3rd consecutive guest");
+    check(should_run_as_guest(10000, 500, 1000, 8192, 3) == false,
+          "guest policy yields stale session after 3 consecutive unrelated guests");
+}
+
 } // namespace
 
 int main() {
@@ -553,6 +577,7 @@ int main() {
     test_p2_4_sse_keep_alive();
     test_stream_parser_hardening();
     test_parallel_tool_cap_and_helpers();
+    test_session_guest_policy();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

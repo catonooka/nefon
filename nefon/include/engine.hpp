@@ -408,6 +408,7 @@ private:
     };
     SessionStash stash_;
     bool guest_ = false;
+    int consecutive_guests_ = 0;
     std::function<bool()> cancel_;
     void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
