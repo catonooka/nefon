@@ -328,17 +328,62 @@ void sampler_sum_check_s2_kernel(
     }
 }
 
-// Device helper: exact top-k + top-p + renormalize in Smem over C <= 4096 candidates (ZERO WAR race!)
+// Device helper: canonical ascending sort of (s_id, s_p) in Smem via CTA-parallel bitonic sort
+// so top-k/top-p renormalization and categorical CDF sampling are 100% immune to atomicAdd race order!
+__device__ __forceinline__ void smem_sort_by_id_asc(
+    float* s_p,
+    int32_t* s_id,
+    int C,
+    int tid
+) {
+    if (C <= 1) return;
+    int N2 = 1;
+    while (N2 < C && N2 < SAMPLER_MAX_CAND) N2 <<= 1;
+    if (N2 > SAMPLER_MAX_CAND) N2 = SAMPLER_MAX_CAND;
+    for (int i = tid; i < N2; i += 256) {
+        if (i >= C || s_p[i] <= 0.0f) {
+            s_id[i] = 0x7FFFFFFF;
+            s_p[i]  = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= N2; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < N2; i += 256) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool asc = ((i & k) == 0);
+                    const int32_t id_a = s_id[i];
+                    const int32_t id_b = s_id[ixj];
+                    if (asc ? (id_a > id_b) : (id_a < id_b)) {
+                        s_id[i]   = id_b;
+                        s_id[ixj] = id_a;
+                        const float tmp = s_p[i];
+                        s_p[i]   = s_p[ixj];
+                        s_p[ixj] = tmp;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Device helper: exact top-k + top-p + renormalize in Smem over C <= 4096 candidates (ZERO WAR race, deterministic!)
 __device__ __forceinline__ void smem_topk_topp_renorm(
     float* s_p,
+    int32_t* s_id,
     int C,
     float max_p,
     float top_p,
     int top_k,
     int tid
 ) {
+    smem_sort_by_id_asc(s_p, s_id, C, tid);
     __shared__ uint32_t s_cnt;
     __shared__ float    s_mass;
+    __shared__ float    s_wsum[8];
     float thresh = 0.0f;
 
     if (top_k > 0 && top_k < C) {
@@ -367,8 +412,6 @@ __device__ __forceinline__ void smem_topk_topp_renorm(
         float lo = thresh, hi = max_p;
         for (int it = 0; it < 26; ++it) {
             const float mid = 0.5f * (lo + hi);
-            if (tid == 0) s_mass = 0.0f;
-            __syncthreads();
             float m = 0.0f;
             for (int i = tid; i < C; i += 256) {
                 const float p = s_p[i];
@@ -376,18 +419,21 @@ __device__ __forceinline__ void smem_topk_topp_renorm(
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) m += __shfl_down_sync(0xFFFFFFFFu, m, off);
-            if ((tid & 31) == 0) atomicAdd(&s_mass, m);
+            if ((tid & 31) == 0) s_wsum[tid >> 5] = m;
+            __syncthreads();
+            if (tid == 0) {
+                s_mass = (s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3])
+                       + (s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]);
+            }
             __syncthreads();
             const float tot_m = s_mass;
-            __syncthreads(); // Prevents WAR race before next iter sets s_mass = 0!
+            __syncthreads();
             if (tot_m >= top_p) lo = mid;
             else hi = mid;
         }
         thresh = fmaxf(thresh, lo);
     }
 
-    if (tid == 0) s_mass = 0.0f;
-    __syncthreads();
     float keep_sum = 0.0f;
     for (int i = tid; i < C; i += 256) {
         float p = s_p[i];
@@ -399,7 +445,12 @@ __device__ __forceinline__ void smem_topk_topp_renorm(
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) keep_sum += __shfl_down_sync(0xFFFFFFFFu, keep_sum, off);
-    if ((tid & 31) == 0) atomicAdd(&s_mass, keep_sum);
+    if ((tid & 31) == 0) s_wsum[tid >> 5] = keep_sum;
+    __syncthreads();
+    if (tid == 0) {
+        s_mass = (s_wsum[0] + s_wsum[1]) + (s_wsum[2] + s_wsum[3])
+               + (s_wsum[4] + s_wsum[5]) + (s_wsum[6] + s_wsum[7]);
+    }
     __syncthreads();
 
     const float inv = (s_mass > 0.0f) ? (1.0f / s_mass) : 0.0f;
@@ -407,14 +458,15 @@ __device__ __forceinline__ void smem_topk_topp_renorm(
     __syncthreads();
 }
 
-// Device helper: exact categorical sample from s_p[0..C-1] in Smem (256 stripes, ~0.3 us!)
+// Device helper: exact deterministic categorical sample from s_p[0..C-1] in Smem (256 stripes!)
 __device__ __forceinline__ int32_t smem_categorical_sample(
-    const float* s_p,
-    const int32_t* s_id,
+    float* s_p,
+    int32_t* s_id,
     int C,
     float u_01,
     int tid
 ) {
+    smem_sort_by_id_asc(s_p, s_id, C, tid);
     __shared__ float s_stripe[256];
     __shared__ int   s_chosen_stripe;
     __shared__ float s_rem_u;
@@ -499,7 +551,7 @@ void sampler_single_sparse_or_fallback_kernel(
         }
         __syncthreads();
 
-        smem_topk_topp_renorm(s_p, C, inv_z, top_p, top_k, tid);
+        smem_topk_topp_renorm(s_p, s_id, C, inv_z, top_p, top_k, tid);
         const float u = philox_uniform01(seed, step_counter, 0x100u);
         const int32_t tok = smem_categorical_sample(s_p, s_id, C, u, tid);
         if (tid == 0) *out_token = static_cast<int64_t>(tok);
@@ -626,7 +678,7 @@ void sampler_batch_sparse_truncate_kernel(
     }
     __syncthreads();
 
-    smem_topk_topp_renorm(s_p, C, inv_z, top_p, top_k, tid);
+    smem_topk_topp_renorm(s_p, s_id, C, inv_z, top_p, top_k, tid);
 
     // Compact only surviving p > 0 tokens back to L2-resident cand buffers!
     __shared__ uint32_t s_out_cnt;

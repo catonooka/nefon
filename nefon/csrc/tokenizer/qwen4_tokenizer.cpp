@@ -92,7 +92,7 @@ void Qwen4Tokenizer::load(const std::string& model_dir) {
     if (!regex_) {
         throw std::runtime_error("Qwen4Tokenizer: PCRE2 compile failed at offset " + std::to_string(erroff));
     }
-    pcre2_jit_compile(regex_, PCRE2_JIT_COMPLETE);
+    regex_jit_ = (pcre2_jit_compile(regex_, PCRE2_JIT_COMPLETE) == 0);
 
     // 2. Load tiktoken.model (248,044 base BPE ranks)
     std::string tk_path = model_dir + "/tiktoken.model";
@@ -163,8 +163,8 @@ void Qwen4Tokenizer::load(const std::string& model_dir) {
 void Qwen4Tokenizer::bpe_encode_piece(std::string_view piece, std::vector<int64_t>& out) const {
     if (piece.empty()) return;
 
-    // Fast path: whole piece already in vocab!
-    auto full_it = encoder_.find(std::string(piece));
+    // Fast path: whole piece already in vocab (zero-allocation transparent lookup)!
+    auto full_it = encoder_.find(piece);
     if (full_it != encoder_.end()) {
         out.push_back(full_it->second);
         return;
@@ -297,20 +297,6 @@ void Qwen4Tokenizer::encode_ordinary(std::string_view text, std::vector<int64_t>
         int rc = pcre2_match(regex_, subj, len, offset, 0, md, nullptr);
         if (rc < 0) {
             // Fallback single byte if invalid UTF-8 byte appears
-            bpe_encode_piece(text.substr(offset, 1), out);
-            ++offset;
-            continue;
-        }
-        PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
-        PCRE2_SIZE m0 = ov[0], m1 = ov[1];
-        if (m0 > offset) {
-            bpe_encode_piece(text.substr(offset, m0 - offset), out);
-        }
-        if (m1 > m0) {
-            bpe_encode_piece(text.substr(m0, m1 - m0), out);
-            offset = m1;
-        } else {
-            ++offset;
         }
     }
     pcre2_match_data_free(md);

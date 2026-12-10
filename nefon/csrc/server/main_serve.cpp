@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "tokenizer.hpp"
 #include "http_server.hpp"
+#include "serve_cli.hpp"
 
 #include <csignal>
 #include <cstdio>
@@ -15,69 +16,40 @@ static void on_signal(int) {
 }
 
 int main(int argc, char** argv) {
-    std::string model_dir;
-    EngineRuntimeConfig ecfg;
-    ServerConfig scfg;
-
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= argc) throw std::runtime_error("Missing value for " + a);
-            return argv[++i];
-        };
-        if (a == "--version") {
-            std::printf("nefon-serve %s\n", NEFON_VERSION);
-            return 0;
-        }
-        else if (a == "--model" || a == "-m") model_dir = next();
-        else if (a == "--host") scfg.host = next();
-        else if (a == "--port") scfg.port = std::stoi(next());
-        else if (a == "--model-id") scfg.model_id = next();
-        else if (a == "--device") ecfg.device_id = std::stoi(next());
-        else if (a == "--no-prefix-ring") ecfg.alloc_prefix_ring = false;
-        else if (a == "--prefix-ring-gib") ecfg.prefix_ring_gib = static_cast<size_t>(std::stoull(next()));
-        else if (a == "--tier2-kv") ecfg.alloc_tier2_cold_kv = true;
-        else if (a == "--mtp") ecfg.load_mtp = true;
-        else if (a == "--dfly2") { ecfg.load_dfly2 = true; ecfg.dfly2_path = next(); }
-        else if (a == "--draft-k") { ecfg.dfly2_draft_k = std::stoi(next()); ecfg.dfly2_draft_k_explicit = true; }
-        else if (a == "--photon") { ecfg.load_photon = true; ecfg.photon_path = next(); }
-        else if (a == "--photon-front-exact") ecfg.photon_front_exact = std::stoi(next());
-        else if (a == "--photon-mode-b") ecfg.photon_mode_b = true;
-        else if (a == "--vram-kv-cap") ecfg.vram_kv_cap_override = std::stoi(next());
-        else if (a == "--vram-arena-mib") ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
-        else if (a == "--max-context") scfg.max_context_override = std::stoi(next());
-        else if (a == "--max-tokens") scfg.default_max_tokens = std::stoi(next());
-        else if (a == "--cap-max-tokens") scfg.cap_max_tokens = std::stoi(next());
-        else if (a == "--think-budget") scfg.think_budget = std::stoi(next());
-        else if (a == "--session-resume") ecfg.session_resume = true;
-        else if (a == "--help" || a == "-h") {
-            std::printf("Usage: hyperfold-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
-                        "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
-                        "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] "
-                        "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
-                        "[--photon-front-exact 512] [--photon-mode-b] "
-                        "[--vram-kv-cap <tok>] [--max-context <tok>] "
-                        "[--max-tokens <tok>] [--cap-max-tokens <tok>] "
-                        "[--think-budget <tok>] [--session-resume]\n");
-            return 0;
-        }
-        else std::fprintf(stderr, "warning: unknown flag ignored: %s\n", a.c_str());
+    ServeCliOptions opt;
+    try {
+        opt = parse_serve_cli(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Error: %s\n", e.what());
+        return 1;
     }
 
-    if (model_dir.empty()) {
+    if (opt.show_version) {
+        std::printf("nefon-serve %s\n", NEFON_VERSION);
+        return 0;
+    }
+    if (opt.show_help) {
+        print_serve_usage();
+        return 0;
+    }
+    for (const auto& flag : opt.unknown_flags) {
+        std::fprintf(stderr, "warning: unknown flag ignored: %s\n", flag.c_str());
+    }
+
+    if (opt.model_dir.empty()) {
         std::fprintf(stderr, "Error: --model <dir> is required. Run with --help for usage.\n");
         return 1;
     }
 
     try {
         Qwen4Tokenizer tok;
-        tok.load(model_dir);
+        tok.load(opt.model_dir);
 
         HyperFoldEngine engine;
-        engine.init(model_dir, ecfg);
+        engine.init(opt.model_dir, opt.ecfg);
 
-        scfg.model_dir = model_dir;  // enables the vision tower for multimodal requests
-        OpenAiHttpServer server(engine, tok, scfg);
+        opt.scfg.model_dir = opt.model_dir;  // enables the vision tower for multimodal requests
+        OpenAiHttpServer server(engine, tok, opt.scfg);
         g_server = &server;
         std::signal(SIGPIPE, SIG_IGN);
         std::signal(SIGINT, on_signal);

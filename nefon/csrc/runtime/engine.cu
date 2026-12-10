@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "photon_prefix_layout.hpp"
+#include "session_policy.hpp"
 #if defined(NEFON_USE_HIP)
 #include "hip_uma_guard.hpp"
 #endif
@@ -425,6 +426,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         }
     }
 #endif
+    if (cfg_.photon_lazy_bursts >= 0) lazy_max_triggers_    = cfg_.photon_lazy_bursts;
+    if (cfg_.photon_lazy_tiles  >= 1) lazy_max_tiles_burst_ = cfg_.photon_lazy_tiles;
 
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_compute_, cudaStreamNonBlocking));
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux_,     cudaStreamNonBlocking));
@@ -956,6 +959,7 @@ const float* HyperFoldEngine::forward_tokens(
                                  std::to_string(total_context_capacity()) + ")");
     }
     last_fwd_computed_argmax_ = false;
+    if (M == 1) last_step_had_overhead_ = false;
 
     // ULTRA-FAST M=1 STATIC CUDA GRAPH PATH (1 x 5KB H2D DMA + 1 x cudaGraphLaunch = ZERO launch gaps!)
     // Note: when Tier-2 Cold KV is active past VRAM cap, fall back to eager M=1 so score_stride adapts cleanly!
@@ -974,6 +978,7 @@ const float* HyperFoldEngine::forward_tokens(
         const int is_sparse = (kv_.seq_len >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
         if (graph_m1_exec_[slot][is_sparse] == nullptr) {
             capture_m1_graph(slot, is_sparse);
+            last_step_had_overhead_ = true;
         }
 
         HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -1489,18 +1494,24 @@ void HyperFoldEngine::remember_session_refinement(bool resumed) {
 }
 
 bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
-    constexpr int GUEST_MAX_TOKENS = 8192; // <= 4 KV chunks = ~90 MiB of host RAM
-    constexpr int B = PrefixRingCache::BLOCK_TOKENS;
-    if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || !cfg_.session_resume || session_prompt_.empty() ||
-        ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
-    if (footprint > GUEST_MAX_TOKENS || M >= cfg_.photon_threshold) return false;
+      constexpr int GUEST_MAX_TOKENS = 8192; // <= 4 KV chunks = ~90 MiB of host RAM
+      constexpr int B = PrefixRingCache::BLOCK_TOKENS;
+      if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || !cfg_.session_resume || session_prompt_.empty() ||
+          ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
+      if (footprint > GUEST_MAX_TOKENS || M >= cfg_.photon_threshold) return false;
 
-    const int n = std::min<int>(M, static_cast<int>(session_prompt_.size()));
-    const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
-                                     session_prompt_.begin());
-    if (lcp >= ckpt_sys_.len) return false; // same agent: this request becomes the session
+      const int sess_len = static_cast<int>(session_prompt_.size());
+      const int n = std::min<int>(M, sess_len);
+      const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
+                                       session_prompt_.begin());
+      if (lcp >= ckpt_sys_.len) {
+          consecutive_guests_ = 0;
+          return false; // same agent: this request continues the session
+      }
 
-    const int protect = std::min(footprint, static_cast<int>(session_prompt_.size()));
+      if (!should_run_as_guest(sess_len, M, footprint, cfg_.photon_threshold, consecutive_guests_)) {
+          consecutive_guests_ = 0;
+          return false; // incoming request takes over the session slot
     const int chunks = (protect + B - 1) / B;
     if (chunks * B > kv_.max_tokens) return false;
 
@@ -1521,8 +1532,9 @@ bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
     stash_.sess_tiles      = std::exchange(sess_tiles_, std::vector<int>{});
     stash_.sess_anchor     = std::exchange(sess_anchor_f16_, std::vector<uint8_t>{});
     guest_ = true;
-    std::fprintf(stderr, "[Session] guest request (%d tokens, shares %d with the session): %d-token session kept\n",
-                 M, lcp, static_cast<int>(stash_.prompt.size()));
+    ++consecutive_guests_;
+    std::fprintf(stderr, "[Session] guest request (%d tokens, shares %d with the session, guest #%d): %d-token session kept\n",
+                 M, lcp, consecutive_guests_, static_cast<int>(stash_.prompt.size()));
     return true;
 }
 
@@ -1588,23 +1600,22 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     int restored = 0;
     Hash128 cur_hash{};
     PrefixRingCache::LeafInfo leaf{};
-    if (use_prefix_cache && use_ring) {
-        reset_state();
-        Hash128 hit_hash{};
-        int hit_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
-        if (hit_len > 0) {
-            // The leaf's compressed middle needs the front anchor for its span refreshes,
-            // and resolving it has to precede the restore (see resolve_photon_anchor).
-            if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
-                leaf.comp_end > leaf.comp_start) {
-                resolve_photon_anchor(tokens, leaf.comp_start);
-            }
-            restored = prefix_ring_.restore_prefix(
-                hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
-            if (restored > 0) {
-                cur_hash = hit_hash;
-                append_recent_tokens(tokens, restored);
-            }
+      if (use_prefix_cache && use_ring) {
+          reset_state();
+          Hash128 hit_hash{};
+          int hit_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
+          if (hit_len > 0) {
+              // The leaf's compressed middle needs the front anchor for its span refreshes,
+              // and resolving it has to precede the restore (see resolve_photon_anchor).
+              if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
+                  leaf.comp_end > leaf.comp_start) {
+                  resolve_photon_anchor(tokens, leaf.comp_start);
+              }
+              restored = prefix_ring_.restore_prefix(
+                  hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
+              if (restored > 0) {
+                  cur_hash = hit_hash;
+                  append_recent_tokens(tokens, restored);
         }
     } else if (resume_len > 0) {
         restored = resume_session(tokens, M);
@@ -1649,7 +1660,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                 if (head_n > 0) {
                     forward_tokens(tokens + pos, head_n, /*compute_logits=*/false, nullptr);
                     // What the head of the suffix attended most is worth a first burst.
-                    lazy_decode_steps_ = 1; // the next check fires
+                    lazy_decode_steps_ = 3; // the next check fires (step 4)
                     maybe_lazy_refresh_decode();
                     if (lazy_triggers_used_ == 0) {
                         lazy_decode_steps_ = 0; // nothing qualified yet: keep the decode-step-2 check
@@ -1659,6 +1670,18 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                 // the compressed middle, make that exact, then run them again for the answer.
                 probe_refresh_for_question(tokens, end_pos - probe_n, probe_n);
                 forward_tokens(tokens + end_pos - probe_n, probe_n, true, nullptr);
+                // Reset prefill/probe hit counters so decode-time LazyPHOTON only responds to
+                // fresh decode attention shifts rather than stale prefill queries.
+                if (lazy_active_ && kv_.d_unexact_blk_hits != nullptr) {
+                    const int blk_lo = lazy_comp_start_ / 4;
+                    const int blk_hi = std::min(kv_.max_blocks, lazy_comp_end_ / 4);
+                    if (blk_hi > blk_lo) {
+                        HF_CUDA_CHECK(cudaMemsetAsync(
+                            kv_.d_unexact_blk_hits + blk_lo, 0,
+                            static_cast<size_t>(blk_hi - blk_lo) * sizeof(uint32_t), stream_compute_));
+                    }
+                    lazy_decode_steps_ = 0;
+                }
             } else {
                 forward_tokens(tokens + pos, end_pos - pos, computes_logits, nullptr);
             }
@@ -1702,16 +1725,20 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     if (resumable) {
         remember_session_refinement(resumed);
         session_prompt_.assign(tokens, tokens + M);
-        // The end of a prompt that left a compressed middle behind is not a safe point to
-        // resume from. The live KV is the cold prefill's compressed middle plus whatever
-        // the decode-time bursts got to, and a short follow-up gives LazyPHOTON too few
-        // queries to find what the new question needs: at 134K tokens the agent test's
-        // last turn kept missing all three passkeys. Only the pinned exact prefix stays a
-        // resume point for such a session; a longer one comes from the ring, whose restore
-        // replays the cold span refresh, or from a PHOTON run over the rest.
-        if (sess_comp_end_ == sess_comp_start_) {
-            save_checkpoint(ckpt_last_, M);
-        }
+          // The end of a prompt that left a compressed middle behind is not a safe point to
+          // resume from. The live KV is the cold prefill's compressed middle plus whatever
+          // the decode-time bursts got to, and a short follow-up gives LazyPHOTON too few
+          // queries to find what the new question needs: at 134K tokens the agent test's
+          // last turn kept missing all three passkeys. Only the pinned exact prefix stays a
+          // resume point for such a session; a longer one comes from the ring, whose restore
+          // replays the cold span refresh, or from a PHOTON run over the rest.
+          // Save end-of-prompt recurrent checkpoint for both exact and PHOTON sessions.
+          // For PHOTON sessions, resume_session() re-arms LazyPHOTON over the live KV (preserving
+          // every previously exacted span with 0 DMA and 0 span replay) and exact_range() runs
+          // probe_refresh_for_question() on the new turn's suffix before decoding.
+          if (sess_comp_end_ == sess_comp_start_) {
+              save_checkpoint(ckpt_last_, M);
+          }
     }
     return restored;
 }
@@ -1855,15 +1882,18 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
     if (!lazy_active_ || kv_.d_unexact_blk_hits == nullptr || kv_.d_exact_blk_mask == nullptr) return;
     ++lazy_decode_steps_;
 
-    // Check right after early CoT onset (step 2), then every 10 decode steps (bounded bursts!)
+    // Check after early CoT onset (step 4), then every 20 decode steps (bounded bursts!).
+    // Require concentrated peak-block attention (not scattered speculative-verify noise) so
+    // turns already covered by Stage 3b / probe_refresh_for_question incur 0 ms decode stalls.
     const int MAX_LAZY_TRIGGERS   = lazy_max_triggers_;
     const int MAX_TILES_PER_BURST = lazy_max_tiles_burst_;
-    constexpr uint32_t HIT_THRESHOLD  = 18u; // meaningful multi-layer/step attention onto un-refreshed tile
-    if (lazy_triggers_used_ >= MAX_LAZY_TRIGGERS) {
+    constexpr uint32_t TILE_HIT_THRESHOLD = 48u;
+    constexpr uint32_t PEAK_BLK_THRESHOLD = 12u;
+    if (MAX_LAZY_TRIGGERS <= 0 || lazy_triggers_used_ >= MAX_LAZY_TRIGGERS) {
         disarm_lazy_photon();
         return;
     }
-    if (lazy_decode_steps_ != 2 && ((lazy_decode_steps_ - 2) % 10) != 0) return;
+    if (lazy_decode_steps_ != 4 && (lazy_decode_steps_ < 4 || ((lazy_decode_steps_ - 4) % 20) != 0)) return;
 
     const int blk_lo = lazy_comp_start_ / 4;
     const int blk_hi = std::min(kv_.max_blocks, lazy_comp_end_ / 4);
@@ -1889,8 +1919,13 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
         if (lazy_exact_blk_mask_[b0] != 0) continue;
         ++remaining_unexact;
         uint32_t sc = 0;
-        for (int j = 0; j < 12; ++j) sc += h_hits[t * 12 + j];
-        if (sc >= HIT_THRESHOLD) cands.push_back({sc, t});
+        uint32_t mx = 0;
+        for (int j = 0; j < 12; ++j) {
+            const uint32_t v = h_hits[t * 12 + j];
+            sc += v;
+            if (v > mx) mx = v;
+        }
+        if (sc >= TILE_HIT_THRESHOLD && mx >= PEAK_BLK_THRESHOLD) cands.push_back({sc + 2u * mx, t});
     }
     if (remaining_unexact == 0) {
         disarm_lazy_photon();
@@ -1921,11 +1956,13 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
         if (!guest_) sess_tiles_ = lazy_exact_tiles_; // what a resumed turn still has exact
 
     // Materialize 100% Exact 1x KV for newly-attended spans (leaves state_, idx_raw, d_last_mixed_, d_logits_ untouched!)
+    last_step_had_overhead_ = true;
     refresh_compressed_spans_exact(
         lazy_prompt_tokens_.data(), starts.data(), is_head.data(),
         static_cast<int>(starts.size()), /*halo_tokens=*/16);
 
-    // Sync updated exactness mask & clear hit counters for next window
+    // Sync updated exactness mask & clear hit counters for next window, then synchronize
+    // stream_compute_ so refresh latency stays contained in this step instead of spilling into step N+1.
     HF_CUDA_CHECK(cudaMemcpyAsync(
         kv_.d_exact_blk_mask + blk_lo, lazy_exact_blk_mask_.data() + blk_lo,
         static_cast<size_t>(n_blks) * sizeof(uint8_t),
@@ -1933,6 +1970,7 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
     HF_CUDA_CHECK(cudaMemsetAsync(
         kv_.d_unexact_blk_hits + blk_lo, 0,
         static_cast<size_t>(n_blks) * sizeof(uint32_t), stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
 
     ++lazy_triggers_used_;
     if (lazy_triggers_used_ >= MAX_LAZY_TRIGGERS || remaining_unexact <= pick_n) {
@@ -2973,9 +3011,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
     }
     draft_k = std::max(1, std::min({draft_k, 5, avail_toks - 1}));
     const int M = draft_k + 1;
+    last_step_had_overhead_ = false;
 
     // 1. Static CUDA Graph 5-step Cross-QSA DFly2 Draft purely on GPU (<= 0.95 ms, ZERO host sync across steps!)
     if (graph_dfly2_exec_[draft_k] == nullptr) {
+        last_step_had_overhead_ = true;
         cudaGraph_t g = nullptr;
         HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
         launch_dfly2_draft_k_gpu(

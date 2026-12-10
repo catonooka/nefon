@@ -103,6 +103,14 @@ public:
     // Polled between prefill chunks; returning true aborts the prefill with RequestCancelled. Set per request.
     void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
 
+    // True if the most recent decode step ran one-time overhead (CUDA graph capture or LazyPHOTON
+    // span refresh) whose latency must not poison AdaptiveSpecController's steady-state timing EMA.
+    bool consume_step_overhead() {
+        bool v = last_step_had_overhead_;
+        last_step_had_overhead_ = false;
+        return v;
+    }
+
     // Post-L2 PHOTON Prefill (Invariant 4):
     //   - N < photon_threshold (or adapter unloaded): falls back to exact 1x `forward_tokens`.
     //   - N >= photon_threshold: executes L0 -> L1.ple -> L1 -> L2 at EXACT 1x resolution,
@@ -376,8 +384,8 @@ private:
     int                  lazy_comp_end_        = 0; // 4-aligned end of PHOTON-compressed region
     int                  lazy_decode_steps_    = 0; // decode steps since prefill
     int                  lazy_triggers_used_   = 0; // bounded on-demand refresh bursts used so far
-    int                  lazy_max_triggers_    = 4; // max bounded lazy-refresh bursts per request
-    int                  lazy_max_tiles_burst_ = 6; // max 64-tok tiles refreshed per burst
+    int                  lazy_max_triggers_    = 1; // max bounded lazy-refresh bursts per request
+    int                  lazy_max_tiles_burst_ = 4; // max 64-tok tiles refreshed per burst
     std::vector<int64_t> lazy_prompt_tokens_;       // host copy of prompt token IDs (~256 KiB @ 32K)
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
     std::vector<int>     lazy_exact_tiles_;         // compressed tiles made exact so far (leaf memory)
@@ -427,6 +435,8 @@ private:
     };
     SessionStash stash_;
     bool guest_ = false;
+    int consecutive_guests_ = 0;
+    bool last_step_had_overhead_ = false;
     std::function<bool()> cancel_;
     void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;

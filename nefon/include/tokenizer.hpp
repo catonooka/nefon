@@ -1,16 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
-#include <string_view>
-#include <unordered_map>
-#include <vector>
-
-struct pcre2_real_code_8;
-typedef struct pcre2_real_code_8 pcre2_code_8;
-
-namespace hf {
-
 // 100% Pure C++20 Qwen4 BPE Tokenizer (zero Python at runtime).
 // Loads tiktoken.model (248,044 base BPE ranks) + tokenizer_config.json (276 special tokens)
 // and pre-tokenizes with PCRE2 UTF-8/UCP matching tokenization_qwen4.py bit-for-bit.
@@ -43,21 +35,13 @@ public:
     // Returns -1 when the token is not present in tokenizer_config.json.
     int64_t special_token_id(std::string_view name) const;
 
-    bool is_stop_token(int64_t id) const {
-        return id == im_end_id_ || id == eot_id_;
-    }
-
-private:
-    void bpe_encode_piece(std::string_view piece, std::vector<int64_t>& out) const;
-    void encode_ordinary(std::string_view text, std::vector<int64_t>& out) const;
-
-    std::unordered_map<std::string, int32_t> encoder_;
     std::vector<std::string> decoder_;
     std::vector<bool> is_special_;
 
     // Special tokens sorted longest-first for greedy literal scan when allow_special == true
     std::vector<std::pair<std::string, int32_t>> specials_;
     pcre2_code_8* regex_ = nullptr;
+    bool regex_jit_ = false;
 
     int vocab_size_ = 248320;
     int64_t eot_id_ = 248044;
