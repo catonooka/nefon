@@ -39,6 +39,10 @@ public:
     int64_t think_close_id() const { return think_c_id_; } // 248069
     int vocab_size() const { return vocab_size_; }
 
+    // Look up a special token's ID by its literal string (e.g. "<|image_pad|>").
+    // Returns -1 when the token is not present in tokenizer_config.json.
+    int64_t special_token_id(std::string_view name) const;
+
     bool is_stop_token(int64_t id) const {
         return id == im_end_id_ || id == eot_id_;
     }

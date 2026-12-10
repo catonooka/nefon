@@ -119,8 +119,11 @@ static void convert_anthropic_to_openai(
                 if (!tcalls.empty())    omsg["tool_calls"] = tcalls;
                 out_messages.push_back(std::move(omsg));
             } else {
-                // User message: may contain tool_result blocks and/or text blocks
-                std::string user_text;
+                // User message: tool_result blocks become separate "tool"
+                // messages; text/image/video blocks are collected into an
+                // OpenAI-style content array (prepare_visuals expands the
+                // visual ones into vision placeholders downstream).
+                nlohmann::json user_blocks = nlohmann::json::array();
                 bool emitted_tool = false;
                 for (const auto& blk : content) {
                     if (!blk.is_object()) continue;
@@ -149,12 +152,13 @@ static void convert_anthropic_to_openai(
                         });
                         emitted_tool = true;
                     } else if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
-                        if (!user_text.empty()) user_text += "\n";
-                        user_text += blk["text"].get<std::string>();
+                        user_blocks.push_back({{"type", "text"}, {"text", blk["text"].get<std::string>()}});
+                    } else if (btype == "image" || btype == "video") {
+                        user_blocks.push_back(blk);  // pass through for prepare_visuals
                     }
                 }
-                if (!user_text.empty() || !emitted_tool) {
-                    out_messages.push_back({{"role", "user"}, {"content", user_text}});
+                if (!user_blocks.empty() || !emitted_tool) {
+                    out_messages.push_back({{"role", "user"}, {"content", std::move(user_blocks)}});
                 }
             }
         }
@@ -428,7 +432,135 @@ struct AdaptiveSpecController {
 OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
                                    const Qwen4Tokenizer& tokenizer,
                                    const ServerConfig& cfg)
-    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {}
+    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {
+    // Eagerly load the vision tower when a model directory is provided so the
+    // first multimodal request doesn't pay the weight-load cost. Failure is
+    // non-fatal: the server keeps serving text-only requests (visual blocks
+    // still expand to their token placeholders, just without ViT embeddings).
+    if (!cfg_.model_dir.empty()) {
+        try {
+            vision_ = std::make_unique<VisionTower>();
+            vision_->load_from_model_dir(cfg_.model_dir);
+            std::fprintf(stderr, "[nefon-serve] vision tower loaded from %s\n",
+                         cfg_.model_dir.c_str());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "[nefon-serve] vision tower load failed (%s); "
+                         "multimodal requests fall back to placeholder tokens\n",
+                         e.what());
+            vision_.reset();
+        }
+    }
+}
+
+bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
+                                       nlohmann::json& out_messages,
+                                       std::vector<float>& out_rows) const {
+    if (!messages.is_array()) return false;
+
+    // Resolve a visual block's fetchable source (mirrors extract_visual_attachments).
+    auto resolve_source = [](const nlohmann::json& part, VisualKind kind) -> std::string {
+        const bool is_image = (kind == VisualKind::Image);
+        const char* obj_key = is_image ? "image_url" : "video_url";
+        if (part.contains(obj_key) && part[obj_key].is_object()) {
+            return part[obj_key].value("url", "");
+        }
+        if (part.contains("source") && part["source"].is_object()) {
+            const auto& src = part["source"];
+            if (src.value("type", "") == "base64" && src.contains("data")) {
+                const std::string mt = is_image ? src.value("media_type", "image/png")
+                                                : src.value("media_type", "video/mp4");
+                return "data:" + mt + ";base64," + src["data"].get<std::string>();
+            }
+            if (src.contains("url")) return src["url"].get<std::string>();
+        }
+        // Anthropic-style list of frame images under "video".
+        if (!is_image && part.contains("video") && part["video"].is_array()) {
+            for (const auto& fr : part["video"]) {
+                if (fr.is_object() && fr.contains("source") && fr["source"].is_object()) {
+                    const auto& src = fr["source"];
+                    if (src.value("type", "") == "base64" && src.contains("data")) {
+                        const std::string mt = src.value("media_type", "image/png");
+                        return "data:" + mt + ";base64," + src["data"].get<std::string>();
+                    }
+                }
+            }
+        }
+        return "";
+    };
+
+    const VideoDecodeOptions dopts;      // defaults: 16 frames, side 448
+    const VisualPreprocessConfig pcfg;   // Qwen4 preprocessor defaults
+    const size_t H = vision_->config().out_hidden_size;
+
+    bool any = false;
+    out_messages = messages;  // deep copy
+    for (auto& m : out_messages) {
+        if (!m.is_object() || !m.contains("content")) continue;
+        auto& content = m["content"];
+        if (!content.is_array()) continue;
+        for (auto& part : content) {
+            if (!part.is_object()) continue;
+            const std::string t = part.value("type", "");
+            VisualKind kind;
+            if (t == "image" || t == "image_url") kind = VisualKind::Image;
+            else if (t == "video" || t == "video_url") kind = VisualKind::Video;
+            else continue;
+
+            const std::string source = resolve_source(part, kind);
+            if (source.empty()) continue;
+            any = true;
+
+            VisualAttachment att;
+            att.kind = kind;
+            att.source = source;
+
+            VideoClip clip;
+            if (kind == VisualKind::Image) {
+                clip.kind = VisualKind::Image;
+                clip.source = source;
+                clip.frames.push_back(load_image(source, dopts, pcfg));
+            } else {
+                clip = decode_video(source, dopts, pcfg);
+            }
+            const auto pp = preprocess_clip(clip, pcfg);
+            const auto plan = plan_visual_tokens(clip, pcfg);
+            auto rows = vision_->embed(pp);
+
+            // Sanity: rows must equal pads * HIDDEN before we splice them in.
+            const int pads = (kind == VisualKind::Image) ? plan.n_image_pads : plan.n_video_pads;
+            if (static_cast<int>(rows.size()) != pads * static_cast<int>(H)) {
+                throw std::runtime_error("vision embedding row/pad count mismatch (" +
+                                         std::to_string(rows.size()) + " vs " +
+                                         std::to_string(pads) + "*" + std::to_string(H) + ")");
+            }
+            out_rows.insert(out_rows.end(), rows.begin(), rows.end());
+
+            // Replace the block with a text block holding the full placeholder.
+            part = {{"type", "text"}, {"text", build_visual_placeholder(att, plan)}};
+        }
+    }
+    return any;
+}
+
+void OpenAiHttpServer::apply_visual_override(const std::vector<int64_t>& prompt_ids,
+                                             const std::vector<float>& visual_rows) const {
+    const int64_t image_pad = tok_.special_token_id("<|image_pad|>");
+    const int64_t video_pad = tok_.special_token_id("<|video_pad|>");
+    const size_t H = vision_->config().out_hidden_size;
+    std::vector<int64_t> positions;
+    positions.reserve(visual_rows.size() / H + 1);
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        if (prompt_ids[i] == image_pad || prompt_ids[i] == video_pad)
+            positions.push_back(static_cast<int64_t>(i));
+    }
+    if (positions.size() * H != visual_rows.size()) {
+        throw std::runtime_error("visual pad/embedding count mismatch: " +
+                                 std::to_string(positions.size()) + " pads vs " +
+                                 std::to_string(visual_rows.size() / H) + " embedding rows");
+    }
+    engine_.set_visual_embedding_override(std::move(positions), visual_rows);
+}
 
 int64_t OpenAiHttpServer::sample_token_from_logits(
     const std::vector<float>& logits,
@@ -629,12 +761,32 @@ void OpenAiHttpServer::run() {
         }
         nlohmann::json tools = (body.contains("tools") && body["tools"].is_array()) ? body["tools"] : nlohmann::json::array();
 
+        // --- Multimodal: decode + embed visual attachments, expand blocks ---
+        // prepare_visuals replaces image/video blocks with text blocks holding
+        // the full vision placeholder and collects the ViT embedding rows.
+        std::vector<float> visual_rows;
+        nlohmann::json render_msgs = body["messages"];
+        bool has_visuals = false;
+        if (vision_ && vision_->loaded()) {
+            try {
+                has_visuals = prepare_visuals(body["messages"], render_msgs, visual_rows);
+            } catch (const std::exception& e) {
+                ++err_count_;
+                res.status = 400;
+                res.set_content(nlohmann::json{{"error", {
+                    {"message", "visual attachment failed: " + std::string(e.what())},
+                    {"type", "invalid_request_error"}
+                }}}.dump(), "application/json");
+                return;
+            }
+        }
+
         std::vector<int64_t> prompt_ids;
         bool start_in_think = true;
         try {
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
-            prompt_ids = chat_.render_tokens(body["messages"], tools, copts);
+            prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
         } catch (const std::exception& e) {
             ++err_count_;
             res.status = 400;
@@ -677,7 +829,16 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
-                const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true);
+                // Multimodal: inject ViT embeddings at the pad positions and
+                // bypass the prefix ring — identical token IDs can carry
+                // different visual content, so a restored prefix would hold
+                // stale visual KV.
+                if (has_visuals && !visual_rows.empty()) apply_visual_override(prompt_ids, visual_rows);
+                const int restored = engine_.prefill_with_prefix_cache(
+                    prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
+                    /*use_prefix_cache=*/!has_visuals);
+                if (has_visuals) engine_.clear_visual_embedding_override();
 
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -845,7 +1006,14 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
-                    const int restored = engine_.prefill_with_prefix_cache(pids.data(), static_cast<int>(pids.size()), true, true);
+                    // Multimodal: inject ViT embeddings at the pad positions and
+                    // bypass the prefix ring (stale visual KV risk, see chat path).
+                    if (has_visuals && !visual_rows.empty()) apply_visual_override(pids, visual_rows);
+                    const int restored = engine_.prefill_with_prefix_cache(
+                        pids.data(), static_cast<int>(pids.size()),
+                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
+                        /*use_prefix_cache=*/!has_visuals);
+                    if (has_visuals) engine_.clear_visual_embedding_override();
                     auto t_prefill = std::chrono::steady_clock::now();
 
                     ThinkSplit splitter(start_in_think);
@@ -1097,11 +1265,20 @@ void OpenAiHttpServer::run() {
         ChatEncodeOptions copts = parse_anthropic_think_opts(body);
         std::vector<int64_t> prompt_ids;
         bool start_in_think = false;
+        // Multimodal: decode + embed visual attachments (Anthropic image/video
+        // blocks survive convert_anthropic_to_openai as pass-through blocks).
+        std::vector<float> visual_rows;
+        nlohmann::json render_msgs;
+        bool has_visuals = false;
         try {
             convert_anthropic_to_openai(body, o_msgs, tools);
+            render_msgs = o_msgs;
+            if (vision_ && vision_->loaded()) {
+                has_visuals = prepare_visuals(o_msgs, render_msgs, visual_rows);
+            }
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
-            prompt_ids = chat_.render_tokens(o_msgs, tools, copts);
+            prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
         } catch (const std::exception& e) {
             ++err_count_;
             res.status = 400;
@@ -1137,7 +1314,14 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
-                const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true);
+                // Multimodal: inject ViT embeddings at the pad positions and
+                // bypass the prefix ring (stale visual KV risk, see chat path).
+                if (has_visuals && !visual_rows.empty()) apply_visual_override(prompt_ids, visual_rows);
+                const int restored = engine_.prefill_with_prefix_cache(
+                    prompt_ids.data(), static_cast<int>(prompt_ids.size()),
+                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
+                    /*use_prefix_cache=*/!has_visuals);
+                if (has_visuals) engine_.clear_visual_embedding_override();
 
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -1305,7 +1489,14 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
-                    const int restored = engine_.prefill_with_prefix_cache(pids.data(), static_cast<int>(pids.size()), true, true);
+                    // Multimodal: inject ViT embeddings at the pad positions and
+                    // bypass the prefix ring (stale visual KV risk, see chat path).
+                    if (has_visuals && !visual_rows.empty()) apply_visual_override(pids, visual_rows);
+                    const int restored = engine_.prefill_with_prefix_cache(
+                        pids.data(), static_cast<int>(pids.size()),
+                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
+                        /*use_prefix_cache=*/!has_visuals);
+                    if (has_visuals) engine_.clear_visual_embedding_override();
                     auto t_prefill = std::chrono::steady_clock::now();
 
                     const size_t uncached_in = (pids.size() > static_cast<size_t>(restored))

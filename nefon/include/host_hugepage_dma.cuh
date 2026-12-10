@@ -4,6 +4,7 @@
 #include <cuda_bf16.h>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "hyperfold_config.hpp"
@@ -89,6 +90,17 @@ public:
 
     bool has_disjoint_heads() const { return disjoint_heads_; }
 
+    // --- Visual embedding override -----------------------------------------
+    // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE]) at
+    // ABSOLUTE prompt positions (e.g. the <|image_pad|>/<|video_pad|> tokens of
+    // a multimodal request). During the next embedding gather, rows at those
+    // positions replace the embed_tokens table lookup. Call
+    // clear_visual_embedding_override() once the request is done.
+    void set_visual_embedding_override(std::vector<int64_t> positions,
+                                       std::vector<float> rows);
+    void clear_visual_embedding_override();
+    bool has_visual_embedding_override() const { return !visual_override_rows_.empty(); }
+
     // Raw table accessors for zero-repack loader
     int16_t* ngram_table_ptr() { return static_cast<int16_t*>(ngram_region_.ptr); }
     const int16_t* ngram_table_ptr() const { return static_cast<const int16_t*>(ngram_region_.ptr); }
@@ -128,6 +140,11 @@ private:
 
     // Pinned host staging buffers for low-latency DMA bursts
     __nv_bfloat16* h_embed_stage_ = nullptr;
+
+    // Visual embedding override: absolute prompt position -> row index into
+    // visual_override_rows_ (FP32, [N, HIDDEN_SIZE]). Empty = no override.
+    std::unordered_map<int64_t, size_t> visual_override_idx_;
+    std::vector<float> visual_override_rows_;
     int16_t* h_ngram_stage_ = nullptr;
     int32_t* h_ngram_inv_stage_ = nullptr;
     int32_t* h_ngram_heads_stage_ = nullptr;

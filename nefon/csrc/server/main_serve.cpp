@@ -42,13 +42,16 @@ int main(int argc, char** argv) {
         else if (a == "--vram-kv-cap") ecfg.vram_kv_cap_override = std::stoi(next());
         else if (a == "--vram-arena-mib") ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--max-context") scfg.max_context_override = std::stoi(next());
+        else if (a == "--max-tokens") scfg.default_max_tokens = std::stoi(next());
+        else if (a == "--cap-max-tokens") scfg.cap_max_tokens = std::stoi(next());
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: hyperfold-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                         "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                         "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] "
                         "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                         "[--photon-front-exact 512] [--photon-mode-b] "
-                        "[--vram-kv-cap <tok>] [--max-context <tok>]\n");
+                        "[--vram-kv-cap <tok>] [--max-context <tok>] "
+                        "[--max-tokens <tok>] [--cap-max-tokens <tok>]\n");
             return 0;
         }
         else std::fprintf(stderr, "warning: unknown flag ignored: %s\n", a.c_str());
@@ -66,6 +69,7 @@ int main(int argc, char** argv) {
         HyperFoldEngine engine;
         engine.init(model_dir, ecfg);
 
+        scfg.model_dir = model_dir;  // enables the vision tower for multimodal requests
         OpenAiHttpServer server(engine, tok, scfg);
         g_server = &server;
         std::signal(SIGPIPE, SIG_IGN);

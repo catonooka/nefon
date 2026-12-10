@@ -855,6 +855,15 @@ void HyperFoldEngine::reset_state() {
     ple_dma_in_flight_ = false;
 }
 
+void HyperFoldEngine::set_visual_embedding_override(std::vector<int64_t> positions,
+                                                    std::vector<float> rows) {
+    host_dma_.set_visual_embedding_override(std::move(positions), std::move(rows));
+}
+
+void HyperFoldEngine::clear_visual_embedding_override() {
+    host_dma_.clear_visual_embedding_override();
+}
+
 const float* HyperFoldEngine::forward_tokens(
     const int64_t* tokens,
     int M,
@@ -1141,7 +1150,8 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     const int64_t* tokens,
     int M,
     bool compute_logits,
-    bool save_imprints
+    bool save_imprints,
+    bool use_prefix_cache
 ) {
     if (!initialized_ || M <= 0) return 0;
     reset_state();
@@ -1149,7 +1159,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     int restored = 0;
     Hash128 cur_hash{};
     PrefixRingCache::LeafInfo leaf{};
-    if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
+    if (use_prefix_cache && prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS) {
         Hash128 hit_hash{};
         int hit_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
         if (hit_len > 0) {

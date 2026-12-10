@@ -1,12 +1,15 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "engine.hpp"
 #include "tokenizer.hpp"
 #include "chat_encoder.hpp"
+#include "vision_tower.hpp"
 
 namespace hf {
 
@@ -14,9 +17,10 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 8902;
     std::string model_id = "qwen4-35b-a3b-heretic-exl3-4bpw";
-    int default_max_tokens = 4096;
-    int cap_max_tokens = 32768;
+    int default_max_tokens = 8192;
+    int cap_max_tokens = 65536;
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
+    std::string model_dir;        // model weights dir; enables the vision tower
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).
@@ -42,10 +46,28 @@ private:
         int top_k,
         uint64_t& rng_state) const;
 
+    // Decode + embed every visual attachment found in `messages` (OpenAI
+    // image_url / video_url blocks, Anthropic image / video blocks). Returns
+    // `out_messages`: a copy of `messages` with each visual block replaced by
+    // a text block holding the full vision placeholder
+    // (<|vision_start|> + N pad tokens + <|vision_end|>), and `out_rows`: the
+    // concatenated ViT embedding rows [N_total, 2048] FP32 in attachment
+    // order. Returns false when the request carries no visual attachments.
+    bool prepare_visuals(const nlohmann::json& messages,
+                         nlohmann::json& out_messages,
+                         std::vector<float>& out_rows) const;
+
+    // Scan rendered prompt IDs for <|image_pad|>/<|video_pad|> and register the
+    // ViT embedding rows at those absolute positions via the engine override.
+    // Must be called under gen_mtx_, right before the prefill that consumes it.
+    void apply_visual_override(const std::vector<int64_t>& prompt_ids,
+                               const std::vector<float>& visual_rows) const;
+
     HyperFoldEngine& engine_;
     const Qwen4Tokenizer& tok_;
     Qwen4ChatEncoder chat_;
     ServerConfig cfg_;
+    std::unique_ptr<VisionTower> vision_;
     std::mutex gen_mtx_;
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};

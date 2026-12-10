@@ -38,6 +38,16 @@ public:
     // Reset KV cache + recurrent GDN/PLE states for a fresh conversation
     void reset_state();
 
+    // --- Multimodal (visual) support ----------------------------------------
+    // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE], e.g.
+    // from VisionTower::embed) at ABSOLUTE prompt positions — typically the
+    // <|image_pad|>/<|video_pad|> tokens of a multimodal request. The override
+    // replaces the embed_tokens table lookup during the next embedding gather.
+    // Clear it with clear_visual_embedding_override() once the request is done.
+    void set_visual_embedding_override(std::vector<int64_t> positions,
+                                       std::vector<float> rows);
+    void clear_visual_embedding_override();
+
     // Exact forward pass for `tokens` (length M >= 1), updating committed state/KV.
     // Computes full 248,320-vocab FP32 logits for the LAST token.
     // Returns pointer to GPU FP32 logits buffer `[1, 248320]` (valid until next forward call).
@@ -52,11 +62,15 @@ public:
     // Prefill a full prompt with automatic 24 GiB Prefix Imprint Ring lookup, restore,
     // Post-L2 PHOTON routing (when remaining tokens >= photon_threshold), and 2,048-token boundary capture.
     // Resets state first. Returns restored token count.
+    // `use_prefix_cache=false` skips the ring lookup/restore (exact cold prefill) —
+    // use it for multimodal requests, where identical token IDs can carry different
+    // visual embeddings and a restored prefix would hold stale visual KV.
     int prefill_with_prefix_cache(
         const int64_t* tokens,
         int M,
         bool compute_logits = true,
-        bool save_imprints = true
+        bool save_imprints = true,
+        bool use_prefix_cache = true
     );
 
     // Post-L2 PHOTON Prefill (Invariant 4):

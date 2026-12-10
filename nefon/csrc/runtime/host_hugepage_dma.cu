@@ -237,6 +237,29 @@ int HostHugePageDma::compute_ngram_hashes_cpu(
     return u + 1;
 }
 
+namespace {
+
+// FP32 -> BF16 row conversion for visual embedding overrides.
+void f32_row_to_bf16(const float* src, __nv_bfloat16* dst, int n) {
+    for (int i = 0; i < n; ++i) dst[i] = __float2bfloat16(src[i]);
+}
+
+} // namespace
+
+void HostHugePageDma::set_visual_embedding_override(std::vector<int64_t> positions,
+                                                    std::vector<float> rows) {
+    visual_override_idx_.clear();
+    visual_override_rows_ = std::move(rows);
+    for (size_t i = 0; i < positions.size(); ++i) {
+        visual_override_idx_[positions[i]] = i;
+    }
+}
+
+void HostHugePageDma::clear_visual_embedding_override() {
+    visual_override_idx_.clear();
+    visual_override_rows_.clear();
+}
+
 int HostHugePageDma::prefetch_tokens_async(
     const int64_t* history_ids,
     int ctx_len,
@@ -255,6 +278,17 @@ int HostHugePageDma::prefetch_tokens_async(
     if (fetch_embed && d_embed_dst != nullptr) {
         const __nv_bfloat16* emb_base = embed_table_ptr();
         for (int i = 0; i < seq_len; ++i) {
+            const int64_t abs_pos = static_cast<int64_t>(ctx_len) + i;
+            auto ov = visual_override_idx_.find(abs_pos);
+            if (ov != visual_override_idx_.end() &&
+                ov->second * ModelConfig::HIDDEN_SIZE < visual_override_rows_.size()) {
+                // Visual override: precomputed ViT embedding row (FP32 -> BF16).
+                f32_row_to_bf16(visual_override_rows_.data() +
+                                    ov->second * ModelConfig::HIDDEN_SIZE,
+                                h_embed_stage_ + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
+                                ModelConfig::HIDDEN_SIZE);
+                continue;
+            }
             int64_t tid = history_ids[ctx_len + i];
             if (tid < 0 || tid >= ModelConfig::VOCAB_SIZE) tid = ModelConfig::PLE_EOS_TOKEN_ID;
             std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * ModelConfig::HIDDEN_SIZE,
@@ -326,6 +360,16 @@ int HostHugePageDma::prefetch_spans_async(
         const int p0 = span_starts[sp];
         if (p0 < 0) throw std::runtime_error("HostHugePageDma: negative span start");
         for (int i = 0; i < span_len; ++i) {
+            const int64_t abs_pos = static_cast<int64_t>(p0) + i;
+            auto ov = visual_override_idx_.find(abs_pos);
+            if (ov != visual_override_idx_.end() &&
+                ov->second * ModelConfig::HIDDEN_SIZE < visual_override_rows_.size()) {
+                f32_row_to_bf16(visual_override_rows_.data() +
+                                    ov->second * ModelConfig::HIDDEN_SIZE,
+                                h_embed_stage_ + static_cast<size_t>(sp * span_len + i) * ModelConfig::HIDDEN_SIZE,
+                                ModelConfig::HIDDEN_SIZE);
+                continue;
+            }
             int64_t tid = full_tokens[p0 + i];
             if (tid < 0 || tid >= ModelConfig::VOCAB_SIZE) tid = EOS;
             std::memcpy(h_embed_stage_ + static_cast<size_t>(sp * span_len + i) * ModelConfig::HIDDEN_SIZE,
