@@ -240,7 +240,8 @@ std::vector<float> VisionTower::embed(const PreprocessedClip& pp) const {
     std::vector<float> qkv(static_cast<size_t>(N) * 3 * H);
     std::vector<float> attn(static_cast<size_t>(N) * H);
     std::vector<float> scores; // reused across heads
-    std::vector<float> tmp(static_cast<size_t>(N) * H);
+    std::vector<float> proj_out(static_cast<size_t>(N) * H);
+    std::vector<float> mlp_mid(static_cast<size_t>(N) * cfg_.intermediate_size);
     std::vector<float> mlp_out(static_cast<size_t>(N) * H);
 
     for (int l = 0; l < cfg_.depth; ++l) {
@@ -282,15 +283,15 @@ std::vector<float> VisionTower::embed(const PreprocessedClip& pp) const {
             }
         }
         // proj + residual
-        linear_f32(attn.data(), N, b.proj_w.data(), b.proj_b.data(), H, H, tmp.data());
-        for (size_t i = 0; i < x.size(); ++i) x[i] += tmp[i];
+        linear_f32(attn.data(), N, b.proj_w.data(), b.proj_b.data(), H, H, proj_out.data());
+        for (size_t i = 0; i < x.size(); ++i) x[i] += proj_out[i];
         // Sublayer B: MLP.
         layernorm_f32(x.data(), b.norm2_w.data(), b.norm2_b.data(), N, H, normed.data());
         linear_f32(normed.data(), N, b.fc1_w.data(), b.fc1_b.data(),
-                   cfg_.intermediate_size, H, tmp.data());
-        gelu_inplace(tmp.data(), static_cast<size_t>(N) * cfg_.intermediate_size);
-        // fc2 then residual (tmp reused as input).
-        linear_f32(tmp.data(), N, b.fc2_w.data(), b.fc2_b.data(), H,
+                   cfg_.intermediate_size, H, mlp_mid.data());
+        gelu_inplace(mlp_mid.data(), static_cast<size_t>(N) * cfg_.intermediate_size);
+        // fc2 then residual
+        linear_f32(mlp_mid.data(), N, b.fc2_w.data(), b.fc2_b.data(), H,
                    cfg_.intermediate_size, mlp_out.data());
         for (size_t i = 0; i < x.size(); ++i) x[i] += mlp_out[i];
     }
