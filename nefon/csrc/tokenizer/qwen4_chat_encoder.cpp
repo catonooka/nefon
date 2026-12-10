@@ -329,6 +329,85 @@ static nlohmann::json decode_tool_param_value(const std::string& raw, const nloh
     }
 }
 
+// Structural XML boundary finders for parse_tool_calls so literal </parameter>, </function>,
+// or </tool_call> inside code/file-content parameters never truncate the value.
+static bool preceded_by_token_ws(const std::string& s, size_t pos, const char* suffix) {
+    const size_t slen = std::char_traits<char>::length(suffix);
+    size_t e = pos;
+    while (e > 0 && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\n' || s[e - 1] == '\r')) --e;
+    return e >= slen && s.compare(e - slen, slen, suffix) == 0;
+}
+
+static size_t find_tool_call_close(const std::string& s, size_t start) {
+    static const std::string OPEN = "<tool_call>";
+    static const std::string CLOSE = "</tool_call>";
+    size_t first_any = std::string::npos;
+    size_t search = start;
+    while (search < s.size()) {
+        size_t c = s.find(CLOSE, search);
+        if (c == std::string::npos) break;
+        if (first_any == std::string::npos) first_any = c;
+        if (preceded_by_token_ws(s, c, "</function>") || preceded_by_token_ws(s, c, "}")) {
+            // Guard against a parameter containing literal "</function>\n</tool_call>" followed
+            // later by the real outer "</parameter>\n</function>\n</tool_call>".
+            size_t after = c + CLOSE.size();
+            size_t next_open = s.find(OPEN, after);
+            size_t bound = (next_open == std::string::npos) ? s.size() : next_open;
+            size_t later_param = s.find("</parameter>", after);
+            size_t later_close = s.find(CLOSE, after);
+            if (later_param != std::string::npos && later_param < bound &&
+                later_close != std::string::npos && later_close < bound) {
+                search = c + CLOSE.size();
+                continue;
+            }
+            return c;
+        }
+        search = c + CLOSE.size();
+    }
+    return first_any;
+}
+
+static size_t find_parameter_close(const std::string& body, size_t start, const nlohmann::json& props) {
+    static const std::string PCLOSE = "</parameter>";
+    static const std::string POPEN  = "<parameter=";
+    const bool has_schema = props.is_object() && !props.empty();
+
+    size_t first_any = std::string::npos;
+    size_t fallback_unschemed = std::string::npos;
+    size_t search = start;
+    while (search < body.size()) {
+        size_t pc = body.find(PCLOSE, search);
+        if (pc == std::string::npos) break;
+        if (first_any == std::string::npos) first_any = pc;
+
+        size_t after = pc + PCLOSE.size();
+        while (after < body.size() &&
+               (body[after] == ' ' || body[after] == '\t' || body[after] == '\n' || body[after] == '\r')) {
+            ++after;
+        }
+        if (after == body.size()) {
+            return pc; // Final closing </parameter> right before </function>
+        }
+        if (body.compare(after, POPEN.size(), POPEN) == 0) {
+            size_t gt = body.find('>', after + POPEN.size());
+            if (gt != std::string::npos) {
+                std::string next_name = strip_ws(body.substr(after + POPEN.size(), gt - (after + POPEN.size())));
+                bool clean_name = !next_name.empty() &&
+                                  next_name.find('\n') == std::string::npos &&
+                                  next_name.find('<') == std::string::npos;
+                if (clean_name) {
+                    if (!has_schema || props.contains(next_name)) {
+                        return pc;
+                    }
+                    if (fallback_unschemed == std::string::npos) fallback_unschemed = pc;
+                }
+            }
+        }
+        search = pc + PCLOSE.size();
+    }
+    return (fallback_unschemed != std::string::npos) ? fallback_unschemed : first_any;
+}
+
 void Qwen4ChatEncoder::parse_tool_calls(
     const std::string& content_raw,
     std::string& out_clean_content,
@@ -351,7 +430,7 @@ void Qwen4ChatEncoder::parse_tool_calls(
             break;
         }
         out_clean_content += content_raw.substr(pos, o - pos);
-        size_t c = content_raw.find(CLOSE, o + OPEN.size());
+        size_t c = find_tool_call_close(content_raw, o + OPEN.size());
         if (c == std::string::npos) {
             out_clean_content += content_raw.substr(o);
             break;
@@ -367,7 +446,8 @@ void Qwen4ChatEncoder::parse_tool_calls(
             std::string fn_name = strip_ws(block.substr(fn_pos + 10, fn_end - (fn_pos + 10)));
             nlohmann::json props = find_tool_properties(tools, fn_name);
             nlohmann::json args = nlohmann::json::object();
-            size_t fn_close = block.find("</function>", fn_end + 1);
+            size_t fn_close = block.rfind("</function>");
+            if (fn_close != std::string::npos && fn_close <= fn_end) fn_close = std::string::npos;
             std::string body = (fn_close != std::string::npos)
                 ? block.substr(fn_end + 1, fn_close - (fn_end + 1))
                 : block.substr(fn_end + 1);
@@ -379,7 +459,7 @@ void Qwen4ChatEncoder::parse_tool_calls(
                 size_t pe = body.find('>', ps + 11);
                 if (pe == std::string::npos) break;
                 std::string pname = strip_ws(body.substr(ps + 11, pe - (ps + 11)));
-                size_t pc = body.find("</parameter>", pe + 1);
+                size_t pc = find_parameter_close(body, pe + 1, props);
                 if (pc == std::string::npos) break;
                 std::string pval = body.substr(pe + 1, pc - (pe + 1));
                 // Strip single leading/trailing newline from XML wrapper

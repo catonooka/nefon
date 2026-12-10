@@ -253,9 +253,25 @@ public:
     bool enabled() const { return enabled_; }
 
 private:
+    static bool preceded_by_token_ws(const std::string& s, size_t pos, const char* suffix) {
+        const size_t slen = std::char_traits<char>::length(suffix);
+        size_t e = pos;
+        while (e > 0 && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\n' || s[e - 1] == '\r')) --e;
+        return e >= slen && s.compare(e - slen, slen, suffix) == 0;
+    }
+
     static size_t find_closing_tool_call(const std::string& s) {
         static const std::string CLOSE = "</tool_call>";
-        return s.find(CLOSE);
+        size_t search = 0;
+        while (search < s.size()) {
+            size_t c = s.find(CLOSE, search);
+            if (c == std::string::npos) return std::string::npos;
+            if (preceded_by_token_ws(s, c, "</function>") || preceded_by_token_ws(s, c, "}")) {
+                return c;
+            }
+            search = c + CLOSE.size();
+        }
+        return std::string::npos;
     }
 
     nlohmann::json tools_;

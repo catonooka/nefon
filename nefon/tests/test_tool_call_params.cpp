@@ -32,6 +32,7 @@ json tools() {
       {"type":"function","function":{"name":"write_file","description":"",
        "parameters":{"type":"object","properties":{
          "path":{"type":"string"},
+         "content":{"type":"string"},
          "overwrite":{"type":"boolean"},
          "recursive":{"type":"boolean"},
          "limit":{"type":"integer"},
@@ -98,6 +99,48 @@ int main() {
     const json unschemed = args_of(call("no_schema", {{"flag", "True"}}));
     check(unschemed["flag"].is_string() && unschemed["flag"].get<std::string>() == "True",
           "without a schema nothing is guessed");
+
+    // P1-1: literal </parameter>, </function>, and </tool_call> inside parameter values must not truncate
+    {
+        const std::string tricky_param = "line1\ntag=</parameter>\nline3_after_tag";
+        const json r = args_of(call("write_file", {{"path", "/tmp/parser_test.txt"}, {"content", tricky_param}}));
+        check(r["path"] == "/tmp/parser_test.txt" && r["content"] == tricky_param,
+              "literal </parameter> inside last parameter is preserved without truncation");
+    }
+    {
+        const std::string standalone_close = "before\n</parameter>\nafter";
+        const json r = args_of(call("write_file", {{"content", standalone_close}, {"path", "/tmp/second.txt"}}));
+        check(r["content"] == standalone_close && r["path"] == "/tmp/second.txt",
+              "standalone </parameter> line before another parameter is preserved");
+    }
+    {
+        const std::string fake_xml = "doc:\n</parameter>\n<parameter=fake_not_in_schema>\nval\n</parameter>\nend";
+        const json r = args_of(call("write_file", {{"path", "/tmp/doc.md"}, {"content", fake_xml}}));
+        check(r["content"] == fake_xml,
+              "embedded </parameter>\\n<parameter=unknown> inside content is not mistaken for real param");
+    }
+    {
+        const std::string with_fn_and_tc = "code:\n</function>\nstill_here\n</tool_call>\nfinal_line";
+        const json r = args_of(call("write_file", {{"path", "/tmp/xml.txt"}, {"content", with_fn_and_tc}}));
+        check(r["content"] == with_fn_and_tc,
+              "literal </function> and </tool_call> inside parameter are preserved");
+    }
+    {
+        // Two parallel tool calls where first call contains literal </parameter> and </tool_call>
+        std::string dual = call("write_file", {{"path", "/tmp/1.txt"}, {"content", "a </parameter> b </tool_call> c"}})
+                         + "\n"
+                         + call("write_file", {{"path", "/tmp/2.txt"}, {"content", "second"}});
+        std::string clean;
+        json calls;
+        Qwen4ChatEncoder::parse_tool_calls(dual, clean, calls, tools(), "call_");
+        check(calls.size() == 2, "parallel calls with embedded closing tags parse into 2 calls");
+        if (calls.size() == 2) {
+            auto a0 = json::parse(calls[0]["function"]["arguments"].get<std::string>());
+            auto a1 = json::parse(calls[1]["function"]["arguments"].get<std::string>());
+            check(a0["content"] == "a </parameter> b </tool_call> c" && a1["content"] == "second",
+                  "both parallel calls preserve exact parameter values");
+        }
+    }
 
     std::printf("== tool call params: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;

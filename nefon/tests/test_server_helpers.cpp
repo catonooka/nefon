@@ -184,6 +184,29 @@ void test_p0_1_tool_choice() {
         check(out_tools.size() == 1 && out_tools[0]["function"]["name"] == "read_file",
               "forced prefix + model suffix parses complete streamed tool_call");
     }
+    // Streaming parser preserves literal </parameter> and </tool_call> inside content
+    {
+        ToolCallStreamParser parser(t2, "call_");
+        std::string out_text;
+        std::vector<json> out_tools;
+        const std::string payload =
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/t.txt\n</parameter>\n"
+            "<parameter=content>\nline1\ntag=</parameter>\nclose=</tool_call>\nline4\n</parameter>\n"
+            "</function>\n</tool_call>";
+        for (size_t i = 0; i < payload.size(); i += 5) {
+            parser.feed(payload.substr(i, 5),
+                        [&](const std::string& s) { out_text += s; },
+                        [&](const json& tc) { out_tools.push_back(tc); });
+        }
+        parser.finish([&](const std::string& s) { out_text += s; },
+                      [&](const json& tc) { out_tools.push_back(tc); });
+        check(out_tools.size() == 1 && out_text.empty(), "stream: embedded </parameter> and </tool_call> yields 1 tool");
+        if (out_tools.size() == 1) {
+            auto a = json::parse(out_tools[0]["function"]["arguments"].get<std::string>());
+            check(a["content"] == "line1\ntag=</parameter>\nclose=</tool_call>\nline4",
+                  "stream: embedded closing tags preserved verbatim");
+        }
+    }
 }
 
 } // namespace
