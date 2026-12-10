@@ -21,6 +21,7 @@ struct ServerConfig {
     // >0 fixed budget, 0 = half of the request's max_tokens, <0 off (the default: forcing
     // </think> changes what the model writes, so an operator has to ask for it).
     int think_budget = -1;
+    int photon_threshold = 8192;
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).
@@ -54,6 +55,7 @@ private:
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};
     std::atomic<bool> busy_{false};
+    float calibrated_m1_ms_[2] = {0.0f, 0.0f}; // [0]=dense (<2048), [1]=sparse (>=2048); guarded by gen_mtx_
     void* svr_ptr_ = nullptr;
 };
 

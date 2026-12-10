@@ -117,6 +117,10 @@ struct EngineRuntimeConfig {
     // 2048-10240 when cold turns must see a large <tools> block exactly; a cache-hit
     // turn does not depend on it.
     int photon_front_exact = 512;
+    // Decode-time LazyPHOTON refresh budget (-1 = engine default: 1 burst x 4 tiles on CUDA;
+    // 0 = disable decode-time bursts for max decode throughput after prefill/probe refresh).
+    int photon_lazy_bursts = -1;
+    int photon_lazy_tiles  = -1;
 };
 
 } // namespace hf

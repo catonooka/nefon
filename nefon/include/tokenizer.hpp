@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -10,6 +11,17 @@ struct pcre2_real_code_8;
 typedef struct pcre2_real_code_8 pcre2_code_8;
 
 namespace hf {
+
+// Returns the byte offset of the first invalid UTF-8 byte sequence in `s`,
+// or `s.size()` if the entire string is valid RFC 3629 UTF-8.
+size_t find_invalid_utf8(std::string_view s);
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+    size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    size_t operator()(const char* s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
 
 // 100% Pure C++20 Qwen4 BPE Tokenizer (zero Python at runtime).
 // Loads tiktoken.model (248,044 base BPE ranks) + tokenizer_config.json (276 special tokens)
@@ -47,13 +59,14 @@ private:
     void bpe_encode_piece(std::string_view piece, std::vector<int64_t>& out) const;
     void encode_ordinary(std::string_view text, std::vector<int64_t>& out) const;
 
-    std::unordered_map<std::string, int32_t> encoder_;
+    std::unordered_map<std::string, int32_t, TransparentStringHash, std::equal_to<>> encoder_;
     std::vector<std::string> decoder_;
     std::vector<bool> is_special_;
 
     // Special tokens sorted longest-first for greedy literal scan when allow_special == true
     std::vector<std::pair<std::string, int32_t>> specials_;
     pcre2_code_8* regex_ = nullptr;
+    bool regex_jit_ = false;
 
     int vocab_size_ = 248320;
     int64_t eot_id_ = 248044;

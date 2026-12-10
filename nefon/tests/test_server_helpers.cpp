@@ -1,0 +1,675 @@
+// Unit tests for HTTP server helpers (tool-call gating, tool_choice, usage, Anthropic mapping, SSE keep-alive). CPU only.
+
+#include "server_helpers.hpp"
+#include "session_policy.hpp"
+#include "serve_cli.hpp"
+#include "json.hpp"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+using namespace hf;
+using nlohmann::json;
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const char* what) {
+    std::printf("  [%s] %s\n", cond ? "ok  " : "FAIL", what);
+    if (!cond) ++g_fail;
+}
+
+json sample_tools() {
+    return json::parse(R"([
+      {"type":"function","function":{"name":"read_file","description":"Read file",
+       "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
+      {"type":"function","function":{"name":"write_file","description":"Write file",
+       "parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}
+    ])");
+}
+
+void test_p0_2_empty_tools_gating() {
+    const std::string xml_prose =
+        "Example:\n<tool_call>\n<function=demo>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>";
+
+    // Non-stream gating with tools=[]
+    {
+        std::string clean;
+        json calls;
+        parse_tool_calls_if_enabled(xml_prose, clean, calls, json::array(), "call_");
+        check(calls.is_array() && calls.empty(), "non-stream: tools=[] emits zero tool_calls");
+        check(clean == xml_prose, "non-stream: tools=[] preserves literal <tool_call> prose");
+    }
+
+    // Non-stream gating with non-empty tools still parses
+    {
+        const std::string real_call =
+            "<tool_call>\n<function=read_file>\n<parameter=path>\n/etc/hosts\n</parameter>\n</function>\n</tool_call>";
+        std::string clean;
+        json calls;
+        parse_tool_calls_if_enabled(real_call, clean, calls, sample_tools(), "call_");
+        check(calls.size() == 1 && calls[0]["function"]["name"] == "read_file",
+              "non-stream: non-empty tools parses <tool_call>");
+        check(clean.empty(), "non-stream: parsed <tool_call> stripped from content");
+    }
+
+    // Stream parser with tools=[] passes through directly
+    {
+        ToolCallStreamParser parser(json::array(), "call_");
+        check(!parser.enabled(), "stream: parser disabled when tools=[]");
+        std::string out_text;
+        std::vector<json> out_tools;
+        // Feed char-by-char to exercise chunk boundaries
+        for (char ch : xml_prose) {
+            parser.feed(std::string(1, ch),
+                        [&](const std::string& s) { out_text += s; },
+                        [&](const json& tc) { out_tools.push_back(tc); });
+        }
+        parser.finish([&](const std::string& s) { out_text += s; },
+                      [&](const json& tc) { out_tools.push_back(tc); });
+        check(!parser.emitted_any_tool() && out_tools.empty(), "stream: tools=[] emits zero tool_calls");
+        check(out_text == xml_prose, "stream: tools=[] preserves full literal <tool_call> prose");
+    }
+
+    // Stream parser with non-empty tools parses normally
+    {
+        ToolCallStreamParser parser(sample_tools(), "call_");
+        check(parser.enabled(), "stream: parser enabled when tools non-empty");
+        std::string out_text;
+        std::vector<json> out_tools;
+        const std::string mixed =
+            "Reading now.\n<tool_call>\n<function=read_file>\n<parameter=path>\n/tmp/a.txt\n</parameter>\n</function>\n</tool_call>";
+        for (size_t i = 0; i < mixed.size(); i += 7) {
+            parser.feed(mixed.substr(i, 7),
+                        [&](const std::string& s) { out_text += s; },
+                        [&](const json& tc) { out_tools.push_back(tc); });
+        }
+        parser.finish([&](const std::string& s) { out_text += s; },
+                      [&](const json& tc) { out_tools.push_back(tc); });
+        check(parser.emitted_any_tool() && out_tools.size() == 1, "stream: non-empty tools emits tool_call");
+        check(out_text == "Reading now.\n", "stream: prose before <tool_call> preserved");
+    }
+}
+
+void test_p0_1_tool_choice() {
+    const json t2 = sample_tools();
+    const json t1 = json::array({t2[0]});
+
+    // Omitted / auto
+    {
+        auto s = parse_tool_choice(json::object(), t2, false);
+        check(s.mode == ToolChoiceMode::Auto && !s.forces_tool() && s.forced_prefix().empty(),
+              "tool_choice omitted defaults to Auto");
+    }
+    // OpenAI "none" clears tools
+    {
+        json tools = t2;
+        auto s = parse_tool_choice(json{{"tool_choice", "none"}}, tools, false);
+        apply_tool_choice_to_tools(s, tools);
+        check(s.mode == ToolChoiceMode::None && tools.empty(), "OpenAI tool_choice='none' clears tools");
+    }
+    // Anthropic {"type":"none"} clears tools
+    {
+        json tools = t2;
+        auto s = parse_tool_choice(json{{"tool_choice", {{"type", "none"}}}}, tools, true);
+        apply_tool_choice_to_tools(s, tools);
+        check(s.mode == ToolChoiceMode::None && tools.empty(), "Anthropic tool_choice={type:none} clears tools");
+    }
+    // OpenAI "required" with multiple tools -> "<tool_call>\n<function="
+    {
+        auto s = parse_tool_choice(json{{"tool_choice", "required"}}, t2, false);
+        check(s.mode == ToolChoiceMode::Required && s.forced_prefix() == "<tool_call>\n<function=",
+              "OpenAI tool_choice='required' (multi-tool) forces <tool_call>\\n<function=");
+    }
+    // OpenAI "required" with 1 tool promotes to Named
+    {
+        auto s = parse_tool_choice(json{{"tool_choice", "required"}}, t1, false);
+        check(s.mode == ToolChoiceMode::Named && s.function_name == "read_file" &&
+              s.forced_prefix() == "<tool_call>\n<function=read_file>\n",
+              "tool_choice='required' with single tool promotes to Named");
+    }
+    // OpenAI named function
+    {
+        auto s = parse_tool_choice(
+            json{{"tool_choice", {{"type", "function"}, {"function", {{"name", "write_file"}}}}}}, t2, false);
+        check(s.mode == ToolChoiceMode::Named && s.function_name == "write_file" &&
+              s.forced_prefix() == "<tool_call>\n<function=write_file>\n",
+              "OpenAI named tool_choice forces specific function prefix");
+    }
+    // Anthropic {"type":"any"} and {"type":"tool","name":"read_file"}
+    {
+        auto s_any = parse_tool_choice(json{{"tool_choice", {{"type", "any"}}}}, t2, true);
+        check(s_any.mode == ToolChoiceMode::Required && s_any.forced_prefix() == "<tool_call>\n<function=",
+              "Anthropic tool_choice={type:any} forces tool call");
+        auto s_named = parse_tool_choice(json{{"tool_choice", {{"type", "tool"}, {"name", "read_file"}}}}, t2, true);
+        check(s_named.mode == ToolChoiceMode::Named && s_named.forced_prefix() == "<tool_call>\n<function=read_file>\n",
+              "Anthropic tool_choice={type:tool,name:...} forces named function");
+    }
+    // Unknown tool name throws
+    {
+        bool threw = false;
+        try {
+            (void)parse_tool_choice(
+                json{{"tool_choice", {{"type", "function"}, {"function", {{"name", "nonexistent"}}}}}}, t2, false);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "tool_choice with unknown tool name throws error");
+    }
+    // Required with empty tools throws
+    {
+        bool threw = false;
+        try {
+            (void)parse_tool_choice(json{{"tool_choice", "required"}}, json::array(), false);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "tool_choice='required' with empty tools throws error");
+    }
+    // Streaming parser accepts prefilled forced prefix + model continuation cleanly
+    {
+        ToolCallStreamParser parser(t2, "call_");
+        std::string out_text;
+        std::vector<json> out_tools;
+        parser.feed("<tool_call>\n<function=read_file>\n",
+                    [&](const std::string& s) { out_text += s; },
+                    [&](const json& tc) { out_tools.push_back(tc); });
+        check(parser.in_call() && out_tools.empty() && out_text.empty(),
+              "prefilled forced prefix enters in_call without emitting prose");
+        parser.feed("<parameter=path>\n/etc/hosts\n</parameter>\n</function>\n</tool_call>",
+                    [&](const std::string& s) { out_text += s; },
+                    [&](const json& tc) { out_tools.push_back(tc); });
+        parser.finish([&](const std::string& s) { out_text += s; },
+                      [&](const json& tc) { out_tools.push_back(tc); });
+        check(out_tools.size() == 1 && out_tools[0]["function"]["name"] == "read_file",
+              "forced prefix + model suffix parses complete streamed tool_call");
+    }
+    // Streaming parser preserves literal </parameter> and </tool_call> inside content
+    {
+        ToolCallStreamParser parser(t2, "call_");
+        std::string out_text;
+        std::vector<json> out_tools;
+        const std::string payload =
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/t.txt\n</parameter>\n"
+            "<parameter=content>\nline1\ntag=</parameter>\nclose=</tool_call>\nline4\n</parameter>\n"
+            "</function>\n</tool_call>";
+        for (size_t i = 0; i < payload.size(); i += 5) {
+            parser.feed(payload.substr(i, 5),
+                        [&](const std::string& s) { out_text += s; },
+                        [&](const json& tc) { out_tools.push_back(tc); });
+        }
+        parser.finish([&](const std::string& s) { out_text += s; },
+                      [&](const json& tc) { out_tools.push_back(tc); });
+        check(out_tools.size() == 1 && out_text.empty(), "stream: embedded </parameter> and </tool_call> yields 1 tool");
+        if (out_tools.size() == 1) {
+            auto a = json::parse(out_tools[0]["function"]["arguments"].get<std::string>());
+            check(a["content"] == "line1\ntag=</parameter>\nclose=</tool_call>\nline4",
+                  "stream: embedded closing tags preserved verbatim");
+        }
+    }
+}
+
+void test_p1_2_openai_usage_cached() {
+    const json u = make_openai_usage(11345, 120, 11249);
+    check(u["prompt_tokens"] == 11345 && u["completion_tokens"] == 120 && u["total_tokens"] == 11465,
+          "usage basic token totals match");
+    check(u.contains("prompt_tokens_details") &&
+          u["prompt_tokens_details"]["cached_tokens"] == 11249,
+          "usage exposes prompt_tokens_details.cached_tokens");
+
+    const json u_zero = make_openai_usage(500, 10, 0);
+    check(u_zero["prompt_tokens_details"]["cached_tokens"] == 0,
+          "usage reports 0 cached_tokens on cold prefill");
+
+    const json u_clamp = make_openai_usage(100, 5, 250);
+    check(u_clamp["prompt_tokens_details"]["cached_tokens"] == 100,
+          "usage clamps cached_tokens to prompt_tokens");
+}
+
+void test_p1_3_photon_threshold_cli() {
+    // Default threshold stays 8192
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt = parse_serve_cli(3, argv);
+        check(opt.ecfg.photon_threshold == 8192 && opt.scfg.photon_threshold == 8192 && opt.unknown_flags.empty(),
+              "CLI default photon_threshold is 8192");
+    }
+    // Custom --photon-threshold 65536
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--photon", "/tmp/p.hfp", "--photon-threshold", "65536"};
+        auto opt = parse_serve_cli(7, argv);
+        check(opt.ecfg.load_photon && opt.ecfg.photon_threshold == 65536 &&
+              opt.scfg.photon_threshold == 65536 && opt.unknown_flags.empty(),
+              "CLI --photon-threshold 65536 sets engine and server config");
+    }
+    // Invalid --photon-threshold 0 throws
+    {
+        bool threw = false;
+        try {
+            const char* argv[] = {"nefon-serve", "--photon-threshold", "0"};
+            (void)parse_serve_cli(3, argv);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "CLI --photon-threshold 0 throws invalid_argument");
+    }
+    // Custom --photon-lazy-bursts 0 and --photon-lazy-tiles 4
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--photon", "/tmp/p.hfp",
+                              "--photon-lazy-bursts", "0", "--photon-lazy-tiles", "4"};
+        auto opt = parse_serve_cli(9, argv);
+        check(opt.ecfg.photon_lazy_bursts == 0 && opt.ecfg.photon_lazy_tiles == 4 && opt.unknown_flags.empty(),
+              "CLI --photon-lazy-bursts 0 --photon-lazy-tiles 4 parsed cleanly");
+    }
+    // Invalid --photon-lazy-bursts -1 and --photon-lazy-tiles 0 throw
+    {
+        bool threw_b = false, threw_t = false;
+        try { const char* argv[] = {"nefon-serve", "--photon-lazy-bursts", "-1"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::exception&) { threw_b = true; }
+        try { const char* argv[] = {"nefon-serve", "--photon-lazy-tiles", "0"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::exception&) { threw_t = true; }
+        check(threw_b && threw_t, "CLI invalid --photon-lazy-bursts/-tiles throws invalid_argument");
+    }
+}
+
+void test_p1_5_models_context_length() {
+    // Without override: uses engine capacity
+    {
+        const json r = make_models_response("qwen4-35b", 131072, 0, 1700000000);
+        check(r["object"] == "list" && r["data"].size() == 1, "/v1/models returns list with 1 model");
+        const auto& m = r["data"][0];
+        check(m["id"] == "qwen4-35b" && m["context_length"] == 131072 && m["max_model_len"] == 131072,
+              "/v1/models exposes engine context_length and max_model_len");
+    }
+    // With smaller --max-context override: clamps down
+    {
+        const json r = make_models_response("qwen4-35b", 262144, 65536, 1700000000);
+        const auto& m = r["data"][0];
+        check(m["context_length"] == 65536 && m["max_model_len"] == 65536,
+              "/v1/models respects smaller --max-context override");
+    }
+    // With larger --max-context override: never advertises more than engine capacity
+    {
+        const json r = make_models_response("qwen4-35b", 65536, 262144, 1700000000);
+        const auto& m = r["data"][0];
+        check(m["context_length"] == 65536 && m["max_model_len"] == 65536,
+              "/v1/models does not exceed engine capacity when override is larger");
+    }
+}
+
+void test_p2_1_default_max_tokens_cli() {
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt = parse_serve_cli(3, argv);
+        check(opt.scfg.default_max_tokens == 4096 && opt.scfg.cap_max_tokens == 32768,
+              "CLI default_max_tokens stays 4096 by default");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--default-max-tokens", "8192"};
+        auto opt = parse_serve_cli(5, argv);
+        check(opt.scfg.default_max_tokens == 8192 && opt.scfg.cap_max_tokens == 32768 && opt.unknown_flags.empty(),
+              "CLI --default-max-tokens 8192 updates server config");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--default-max-tokens", "49152"};
+        auto opt = parse_serve_cli(5, argv);
+        check(opt.scfg.default_max_tokens == 49152 && opt.scfg.cap_max_tokens == 49152,
+              "CLI --default-max-tokens > 32768 raises cap_max_tokens accordingly");
+    }
+    {
+        bool threw = false;
+        try {
+            const char* argv[] = {"nefon-serve", "--default-max-tokens", "0"};
+            (void)parse_serve_cli(3, argv);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "CLI --default-max-tokens 0 throws invalid_argument");
+    }
+}
+
+void test_p2_3_anthropic_parity() {
+    // 1. thinking.budget_tokens
+    {
+        const json b = {{"thinking", {{"type", "enabled"}, {"budget_tokens", 1024}}}};
+        check(resolve_anthropic_think_budget(b, -1) == 1024,
+              "Anthropic thinking.budget_tokens overrides default server think_budget");
+        const json b_adaptive = {{"thinking", {{"type", "adaptive"}}}};
+        check(resolve_anthropic_think_budget(b_adaptive, 512) == 512,
+              "Anthropic thinking without budget_tokens falls back to server default");
+    }
+    // 2. output_config.effort -> ChatEncodeOptions.reasoning_effort + enable_thinking
+    {
+        const json b_max = {{"thinking", {{"type", "adaptive"}}}, {"output_config", {{"effort", "max"}}}};
+        auto opts = parse_anthropic_think_opts(b_max);
+        check(opts.enable_thinking.has_value() && *opts.enable_thinking == true && opts.reasoning_effort == "max",
+              "Anthropic thinking=adaptive + output_config.effort=max maps cleanly");
+        check(Qwen4ChatEncoder::normalize_thinking_controls(opts.enable_thinking, opts.reasoning_effort) == "xhigh",
+              "output_config.effort=max normalizes to Qwen4 xhigh");
+
+        const json b_low = {{"output_config", {{"effort", "LOW"}}}};
+        auto opts_low = parse_anthropic_think_opts(b_low);
+        check(opts_low.enable_thinking.has_value() && *opts_low.enable_thinking == true &&
+              Qwen4ChatEncoder::normalize_thinking_controls(opts_low.enable_thinking, opts_low.reasoning_effort) == "low",
+              "Anthropic output_config.effort=LOW enables thinking at low effort");
+
+        const json b_none = json::object();
+        auto opts_def = parse_anthropic_think_opts(b_none);
+        check(opts_def.enable_thinking.has_value() && *opts_def.enable_thinking == false,
+              "Anthropic default without thinking/effort keeps enable_thinking=false");
+    }
+    // 3. tool_result.is_error preserved
+    {
+        const json req = {
+            {"messages", {{
+                {"role", "user"},
+                {"content", {
+                    {{"type", "tool_result"}, {"tool_use_id", "toolu_1"}, {"is_error", true}, {"content", "FileNotFoundError: /tmp/x"}},
+                    {{"type", "tool_result"}, {"tool_use_id", "toolu_2"}, {"is_error", false}, {"content", "ok"}}
+                }}
+            }}}
+        };
+        json o_msgs, o_tools;
+        convert_anthropic_to_openai(req, o_msgs, o_tools);
+        check(o_msgs.size() == 2, "Anthropic tool_result blocks map to 2 tool messages");
+        check(o_msgs[0]["content"] == "[tool error] FileNotFoundError: /tmp/x",
+              "Anthropic tool_result is_error=true prefixes [tool error]");
+        check(o_msgs[1]["content"] == "ok",
+              "Anthropic tool_result is_error=false keeps content clean");
+    }
+    // 4. seed parsing
+    {
+        check(parse_request_seed(json{{"seed", 42}}, 999) == 42ULL,
+              "Anthropic seed integer is honored");
+        check(parse_request_seed(json::object(), 999) == 999ULL,
+              "Missing seed uses fallback");
+    }
+}
+
+void test_p2_4_sse_keep_alive() {
+    ToolCallStreamParser p(sample_tools(), "call_");
+    std::string content;
+    json emitted = json::array();
+    auto on_txt = [&](const std::string& t) { content += t; };
+    auto on_tc = [&](const json& tc) { emitted.push_back(tc); };
+
+    check(!p.is_buffering(), "ToolCallStreamParser starts not buffering");
+    p.feed("hello <tool_call>\n<function=read_file>\n<parameter=path>\n", on_txt, on_tc);
+    check(p.is_buffering(), "ToolCallStreamParser enters buffering inside <tool_call>");
+
+    SseKeepAlive ka(1000, 2000);
+    check(!ka.due(2500, p.is_buffering()), "keep-alive not due before interval");
+    check(!ka.due(5000, false), "keep-alive not due when not buffering");
+    check(ka.due(3000, p.is_buffering()), "keep-alive due once interval elapses while buffering");
+    ka.mark_emitted(3000);
+    check(!ka.due(4999, p.is_buffering()), "keep-alive resets timer after ping");
+    check(ka.due(5000, p.is_buffering()), "keep-alive fires again on next interval");
+
+    p.feed("/tmp/a\n</parameter>\n</function>\n</tool_call>", on_txt, on_tc);
+    check(!p.is_buffering() && emitted.size() == 1,
+          "ToolCallStreamParser exits buffering once </tool_call> completes");
+    check(std::string(SseKeepAlive::openai_ping_frame()) == ": ping\n\n",
+          "OpenAI SSE keep-alive uses RFC 8895 comment frame");
+    check(std::string(SseKeepAlive::anthropic_ping_frame()) == "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+          "Anthropic SSE keep-alive uses official ping event frame");
+}
+
+void test_stream_parser_hardening() {
+    // 1. Nested <tool_call>...</tool_call> inside write_file content streamed byte-by-byte!
+    {
+        const json t = json::parse(R"([
+          {"type":"function","function":{"name":"write_file","description":"",
+           "parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}
+        ])");
+        const std::string inner =
+            "Doc:\n<tool_call>\n<function=demo>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\n"
+            "Second:\n<tool_call>\n<function=demo2>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call>\nEnd";
+        const std::string stream =
+            "Prose before. <tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/nested.md\n</parameter>\n"
+            "<parameter=content>\n" + inner + "\n</parameter>\n</function>\n</tool_call> Prose after.";
+
+        ToolCallStreamParser p(t, "call_");
+        std::string content;
+        json emitted = json::array();
+        auto on_txt = [&](const std::string& s) { content += s; };
+        auto on_tc = [&](const json& tc) { emitted.push_back(tc); };
+
+        // Feed in 3-byte slices to stress partial tag boundaries
+        for (size_t i = 0; i < stream.size(); i += 3) {
+            p.feed(stream.substr(i, 3), on_txt, on_tc);
+        }
+        p.finish(on_txt, on_tc);
+
+        check(emitted.size() == 1, "streaming parser emits exactly 1 call for 2 nested <tool_call> snippets");
+        if (emitted.size() == 1) {
+            auto a = json::parse(emitted[0]["function"]["arguments"].get<std::string>());
+            check(a["path"] == "/tmp/nested.md" && a["content"] == inner,
+                  "streaming parser preserves nested <tool_call> snippets verbatim across 3-byte chunks");
+        }
+        check(content == "Prose before.  Prose after.", "streaming parser preserves prose before and after call");
+    }
+
+    // 2. Truncated stream (max_tokens cutoff mid-parameter) MUST NOT emit broken partial tool call
+    {
+        ToolCallStreamParser p(sample_tools(), "call_");
+        std::string content;
+        json emitted = json::array();
+        p.feed("<tool_call>\n<function=read_file>\n<parameter=path>\n/etc/hosts",
+               [&](const std::string& s) { content += s; },
+               [&](const json& tc) { emitted.push_back(tc); });
+        p.finish([&](const std::string& s) { content += s; },
+                 [&](const json& tc) { emitted.push_back(tc); });
+        check(emitted.empty() && !p.emitted_any_tool(),
+              "streaming finish() does NOT emit truncated mid-parameter tool call");
+        check(content.find("<tool_call>") != std::string::npos,
+              "streaming finish() flushes truncated block as raw content so finish_reason=length survives");
+    }
+
+    // 3. Complete </function> at EOF missing only </tool_call> DOES recover in finish()
+    {
+        ToolCallStreamParser p(sample_tools(), "call_");
+        std::string content;
+        json emitted = json::array();
+        p.feed("<tool_call>\n<function=read_file>\n<parameter=path>\n/etc/hosts\n</parameter>\n</function>",
+               [&](const std::string& s) { content += s; },
+               [&](const json& tc) { emitted.push_back(tc); });
+        p.finish([&](const std::string& s) { content += s; },
+                 [&](const json& tc) { emitted.push_back(tc); });
+        check(emitted.size() == 1 && p.emitted_any_tool(),
+              "streaming finish() recovers complete </function> missing only trailing </tool_call>");
+    }
+}
+
+void test_parallel_tool_cap_and_helpers() {
+    // 1. OpenAI parallel_tool_calls & Anthropic disable_parallel_tool_use
+    check(parse_allow_parallel_tool_calls(json::object(), false) == true, "OpenAI default parallel_tool_calls=true");
+    check(parse_allow_parallel_tool_calls(json{{"parallel_tool_calls", false}}, false) == false,
+          "OpenAI parallel_tool_calls=false respected");
+    check(parse_allow_parallel_tool_calls(json::object(), true) == true, "Anthropic default parallel_tool_use=true");
+    check(parse_allow_parallel_tool_calls(json{{"tool_choice", {{"type", "auto"}, {"disable_parallel_tool_use", true}}}}, true) == false,
+          "Anthropic disable_parallel_tool_use=true respected");
+
+    // 2. Non-stream cap
+    json tcs = json::array({{{"id", "c1"}}, {{"id", "c2"}}, {{"id", "c3"}}});
+    enforce_tool_call_cap(tcs, false);
+    check(tcs.size() == 1 && tcs[0]["id"] == "c1", "enforce_tool_call_cap trims to 1 call");
+
+    // 3. Streaming parser max_tools=1 cap
+    {
+        ToolCallStreamParser p(sample_tools(), "call_", true, 1);
+        std::string content;
+        json emitted = json::array();
+        std::string two_calls =
+            "<tool_call><function=read_file><parameter=path>/a</parameter></function></tool_call>"
+            "<tool_call><function=read_file><parameter=path>/b</parameter></function></tool_call>";
+        p.feed(two_calls,
+               [&](const std::string& s) { content += s; },
+               [&](const json& tc) { emitted.push_back(tc); });
+        p.finish([&](const std::string& s) { content += s; },
+                 [&](const json& tc) { emitted.push_back(tc); });
+        check(emitted.size() == 1 && p.reached_tool_cap(),
+              "ToolCallStreamParser(max_tools=1) emits exactly 1 call and sets reached_tool_cap()");
+    }
+
+    // 4. ThinkBudget short max_tokens headroom
+    check(compute_think_budget_limit(true, 1024, 128) == 43, "ThinkBudget max_tokens=128 cfg=1024 -> limit=43 (2/3 reserved for answer/tool)");
+    check(compute_think_budget_limit(true, 0, 192) == 64, "ThinkBudget max_tokens=192 -> limit=64");
+    check(compute_think_budget_limit(true, 0, 256) == 86, "ThinkBudget max_tokens=256 -> limit=86");
+    check(compute_think_budget_limit(true, 0, 1024) == 512, "ThinkBudget max_tokens=1024 auto -> limit=512");
+    check(compute_think_budget_limit(true, 900, 1024) == 768, "ThinkBudget max_tokens=1024 cfg=900 -> capped at 768");
+    check(compute_think_budget_limit(true, -1, 1024) == 0, "ThinkBudget cfg=-1 disabled");
+    check(compute_think_budget_limit(false, 0, 1024) == 0, "ThinkBudget start_in_think=false disabled");
+
+    // 5. StreamingStopWindow exact prefix hold-back & zero partial-stop leakage
+    {
+        StreamingStopWindow sw({"<END>", "STOP_HERE"});
+        std::string safe;
+        check(!sw.feed("hello world ", safe) && safe == "hello world ", "StopWindow passes non-stop chunk immediately");
+        check(!sw.feed("part <EN", safe) && safe == "part ", "StopWindow holds back partial '<EN' prefix");
+        check(sw.feed("D> trailing", safe) && safe.empty(), "StopWindow catches cross-chunk <END> with zero leaked prefix");
+
+        StreamingStopWindow sw2({"STOP_HERE"});
+        std::string out2;
+        check(!sw2.feed("ALPHA_ONE STOP", safe), "StopWindow holds back 'STOP' prefix");
+        out2 += safe;
+        check(sw2.feed("_HERE ALPHA_TWO", safe), "StopWindow triggers on '_HERE'");
+        out2 += safe;
+        check(out2 == "ALPHA_ONE ", "StopWindow emits exact 'ALPHA_ONE ' with zero leaked 'STOP'");
+
+        StreamingStopWindow sw3({"STOP_HERE"});
+        std::string out3;
+        check(!sw3.feed("hello STOP", safe), "StopWindow holds back trailing 'STOP'");
+        out3 += safe;
+        out3 += sw3.flush();
+        check(out3 == "hello STOP", "StopWindow flush() restores non-matching partial prefix at EOS");
+    }
+
+    // 6. preserve_anthropic_tool_input_order keeps exact key order
+    {
+        std::string raw_body = R"({
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "write_file",
+                     "input": {"z_key": 1, "a_key": 2, "m_key": 3}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}
+                ]}
+            ]
+        })";
+        json body = json::parse(raw_body);
+        json o_msgs, tools;
+        convert_anthropic_to_openai(body, o_msgs, tools);
+        preserve_anthropic_tool_input_order(raw_body, o_msgs);
+        std::string args = o_msgs[1]["tool_calls"][0]["function"]["arguments"].get<std::string>();
+        check(args == R"({"z_key":1,"a_key":2,"m_key":3})",
+              "preserve_anthropic_tool_input_order preserves z_key -> a_key -> m_key");
+    }
+}
+
+void test_session_guest_policy() {
+    // T8 scenario: 5000-token active session, 40-token title guest -> MUST protect
+    check(should_run_as_guest(5000, 40, 64, 8192, 0) == true,
+          "guest policy protects 5000-token session against 40-token title helper");
+    // Hermes long session (32K) + 1500-token summarizer -> MUST protect
+    check(should_run_as_guest(32000, 1500, 2500, 8192, 0) == true,
+          "guest policy protects 32K session against 1500-token side request");
+    // Short 341-token session + 709-token Hermes multi-turn -> MUST NOT hold short session hostage
+    check(should_run_as_guest(341, 709, 1500, 8192, 0) == false,
+          "guest policy lets 709-token conversation replace 341-token short session");
+    // 2161-token session + 6840-token new conversation -> MUST take over
+    check(should_run_as_guest(2161, 6840, 7050, 8192, 0) == false,
+          "guest policy lets larger 6840-token conversation replace 2161-token session");
+    // 4000-token session + 2500-token new conversation (> half session) -> MUST take over
+    check(should_run_as_guest(4000, 2500, 3000, 8192, 0) == false,
+          "guest policy lets >=50%-sized new conversation replace old session");
+    // 3 consecutive unrelated guests -> 4th takes over stale session
+    check(should_run_as_guest(10000, 500, 1000, 8192, 2) == true,
+          "guest policy protects up to 3rd consecutive guest");
+    check(should_run_as_guest(10000, 500, 1000, 8192, 3) == false,
+          "guest policy yields stale session after 3 consecutive unrelated guests");
+}
+
+void test_adaptive_spec_controller() {
+    // 1. Overhead steps (CUDA graph capture / LazyPHOTON refresh) never poison k_ms or m1_ms_per_tok
+    {
+        AdaptiveSpecController sc;
+        sc.init(true, 5, 0.6f, 4096, /*deterministic=*/false, /*prior_m1_ms=*/6.2f);
+        check(sc.m1_seeded && std::abs(sc.m1_ms_per_tok - 6.2f) < 0.01f,
+              "prior_m1_ms seeds controller immediately");
+        const float orig_k2 = sc.k_ms[2];
+        // Flagged overhead step (e.g. 140ms LazyPHOTON refresh)
+        sc.observe_spec(1, 2, 140.0, /*step_had_overhead=*/true);
+        check(!sc.spec_seeded[2] && std::abs(sc.k_ms[2] - orig_k2) < 0.01f,
+              "flagged overhead spec step does not seed or distort k_ms");
+        // Unflagged transient spike > 4x m1_ms_per_tok (40ms > 24.8ms) also rejected before seeding
+        sc.observe_spec(1, 2, 40.0, /*step_had_overhead=*/false);
+        check(!sc.spec_seeded[2],
+              "unflagged >4x M=1 spike rejected before spec_seeded");
+        // Normal steady-state step seeds cleanly
+        sc.observe_spec(1, 2, 11.2, /*step_had_overhead=*/false);
+        check(sc.spec_seeded[2] && std::abs(sc.k_ms[2] - 11.2f) < 0.01f,
+              "normal steady-state step seeds k_ms accurately");
+        // Flagged M=1 overhead (graph capture 180ms) does not poison m1_ms_per_tok
+        sc.observe_m1(180.0, /*step_had_overhead=*/true);
+        check(std::abs(sc.m1_ms_per_tok - 6.2f) < 0.01f,
+              "flagged overhead M=1 step does not poison m1_ms_per_tok");
+    }
+
+    // 2. Deterministic mode (explicit seed, T > 0): immune to wall-clock jitter
+    {
+        AdaptiveSpecController a, b;
+        a.init(true, 5, 0.6f, 1024, /*deterministic=*/true, 5.8f);
+        b.init(true, 5, 0.6f, 1024, /*deterministic=*/true, 5.8f);
+        const int acc_seq[] = {0, 1, 0, 0, 1, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2};
+        bool identical = true;
+        for (int i = 0; i < 16; ++i) {
+            if (a.use_spec != b.use_spec || a.cur_k != b.cur_k) identical = false;
+            if (a.use_spec) {
+                a.observe_spec(acc_seq[i], acc_seq[i] + 1, 8.5, false);
+                b.observe_spec(acc_seq[i], acc_seq[i] + 1, 21.0, false); // wildly different latency!
+            } else {
+                a.observe_m1(5.5, false);
+                b.observe_m1(14.0, false);
+            }
+        }
+        check(identical, "deterministic mode makes identical spec/M1 decisions despite wall-clock jitter");
+    }
+
+    // 3. Non-deterministic mode falls back to M=1 when spec true_ms_per_tok > 1.03x M=1 and recovers
+    {
+        AdaptiveSpecController sc;
+        sc.init(true, 5, 0.6f, 4096, /*deterministic=*/false, 6.0f);
+        for (int i = 0; i < 8; ++i) {
+            sc.observe_spec(0, 1, 11.5, false); // 11.5 ms/tok >> 6.0 ms/tok
+        }
+        check(!sc.use_spec && sc.m1_cooldown == 20,
+              "low-acc spec cleanly falls back to M=1 cooldown");
+        for (int i = 0; i < 20; ++i) sc.observe_m1(6.0, false);
+        check(sc.use_spec && sc.cur_k == 2,
+              "controller re-enables spec at K=2 after M=1 cooldown expires");
+    }
+}
+
+} // namespace
+
+int main() {
+    std::printf("== server helpers ==\n");
+    test_p0_2_empty_tools_gating();
+    test_p0_1_tool_choice();
+    test_p1_2_openai_usage_cached();
+    test_p1_3_photon_threshold_cli();
+    test_p1_5_models_context_length();
+    test_p2_1_default_max_tokens_cli();
+    test_p2_3_anthropic_parity();
+    test_p2_4_sse_keep_alive();
+    test_stream_parser_hardening();
+    test_parallel_tool_cap_and_helpers();
+    test_session_guest_policy();
+    test_adaptive_spec_controller();
+    std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
+    return g_fail ? 1 : 0;
+}

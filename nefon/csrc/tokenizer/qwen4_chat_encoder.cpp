@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace hf {
 
@@ -70,6 +71,84 @@ std::string Qwen4ChatEncoder::normalize_thinking_controls(
     return re.empty() ? "high" : re;
 }
 
+static nlohmann::json reorder_tool_results(const nlohmann::json& messages) {
+    // Faithful port of encoding_qwen4.py::_reorder_tool_results:
+    // Reorder each run of consecutive `tool` messages to match the preceding
+    // assistant's `tool_calls` order by `tool_call_id == tool_calls[].id`.
+    // Runs with missing/unknown ids are left untouched; side-effect free and idempotent.
+    nlohmann::json out = nlohmann::json::array();
+    std::unordered_map<std::string, size_t> id_index;
+
+    auto extract_id = [](const nlohmann::json& obj, const char* primary, const char* fallback) -> std::string {
+        const nlohmann::json* v = nullptr;
+        if (obj.contains(primary) && !obj[primary].is_null()) v = &obj[primary];
+        else if (fallback && obj.contains(fallback) && !obj[fallback].is_null()) v = &obj[fallback];
+        if (!v) return "";
+        if (v->is_string()) return v->get<std::string>();
+        return v->dump();
+    };
+
+    const size_t n = messages.size();
+    size_t i = 0;
+    while (i < n) {
+        const auto& m = messages[i];
+        const std::string role = m.value("role", "");
+        if (role == "assistant") {
+            id_index.clear();
+            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                const auto& tcs = m["tool_calls"];
+                for (size_t pos = 0; pos < tcs.size(); ++pos) {
+                    if (!tcs[pos].is_object()) continue;
+                    std::string cid = extract_id(tcs[pos], "id", "call_id");
+                    if (!cid.empty() && !id_index.count(cid)) {
+                        id_index.emplace(std::move(cid), pos);
+                    }
+                }
+            }
+            out.push_back(m);
+            ++i;
+            continue;
+        }
+        if (role != "tool") {
+            out.push_back(m);
+            ++i;
+            continue;
+        }
+
+        struct RunItem {
+            size_t pos;
+            size_t orig;
+            const nlohmann::json* msg;
+        };
+        std::vector<RunItem> run;
+        bool unresolved = false;
+        size_t off = 0;
+        while (i < n && messages[i].value("role", "") == "tool") {
+            const auto& tm = messages[i];
+            std::string cid = extract_id(tm, "tool_call_id", "id");
+            auto it = cid.empty() ? id_index.end() : id_index.find(cid);
+            if (it == id_index.end()) {
+                unresolved = true;
+                run.push_back({0, off, &tm});
+            } else {
+                run.push_back({it->second, off, &tm});
+            }
+            ++off;
+            ++i;
+        }
+        if (!unresolved) {
+            std::stable_sort(run.begin(), run.end(), [](const RunItem& a, const RunItem& b) {
+                if (a.pos != b.pos) return a.pos < b.pos;
+                return a.orig < b.orig;
+            });
+        }
+        for (const auto& item : run) {
+            out.push_back(*item.msg);
+        }
+    }
+    return out;
+}
+
 std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
     const nlohmann::json& messages,
     const nlohmann::json& tools,
@@ -89,6 +168,8 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
         }
         msgs.push_back(std::move(mc));
     }
+
+    msgs = reorder_tool_results(msgs);
 
     if (!opts.preserve_thinking) {
         int last_user = -1;
@@ -150,31 +231,40 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
             if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
                 for (const auto& tc : m["tool_calls"]) {
                     std::string fn_name;
-                    nlohmann::json args;
+                    nlohmann::json args_raw;
                     if (tc.contains("function") && tc["function"].is_object()) {
                         fn_name = tc["function"].value("name", "");
-                        args = tc["function"].value("arguments", nlohmann::json::object());
+                        args_raw = tc["function"].value("arguments", nlohmann::json::object());
                     } else {
                         fn_name = tc.value("name", "");
-                        args = tc.value("arguments", nlohmann::json::object());
+                        args_raw = tc.value("arguments", nlohmann::json::object());
                     }
-                    if (args.is_string()) {
-                        std::string as = strip_ws(args.get<std::string>());
-                        if (as.empty()) {
-                            args = nlohmann::json::object();
-                        } else {
+                    // Parse arguments with ordered_json so key order matches the model's emission
+                    // order instead of alphabetical sorting, preserving KV prefix cache / session-resume.
+                    nlohmann::ordered_json args = nlohmann::ordered_json::object();
+                    if (args_raw.is_string()) {
+                        std::string as = strip_ws(args_raw.get<std::string>());
+                        if (!as.empty()) {
                             try {
-                                args = nlohmann::json::parse(as);
+                                args = nlohmann::ordered_json::parse(as);
                             } catch (...) {
-                                args = nlohmann::json::object();
+                                args = nlohmann::ordered_json::object();
                             }
+                        }
+                    } else if (args_raw.is_object()) {
+                        try {
+                            args = nlohmann::ordered_json::parse(args_raw.dump());
+                        } catch (...) {
+                            args = nlohmann::ordered_json::object();
                         }
                     }
                     std::string body = "<function=" + fn_name + ">\n";
                     if (args.is_object()) {
                         for (auto it = args.begin(); it != args.end(); ++it) {
                             body += "<parameter=" + it.key() + ">\n";
-                            body += it.value().is_string() ? it.value().get<std::string>() : it.value().dump();
+                            body += it.value().is_string()
+                                ? it.value().get<std::string>()
+                                : it.value().dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
                             body += "\n</parameter>\n";
                         }
                     }
@@ -299,17 +389,58 @@ static bool boolean_from_text(const std::string& raw, bool& out) {
     return false;
 }
 
-static nlohmann::json decode_tool_param_value(const std::string& raw, const nlohmann::json& prop_schema) {
+static std::string strip_markdown_code_fence(const std::string& s) {
+    std::string t = strip_ws(s);
+    if (t.size() < 6 || t.compare(0, 3, "```") != 0) return t;
+    size_t nl = t.find('\n', 3);
+    if (nl == std::string::npos) return t;
+    size_t end_fence = t.rfind("```");
+    if (end_fence == std::string::npos || end_fence <= nl) return t;
+    return strip_ws(t.substr(nl + 1, end_fence - (nl + 1)));
+}
+
+static nlohmann::ordered_json decode_tool_param_value(const std::string& raw, const nlohmann::json& prop_schema) {
     const std::string kind = infer_schema_type(prop_schema);
     if (kind == "string") return raw;
     if (kind == "boolean") {
         bool b = false;
-        if (boolean_from_text(raw, b)) return nlohmann::json(b);
+        if (boolean_from_text(raw, b)) return nlohmann::ordered_json(b);
     }
     try {
-        // A number typed as a quoted string ("50") is the same drift; read past the quotes.
-        const std::string text = (kind == "integer" || kind == "number") ? unquote_json_string(raw) : raw;
-        nlohmann::json val = nlohmann::json::parse(text);
+        // A number typed as a quoted string ("50") or signed ("+50") is the same drift; read past it.
+        std::string text = (kind == "integer" || kind == "number")
+            ? strip_ws(unquote_json_string(strip_ws(raw)))
+            : strip_ws(raw);
+        if ((kind == "integer" || kind == "number") && text.size() >= 2 && text[0] == '+' &&
+            (std::isdigit(static_cast<unsigned char>(text[1])) || text[1] == '.')) {
+            text.erase(0, 1);
+        }
+        nlohmann::ordered_json val;
+        bool parsed_ok = false;
+        try {
+            val = nlohmann::ordered_json::parse(text);
+            parsed_ok = true;
+        } catch (...) {
+            if (kind == "object" || kind == "array") {
+                std::string unfenced = strip_markdown_code_fence(text);
+                if (unfenced != text) {
+                    val = nlohmann::ordered_json::parse(unfenced);
+                    parsed_ok = true;
+                }
+            }
+        }
+        if (!parsed_ok) return raw;
+
+        // Unwrap one layer of double-encoded JSON string for object/array properties (e.g. "\"{\\\"a\\\":1}\"")
+        if ((kind == "object" || kind == "array") && val.is_string()) {
+            try {
+                auto inner = nlohmann::ordered_json::parse(strip_markdown_code_fence(val.get<std::string>()));
+                if ((kind == "object" && inner.is_object()) || (kind == "array" && inner.is_array())) {
+                    return inner;
+                }
+            } catch (...) {}
+        }
+
         if (kind == "integer") {
             if (val.is_number_integer()) return val;
             if (val.is_number_float()) {
@@ -318,15 +449,106 @@ static nlohmann::json decode_tool_param_value(const std::string& raw, const nloh
             }
             return raw;
         }
-        if (kind == "number")  return val.is_number() ? val : nlohmann::json(raw);
-        if (kind == "boolean") return val.is_boolean() ? val : nlohmann::json(raw);
-        if (kind == "object")  return val.is_object() ? val : nlohmann::json(raw);
-        if (kind == "array")   return val.is_array() ? val : nlohmann::json(raw);
-        if (kind == "null")    return val.is_null() ? val : nlohmann::json(raw);
+        if (kind == "number")  return val.is_number() ? val : nlohmann::ordered_json(raw);
+        if (kind == "boolean") return val.is_boolean() ? val : nlohmann::ordered_json(raw);
+        if (kind == "object")  return val.is_object() ? val : nlohmann::ordered_json(raw);
+        if (kind == "array")   return val.is_array() ? val : nlohmann::ordered_json(raw);
+        if (kind == "null")    return val.is_null() ? val : nlohmann::ordered_json(raw);
         return val;
     } catch (...) {
         return raw;
     }
+}
+
+// Structural XML boundary finders for parse_tool_calls so literal </parameter>, </function>,
+// or nested <tool_call>...</tool_call> inside code/file-content parameters never truncate the value.
+static bool preceded_by_token_ws(const std::string& s, size_t pos, const char* suffix) {
+    const size_t slen = std::char_traits<char>::length(suffix);
+    size_t e = pos;
+    while (e > 0 && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\n' || s[e - 1] == '\r')) --e;
+    return e >= slen && s.compare(e - slen, slen, suffix) == 0;
+}
+
+static size_t find_tool_call_close(const std::string& s, size_t start) {
+    static const std::string OPEN = "<tool_call>";
+    static const std::string CLOSE = "</tool_call>";
+    size_t first_any = std::string::npos;
+    size_t search = start;
+    int depth = 0;
+    while (search < s.size()) {
+        size_t o = s.find(OPEN, search);
+        size_t c = s.find(CLOSE, search);
+        if (c == std::string::npos) break;
+        if (o != std::string::npos && o < c) {
+            ++depth;
+            search = o + OPEN.size();
+            continue;
+        }
+        if (depth > 0) {
+            --depth;
+            search = c + CLOSE.size();
+            continue;
+        }
+        if (first_any == std::string::npos) first_any = c;
+        if (preceded_by_token_ws(s, c, "</function>") || preceded_by_token_ws(s, c, "}")) {
+            // Guard against an unbalanced stray "</function>\n</tool_call>" inside a parameter
+            // followed later by the real outer "</parameter>\n</function>\n</tool_call>".
+            size_t after = c + CLOSE.size();
+            size_t next_open = s.find(OPEN, after);
+            size_t bound = (next_open == std::string::npos) ? s.size() : next_open;
+            size_t later_param = s.find("</parameter>", after);
+            size_t later_close = s.find(CLOSE, after);
+            if (later_param != std::string::npos && later_param < bound &&
+                later_close != std::string::npos && later_close < bound) {
+                search = c + CLOSE.size();
+                continue;
+            }
+            return c;
+        }
+        search = c + CLOSE.size();
+    }
+    return first_any;
+}
+
+static size_t find_parameter_close(const std::string& body, size_t start, const nlohmann::json& props) {
+    static const std::string PCLOSE = "</parameter>";
+    static const std::string POPEN  = "<parameter=";
+    const bool has_schema = props.is_object() && !props.empty();
+
+    size_t first_any = std::string::npos;
+    size_t fallback_unschemed = std::string::npos;
+    size_t search = start;
+    while (search < body.size()) {
+        size_t pc = body.find(PCLOSE, search);
+        if (pc == std::string::npos) break;
+        if (first_any == std::string::npos) first_any = pc;
+
+        size_t after = pc + PCLOSE.size();
+        while (after < body.size() &&
+               (body[after] == ' ' || body[after] == '\t' || body[after] == '\n' || body[after] == '\r')) {
+            ++after;
+        }
+        if (after == body.size()) {
+            return pc; // Final closing </parameter> right before </function>
+        }
+        if (body.compare(after, POPEN.size(), POPEN) == 0) {
+            size_t gt = body.find('>', after + POPEN.size());
+            if (gt != std::string::npos) {
+                std::string next_name = strip_ws(body.substr(after + POPEN.size(), gt - (after + POPEN.size())));
+                bool clean_name = !next_name.empty() &&
+                                  next_name.find('\n') == std::string::npos &&
+                                  next_name.find('<') == std::string::npos;
+                if (clean_name) {
+                    if (!has_schema || props.contains(next_name)) {
+                        return pc;
+                    }
+                    if (fallback_unschemed == std::string::npos) fallback_unschemed = pc;
+                }
+            }
+        }
+        search = pc + PCLOSE.size();
+    }
+    return (fallback_unschemed != std::string::npos) ? fallback_unschemed : first_any;
 }
 
 void Qwen4ChatEncoder::parse_tool_calls(
@@ -351,10 +573,33 @@ void Qwen4ChatEncoder::parse_tool_calls(
             break;
         }
         out_clean_content += content_raw.substr(pos, o - pos);
-        size_t c = content_raw.find(CLOSE, o + OPEN.size());
+        size_t c = find_tool_call_close(content_raw, o + OPEN.size());
+        bool implicit_close = false;
         if (c == std::string::npos) {
-            out_clean_content += content_raw.substr(o);
-            break;
+            // Recover an unclosed <tool_call> ONLY if the inner </function> or complete JSON object
+            // already closed before EOS; never emit a truncated partial call on max_tokens cutoff.
+            std::string tail = content_raw.substr(o + OPEN.size());
+            std::string tail_norm = tail;
+            tail_norm.erase(std::remove(tail_norm.begin(), tail_norm.end(), '\r'), tail_norm.end());
+            size_t fn_pos_t = tail_norm.find("<function=");
+            size_t fn_close_t = tail_norm.rfind("</function>");
+            bool has_complete_xml = (fn_pos_t != std::string::npos && fn_close_t != std::string::npos && fn_close_t > fn_pos_t);
+            bool has_complete_json = false;
+            if (!has_complete_xml) {
+                std::string tr = strip_ws(tail_norm);
+                if (tr.size() >= 2 && tr.front() == '{' && tr.back() == '}') {
+                    try {
+                        auto j = nlohmann::ordered_json::parse(tr);
+                        has_complete_json = j.is_object() && j.contains("name") && j["name"].is_string();
+                    } catch (...) {}
+                }
+            }
+            if (!has_complete_xml && !has_complete_json) {
+                out_clean_content += content_raw.substr(o);
+                break;
+            }
+            c = content_raw.size();
+            implicit_close = true;
         }
 
         std::string block = content_raw.substr(o + OPEN.size(), c - (o + OPEN.size()));
@@ -366,52 +611,89 @@ void Qwen4ChatEncoder::parse_tool_calls(
         if (fn_pos != std::string::npos && fn_end != std::string::npos) {
             std::string fn_name = strip_ws(block.substr(fn_pos + 10, fn_end - (fn_pos + 10)));
             nlohmann::json props = find_tool_properties(tools, fn_name);
-            nlohmann::json args = nlohmann::json::object();
-            size_t fn_close = block.find("</function>", fn_end + 1);
+            nlohmann::ordered_json args = nlohmann::ordered_json::object();
+            size_t fn_close = block.rfind("</function>");
+            if (fn_close != std::string::npos && fn_close <= fn_end) fn_close = std::string::npos;
             std::string body = (fn_close != std::string::npos)
                 ? block.substr(fn_end + 1, fn_close - (fn_end + 1))
                 : block.substr(fn_end + 1);
 
+            bool truncated_param = false;
             size_t p = 0;
             while (true) {
                 size_t ps = body.find("<parameter=", p);
                 if (ps == std::string::npos) break;
                 size_t pe = body.find('>', ps + 11);
-                if (pe == std::string::npos) break;
+                if (pe == std::string::npos) {
+                    truncated_param = true;
+                    break;
+                }
                 std::string pname = strip_ws(body.substr(ps + 11, pe - (ps + 11)));
-                size_t pc = body.find("</parameter>", pe + 1);
-                if (pc == std::string::npos) break;
-                std::string pval = body.substr(pe + 1, pc - (pe + 1));
+                size_t pc = find_parameter_close(body, pe + 1, props);
+                std::string pval;
+                if (pc == std::string::npos) {
+                    if (fn_close != std::string::npos) {
+                        // Complete </function> present: recover final parameter missing </parameter>
+                        pval = body.substr(pe + 1);
+                        p = body.size();
+                    } else {
+                        truncated_param = true;
+                        break;
+                    }
+                } else {
+                    pval = body.substr(pe + 1, pc - (pe + 1));
+                    p = pc + 12;
+                }
                 // Strip single leading/trailing newline from XML wrapper
                 if (!pval.empty() && pval.front() == '\n') pval.erase(0, 1);
                 if (!pval.empty() && pval.back() == '\n') pval.pop_back();
                 const nlohmann::json prop_schema =
                     (props.is_object() && props.contains(pname)) ? props[pname] : nlohmann::json();
                 args[pname] = decode_tool_param_value(pval, prop_schema);
-                p = pc + 12;
+                if (pc == std::string::npos) break;
             }
-            if (!fn_name.empty()) {
+            if (!fn_name.empty() && !truncated_param) {
                 out_tool_calls.push_back({
                     {"id", id_prefix + std::to_string(++call_idx)},
                     {"type", "function"},
                     {"function", {
                         {"name", fn_name},
-                        {"arguments", args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)}
+                        {"arguments", args.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace)}
                     }}
                 });
+            } else if (truncated_param) {
+                out_clean_content += content_raw.substr(o, (implicit_close ? c : c + CLOSE.size()) - o);
             }
         } else {
             // Fallback: JSON-encoded tool call inside <tool_call>{"name":..., "arguments":...}</tool_call>
             std::string trimmed = strip_ws(block);
             if (!trimmed.empty() && trimmed.front() == '{') {
                 try {
-                    auto j = nlohmann::json::parse(trimmed);
+                    auto j = nlohmann::ordered_json::parse(trimmed);
                     if (j.is_object() && j.contains("name") && j["name"].is_string()) {
                         std::string fn_name = strip_ws(j["name"].get<std::string>());
-                        nlohmann::json args = j.contains("arguments") ? j["arguments"] : nlohmann::json::object();
+                        nlohmann::ordered_json args = nlohmann::ordered_json::object();
+                        if (j.contains("arguments")) args = j["arguments"];
+                        else if (j.contains("parameters")) args = j["parameters"];
+                        if (args.is_string()) {
+                            try {
+                                auto parsed_args = nlohmann::ordered_json::parse(args.get<std::string>());
+                                if (parsed_args.is_object()) args = std::move(parsed_args);
+                            } catch (...) {}
+                        }
+                        if (args.is_object()) {
+                            nlohmann::json props = find_tool_properties(tools, fn_name);
+                            if (props.is_object() && !props.empty()) {
+                                for (auto it = args.begin(); it != args.end(); ++it) {
+                                    if (props.contains(it.key()) && it.value().is_string()) {
+                                        it.value() = decode_tool_param_value(it.value().get<std::string>(), props[it.key()]);
+                                    }
+                                }
+                            }
+                        }
                         std::string args_str = args.is_string()
                             ? args.get<std::string>()
-                            : args.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                            : args.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
                         if (!fn_name.empty()) {
                             out_tool_calls.push_back({
                                 {"id", id_prefix + std::to_string(++call_idx)},
@@ -426,7 +708,7 @@ void Qwen4ChatEncoder::parse_tool_calls(
                 } catch (...) {}
             }
         }
-        pos = c + CLOSE.size();
+        pos = implicit_close ? c : (c + CLOSE.size());
     }
     out_clean_content = strip_ws(out_clean_content);
 }
