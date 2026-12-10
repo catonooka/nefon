@@ -54,6 +54,12 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--vram-kv-cap") opt.ecfg.vram_kv_cap_override = std::stoi(next());
         else if (a == "--vram-arena-mib") opt.ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
+        else if (a == "--default-max-tokens") {
+            int dmt = std::stoi(next());
+            if (dmt < 1) throw std::invalid_argument("--default-max-tokens must be >= 1");
+            opt.scfg.default_max_tokens = dmt;
+            if (opt.scfg.cap_max_tokens < dmt) opt.scfg.cap_max_tokens = dmt;
+        }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
         else if (a == "--help" || a == "-h") {
@@ -74,7 +80,8 @@ inline void print_serve_usage() {
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] "
                 "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-mode-b] "
-                "[--vram-kv-cap <tok>] [--max-context <tok>] [--think-budget <tok>] [--session-resume]\n");
+                "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
+                "[--think-budget <tok>] [--session-resume]\n");
 }
 
 } // namespace hf

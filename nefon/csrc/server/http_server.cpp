@@ -634,6 +634,7 @@ void OpenAiHttpServer::run() {
             {"photon_vram_mib", engine_.vram_photon_mib()},
             {"tier2_kv_enabled", engine_.has_tier2_kv()},
             {"total_context_capacity", engine_.total_context_capacity()},
+            {"default_max_tokens", cfg_.default_max_tokens},
             {"prefix_ring_enabled", engine_.prefix_ring().enabled()}
         };
         res.set_content(j.dump(), "application/json");

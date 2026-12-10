@@ -281,6 +281,37 @@ void test_p1_5_models_context_length() {
     }
 }
 
+void test_p2_1_default_max_tokens_cli() {
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt = parse_serve_cli(3, argv);
+        check(opt.scfg.default_max_tokens == 4096 && opt.scfg.cap_max_tokens == 32768,
+              "CLI default_max_tokens stays 4096 by default");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--default-max-tokens", "8192"};
+        auto opt = parse_serve_cli(5, argv);
+        check(opt.scfg.default_max_tokens == 8192 && opt.scfg.cap_max_tokens == 32768 && opt.unknown_flags.empty(),
+              "CLI --default-max-tokens 8192 updates server config");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--default-max-tokens", "49152"};
+        auto opt = parse_serve_cli(5, argv);
+        check(opt.scfg.default_max_tokens == 49152 && opt.scfg.cap_max_tokens == 49152,
+              "CLI --default-max-tokens > 32768 raises cap_max_tokens accordingly");
+    }
+    {
+        bool threw = false;
+        try {
+            const char* argv[] = {"nefon-serve", "--default-max-tokens", "0"};
+            (void)parse_serve_cli(3, argv);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "CLI --default-max-tokens 0 throws invalid_argument");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -290,6 +321,7 @@ int main() {
     test_p1_2_openai_usage_cached();
     test_p1_3_photon_threshold_cli();
     test_p1_5_models_context_length();
+    test_p2_1_default_max_tokens_cli();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }
