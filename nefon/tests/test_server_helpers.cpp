@@ -91,11 +91,107 @@ void test_p0_2_empty_tools_gating() {
     }
 }
 
+void test_p0_1_tool_choice() {
+    const json t2 = sample_tools();
+    const json t1 = json::array({t2[0]});
+
+    // Omitted / auto
+    {
+        auto s = parse_tool_choice(json::object(), t2, false);
+        check(s.mode == ToolChoiceMode::Auto && !s.forces_tool() && s.forced_prefix().empty(),
+              "tool_choice omitted defaults to Auto");
+    }
+    // OpenAI "none" clears tools
+    {
+        json tools = t2;
+        auto s = parse_tool_choice(json{{"tool_choice", "none"}}, tools, false);
+        apply_tool_choice_to_tools(s, tools);
+        check(s.mode == ToolChoiceMode::None && tools.empty(), "OpenAI tool_choice='none' clears tools");
+    }
+    // Anthropic {"type":"none"} clears tools
+    {
+        json tools = t2;
+        auto s = parse_tool_choice(json{{"tool_choice", {{"type", "none"}}}}, tools, true);
+        apply_tool_choice_to_tools(s, tools);
+        check(s.mode == ToolChoiceMode::None && tools.empty(), "Anthropic tool_choice={type:none} clears tools");
+    }
+    // OpenAI "required" with multiple tools -> "<tool_call>\n<function="
+    {
+        auto s = parse_tool_choice(json{{"tool_choice", "required"}}, t2, false);
+        check(s.mode == ToolChoiceMode::Required && s.forced_prefix() == "<tool_call>\n<function=",
+              "OpenAI tool_choice='required' (multi-tool) forces <tool_call>\\n<function=");
+    }
+    // OpenAI "required" with 1 tool promotes to Named
+    {
+        auto s = parse_tool_choice(json{{"tool_choice", "required"}}, t1, false);
+        check(s.mode == ToolChoiceMode::Named && s.function_name == "read_file" &&
+              s.forced_prefix() == "<tool_call>\n<function=read_file>\n",
+              "tool_choice='required' with single tool promotes to Named");
+    }
+    // OpenAI named function
+    {
+        auto s = parse_tool_choice(
+            json{{"tool_choice", {{"type", "function"}, {"function", {{"name", "write_file"}}}}}}, t2, false);
+        check(s.mode == ToolChoiceMode::Named && s.function_name == "write_file" &&
+              s.forced_prefix() == "<tool_call>\n<function=write_file>\n",
+              "OpenAI named tool_choice forces specific function prefix");
+    }
+    // Anthropic {"type":"any"} and {"type":"tool","name":"read_file"}
+    {
+        auto s_any = parse_tool_choice(json{{"tool_choice", {{"type", "any"}}}}, t2, true);
+        check(s_any.mode == ToolChoiceMode::Required && s_any.forced_prefix() == "<tool_call>\n<function=",
+              "Anthropic tool_choice={type:any} forces tool call");
+        auto s_named = parse_tool_choice(json{{"tool_choice", {{"type", "tool"}, {"name", "read_file"}}}}, t2, true);
+        check(s_named.mode == ToolChoiceMode::Named && s_named.forced_prefix() == "<tool_call>\n<function=read_file>\n",
+              "Anthropic tool_choice={type:tool,name:...} forces named function");
+    }
+    // Unknown tool name throws
+    {
+        bool threw = false;
+        try {
+            (void)parse_tool_choice(
+                json{{"tool_choice", {{"type", "function"}, {"function", {{"name", "nonexistent"}}}}}}, t2, false);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "tool_choice with unknown tool name throws error");
+    }
+    // Required with empty tools throws
+    {
+        bool threw = false;
+        try {
+            (void)parse_tool_choice(json{{"tool_choice", "required"}}, json::array(), false);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "tool_choice='required' with empty tools throws error");
+    }
+    // Streaming parser accepts prefilled forced prefix + model continuation cleanly
+    {
+        ToolCallStreamParser parser(t2, "call_");
+        std::string out_text;
+        std::vector<json> out_tools;
+        parser.feed("<tool_call>\n<function=read_file>\n",
+                    [&](const std::string& s) { out_text += s; },
+                    [&](const json& tc) { out_tools.push_back(tc); });
+        check(parser.in_call() && out_tools.empty() && out_text.empty(),
+              "prefilled forced prefix enters in_call without emitting prose");
+        parser.feed("<parameter=path>\n/etc/hosts\n</parameter>\n</function>\n</tool_call>",
+                    [&](const std::string& s) { out_text += s; },
+                    [&](const json& tc) { out_tools.push_back(tc); });
+        parser.finish([&](const std::string& s) { out_text += s; },
+                      [&](const json& tc) { out_tools.push_back(tc); });
+        check(out_tools.size() == 1 && out_tools[0]["function"]["name"] == "read_file",
+              "forced prefix + model suffix parses complete streamed tool_call");
+    }
+}
+
 } // namespace
 
 int main() {
     std::printf("== server helpers ==\n");
     test_p0_2_empty_tools_gating();
+    test_p0_1_tool_choice();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

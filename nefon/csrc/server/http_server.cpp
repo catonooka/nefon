@@ -273,15 +273,78 @@ struct ThinkBudget {
     // phrase, then samples and emits the first token of the answer. Returns false when generation must stop.
     template <class Emit>
     bool force_close(HyperFoldEngine& eng, int64_t& pending, const SamplingParams& sp, uint64_t& step_ctr,
-                     int max_ctx, Emit&& emit) {
+                     int max_ctx, Emit&& emit, const std::vector<int64_t>* extra_after = nullptr) {
         in_think = false;
         std::vector<int64_t> seq;
-        seq.reserve(forced.size() + 1);
+        seq.reserve(forced.size() + 1 + (extra_after ? extra_after->size() : 0));
         seq.push_back(pending);
         seq.insert(seq.end(), forced.begin(), forced.end());
+        if (extra_after) seq.insert(seq.end(), extra_after->begin(), extra_after->end());
         if (eng.seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true; // no headroom; the loop's length check ends the request
         eng.forward_tokens(seq.data(), static_cast<int>(seq.size()), true);
         for (int64_t t : forced) {
+            if (!emit(t)) return false;
+        }
+        if (extra_after) {
+            for (int64_t t : *extra_after) {
+                if (!emit(t)) return false;
+            }
+        }
+        pending = eng.sample_token_gpu(sp, step_ctr++);
+        return emit(pending);
+    }
+};
+
+// Forces `<tool_call>\n<function=...>` right after `</think>` when tool_choice is required/named
+// and thinking is active. While waiting for `</think>`, speculative decoding is paused so `</think>`
+// always lands as a single uncommitted `pending` token.
+struct ToolChoiceForce {
+    bool waiting_close = false;
+    bool triggered = false;
+    int64_t close_id = 0;
+    std::vector<int64_t> tokens;
+
+    static ToolChoiceForce make(bool start_in_think,
+                                const std::vector<int64_t>& forced_ids,
+                                const Qwen4Tokenizer& tok) {
+        ToolChoiceForce f;
+        if (start_in_think && !forced_ids.empty()) {
+            f.waiting_close = true;
+            f.close_id = tok.think_close_id();
+            f.tokens = forced_ids;
+        }
+        return f;
+    }
+
+    bool active() const { return waiting_close; }
+    bool due() const { return triggered; }
+
+    void observe(int64_t tok_id) {
+        if (waiting_close && tok_id == close_id) {
+            waiting_close = false;
+            triggered = true;
+        }
+    }
+
+    const std::vector<int64_t>* consume_for_think_close() {
+        if (!waiting_close) return nullptr;
+        waiting_close = false;
+        triggered = false;
+        return &tokens;
+    }
+
+    template <class Emit>
+    bool inject(HyperFoldEngine& eng, int64_t& pending, const SamplingParams& sp, uint64_t& step_ctr,
+                int max_ctx, Emit&& emit) {
+        triggered = false;
+        if (tokens.empty()) return true;
+        std::vector<int64_t> seq;
+        seq.reserve(tokens.size() + 1);
+        seq.push_back(pending);
+        seq.insert(seq.end(), tokens.begin(), tokens.end());
+        if (eng.seq_len() + static_cast<int>(seq.size()) + 1 > max_ctx) return true;
+        eng.forward_tokens(seq.data(), static_cast<int>(seq.size()), true);
+        for (int64_t t : tokens) {
             if (!emit(t)) return false;
         }
         pending = eng.sample_token_gpu(sp, step_ctr++);
@@ -652,14 +715,31 @@ void OpenAiHttpServer::run() {
 
         std::vector<int64_t> prompt_ids;
         bool start_in_think = true;
+        ToolChoiceSpec tool_choice;
+        std::vector<int64_t> forced_tool_ids;
+        std::string forced_tool_text;
+        bool prefill_forced_tool = false;
         try {
+            tool_choice = parse_tool_choice(body, tools, /*is_anthropic=*/false);
+            apply_tool_choice_to_tools(tool_choice, tools);
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
             prompt_ids = chat_.render_tokens(body["messages"], tools, copts);
+            if (tool_choice.forces_tool()) {
+                forced_tool_text = tool_choice.forced_prefix();
+                for (const auto& seg : tool_choice.forced_segments()) {
+                    auto piece = tok_.tokenize_segment(seg.text, seg.allow_special);
+                    forced_tool_ids.insert(forced_tool_ids.end(), piece.begin(), piece.end());
+                }
+                if (!start_in_think && !forced_tool_ids.empty()) {
+                    prompt_ids.insert(prompt_ids.end(), forced_tool_ids.begin(), forced_tool_ids.end());
+                    prefill_forced_tool = true;
+                }
+            }
         } catch (const std::exception& e) {
             ++err_count_;
             res.status = 400;
-            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
             return;
         }
 
@@ -705,9 +785,11 @@ void OpenAiHttpServer::run() {
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
                 std::string acc_reasoning, acc_content, acc_raw;
+                if (prefill_forced_tool) acc_content = forced_tool_text;
                 std::string finish_reason = "length";
                 int out_tokens = 0;
 
@@ -721,6 +803,7 @@ void OpenAiHttpServer::run() {
                     if (req.is_connection_closed()) { finish_reason = "stop"; return false; }
                     ++out_tokens;
                     think.observe(tok_id);
+                    force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
                         finish_reason = "stop";
                         return false;
@@ -744,6 +827,9 @@ void OpenAiHttpServer::run() {
                 bool cont = emit_token(first_id);
                 uint64_t step_ctr = 1;
                 int64_t pending = first_id;
+                if (cont && force_tool.due()) {
+                    cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                }
 
                 // Self-tuning DFly2 adaptive controller: active across ALL temperatures (Prose, Vietnamese,
                 // <think> reasoning, Coding, JSON) with dynamic K ladder (5 <-> 3 <-> 2 <-> M=1 CUDA Graph)!
@@ -758,7 +844,7 @@ void OpenAiHttpServer::run() {
                     const int spec_room = engine_.has_dfly2()
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                    const bool can_spec = (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
+                    const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -775,7 +861,13 @@ void OpenAiHttpServer::run() {
                         cont = emit_token(pending);
                         spec.observe_m1(step_ms);
                     }
-                    if (cont && think.due()) cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                    if (cont && force_tool.due()) {
+                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                    }
+                    if (cont && think.due()) {
+                        cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
+                                                 force_tool.consume_for_think_close());
+                    }
                 }
 
                 std::string rem = utf8.flush();
@@ -851,6 +943,7 @@ void OpenAiHttpServer::run() {
         auto sp_prompt = std::make_shared<std::vector<int64_t>>(std::move(prompt_ids));
         auto sp_tools  = std::make_shared<nlohmann::json>(std::move(tools));
         auto sp_stops  = std::make_shared<std::vector<std::string>>(std::move(stops));
+        auto sp_forced_ids = std::make_shared<std::vector<int64_t>>(std::move(forced_tool_ids));
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
@@ -887,6 +980,7 @@ void OpenAiHttpServer::run() {
                     auto t_prefill = std::chrono::steady_clock::now();
 
                     auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                    auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
                     ToolCallStreamParser tc_parser(tdefs, call_prefix);
                     Utf8StreamDecoder utf8;
@@ -916,6 +1010,9 @@ void OpenAiHttpServer::run() {
                             {"choices", {{{"index", 0}, {"delta", {{"tool_calls", nlohmann::json::array({tc})}}}, {"finish_reason", nullptr}}}}
                         });
                     };
+                    if (prefill_forced_tool) {
+                        tc_parser.feed(forced_tool_text, emit_content_delta, emit_tool_delta);
+                    }
 
                     SamplingParams sp{};
                     sp.temperature = temperature;
@@ -930,6 +1027,7 @@ void OpenAiHttpServer::run() {
                         }
                         ++out_tokens;
                         think.observe(tok_id);
+                        force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) {
                             finish_reason = "stop";
                             return false;
@@ -964,6 +1062,10 @@ void OpenAiHttpServer::run() {
                     flush_sse();
                     uint64_t step_ctr = 1;
                     int64_t pending = first_id;
+                    if (cont && force_tool.due()) {
+                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                        flush_sse();
+                    }
 
                     AdaptiveSpecController spec;
                     spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature, static_cast<int>(pids.size()));
@@ -976,7 +1078,7 @@ void OpenAiHttpServer::run() {
                         const int spec_room = engine_.has_dfly2()
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                        const bool can_spec = (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
+                        const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -995,8 +1097,13 @@ void OpenAiHttpServer::run() {
                             flush_sse();
                             spec.observe_m1(step_ms);
                         }
+                        if (cont && force_tool.due()) {
+                            cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                            flush_sse();
+                        }
                         if (cont && think.due()) {
-                            cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                            cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
+                                                     force_tool.consume_for_think_close());
                             flush_sse();
                         }
                     }
@@ -1087,6 +1194,8 @@ void OpenAiHttpServer::run() {
             body = nlohmann::json::parse(req.body);
             nlohmann::json o_msgs, o_tools;
             convert_anthropic_to_openai(body, o_msgs, o_tools);
+            ToolChoiceSpec tc = parse_tool_choice(body, o_tools, /*is_anthropic=*/true);
+            apply_tool_choice_to_tools(tc, o_tools);
             ChatEncodeOptions copts = parse_anthropic_think_opts(body);
             auto pids = chat_.render_tokens(o_msgs, o_tools, copts);
             res.set_content(nlohmann::json{{"input_tokens", pids.size()}}.dump(), "application/json");
@@ -1147,11 +1256,28 @@ void OpenAiHttpServer::run() {
         ChatEncodeOptions copts = parse_anthropic_think_opts(body);
         std::vector<int64_t> prompt_ids;
         bool start_in_think = false;
+        ToolChoiceSpec tool_choice;
+        std::vector<int64_t> forced_tool_ids;
+        std::string forced_tool_text;
+        bool prefill_forced_tool = false;
         try {
             convert_anthropic_to_openai(body, o_msgs, tools);
+            tool_choice = parse_tool_choice(body, tools, /*is_anthropic=*/true);
+            apply_tool_choice_to_tools(tool_choice, tools);
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
             prompt_ids = chat_.render_tokens(o_msgs, tools, copts);
+            if (tool_choice.forces_tool()) {
+                forced_tool_text = tool_choice.forced_prefix();
+                for (const auto& seg : tool_choice.forced_segments()) {
+                    auto piece = tok_.tokenize_segment(seg.text, seg.allow_special);
+                    forced_tool_ids.insert(forced_tool_ids.end(), piece.begin(), piece.end());
+                }
+                if (!start_in_think && !forced_tool_ids.empty()) {
+                    prompt_ids.insert(prompt_ids.end(), forced_tool_ids.begin(), forced_tool_ids.end());
+                    prefill_forced_tool = true;
+                }
+            }
         } catch (const std::exception& e) {
             ++err_count_;
             res.status = 400;
@@ -1194,9 +1320,11 @@ void OpenAiHttpServer::run() {
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
                 std::string acc_reasoning, acc_content;
+                if (prefill_forced_tool) acc_content = forced_tool_text;
                 std::string stop_reason = "max_tokens";
                 int out_tokens = 0;
 
@@ -1210,6 +1338,7 @@ void OpenAiHttpServer::run() {
                     if (req.is_connection_closed()) { stop_reason = "end_turn"; return false; }
                     ++out_tokens;
                     think.observe(tok_id);
+                    force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
                         stop_reason = "end_turn";
                         return false;
@@ -1232,6 +1361,9 @@ void OpenAiHttpServer::run() {
                 bool cont = emit_token(first_id);
                 uint64_t step_ctr = 1;
                 int64_t pending = first_id;
+                if (cont && force_tool.due()) {
+                    cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                }
 
                 AdaptiveSpecController spec;
                 spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()));
@@ -1241,7 +1373,7 @@ void OpenAiHttpServer::run() {
                     const int spec_room = engine_.has_dfly2()
                         ? (max_ctx - engine_.seq_len() - 1)
                         : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                    const bool can_spec = (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
+                    const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, spec_room);
                         auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -1256,7 +1388,13 @@ void OpenAiHttpServer::run() {
                         cont = emit_token(pending);
                         spec.observe_m1(step_ms);
                     }
-                    if (cont && think.due()) cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                    if (cont && force_tool.due()) {
+                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_token);
+                    }
+                    if (cont && think.due()) {
+                        cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
+                                                 force_tool.consume_for_think_close());
+                    }
                 }
 
                 std::string rem = utf8.flush();
@@ -1342,6 +1480,7 @@ void OpenAiHttpServer::run() {
         auto sp_prompt = std::make_shared<std::vector<int64_t>>(std::move(prompt_ids));
         auto sp_tools  = std::make_shared<nlohmann::json>(std::move(tools));
         auto sp_stops  = std::make_shared<std::vector<std::string>>(std::move(stops));
+        auto sp_forced_ids = std::make_shared<std::vector<int64_t>>(std::move(forced_tool_ids));
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
@@ -1477,8 +1616,12 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                    auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
                     ToolCallStreamParser tc_parser(tdefs, call_prefix);
+                    if (prefill_forced_tool) {
+                        tc_parser.feed(forced_tool_text, emit_text_delta, emit_tool_block);
+                    }
                     Utf8StreamDecoder utf8;
                     std::string stop_reason = "max_tokens";
                     std::string acc_content_stop;
@@ -1494,6 +1637,7 @@ void OpenAiHttpServer::run() {
                         if (!sink.is_writable()) { stop_reason = "end_turn"; return false; }
                         ++out_tokens;
                         think.observe(tok_id);
+                        force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
@@ -1519,6 +1663,10 @@ void OpenAiHttpServer::run() {
                     flush_ev();
                     uint64_t step_ctr = 1;
                     int64_t pending = first_id;
+                    if (cont && force_tool.due()) {
+                        cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                        flush_ev();
+                    }
 
                     AdaptiveSpecController spec;
                     spec.init(engine_.has_spec_drafter(), engine_.spec_max_draft_k(), sp.temperature, static_cast<int>(pids.size()));
@@ -1528,7 +1676,7 @@ void OpenAiHttpServer::run() {
                         const int spec_room = engine_.has_dfly2()
                             ? (max_ctx - engine_.seq_len() - 1)
                             : std::min(max_ctx - engine_.seq_len() - 1, engine_.mtp_remaining_slots() - 1);
-                        const bool can_spec = (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
+                        const bool can_spec = !force_tool.active() && (spec.use_spec || engine_.has_ngram_lookup_match(pending)) && (spec_room >= 1);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, spec_room);
                             auto r = engine_.decode_step_speculative(pending, k_req, sp, step_ctr++);
@@ -1545,8 +1693,13 @@ void OpenAiHttpServer::run() {
                             flush_ev();
                             spec.observe_m1(step_ms);
                         }
+                        if (cont && force_tool.due()) {
+                            cont = force_tool.inject(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                            flush_ev();
+                        }
                         if (cont && think.due()) {
-                            cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok);
+                            cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
+                                                     force_tool.consume_for_think_close());
                             flush_ev();
                         }
                     }

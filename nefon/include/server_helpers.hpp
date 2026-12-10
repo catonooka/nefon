@@ -33,6 +33,129 @@ inline void parse_tool_calls_if_enabled(
     Qwen4ChatEncoder::parse_tool_calls(content_raw, out_clean_content, out_tool_calls, tools, id_prefix);
 }
 
+enum class ToolChoiceMode { Auto, None, Required, Named };
+
+struct ToolChoiceSpec {
+    ToolChoiceMode mode = ToolChoiceMode::Auto;
+    std::string function_name;
+
+    bool forces_tool() const {
+        return mode == ToolChoiceMode::Required || mode == ToolChoiceMode::Named;
+    }
+
+    std::string forced_prefix() const {
+        if (mode == ToolChoiceMode::Named && !function_name.empty()) {
+            return "<tool_call>\n<function=" + function_name + ">\n";
+        }
+        if (mode == ToolChoiceMode::Required) {
+            return "<tool_call>\n<function=";
+        }
+        return "";
+    }
+
+    std::vector<EncodeSegment> forced_segments() const {
+        if (mode == ToolChoiceMode::Named && !function_name.empty()) {
+            return {{"<tool_call>\n", true}, {"<function=" + function_name + ">\n", false}};
+        }
+        if (mode == ToolChoiceMode::Required) {
+            return {{"<tool_call>\n", true}, {"<function=", false}};
+        }
+        return {};
+    }
+};
+
+inline std::string tool_name_from_def(const nlohmann::json& tool) {
+    if (!tool.is_object()) return "";
+    if (tool.contains("function") && tool["function"].is_object()) {
+        return tool["function"].value("name", "");
+    }
+    return tool.value("name", "");
+}
+
+inline bool tools_contain_name(const nlohmann::json& tools, const std::string& name) {
+    if (!tools.is_array() || name.empty()) return false;
+    for (const auto& t : tools) {
+        if (tool_name_from_def(t) == name) return true;
+    }
+    return false;
+}
+
+// Parse OpenAI (`"auto"|"none"|"required"|{"type":"function","function":{"name":...}}`)
+// or Anthropic (`{"type":"auto"|"none"|"any"}|{"type":"tool","name":...}`) tool_choice.
+inline ToolChoiceSpec parse_tool_choice(
+    const nlohmann::json& body,
+    const nlohmann::json& tools,
+    bool is_anthropic = false
+) {
+    ToolChoiceSpec spec;
+    if (!body.contains("tool_choice") || body["tool_choice"].is_null()) {
+        return spec;
+    }
+    const auto& tc = body["tool_choice"];
+    if (tc.is_string()) {
+        const std::string s = tc.get<std::string>();
+        if (s == "auto") {
+            spec.mode = ToolChoiceMode::Auto;
+        } else if (s == "none") {
+            spec.mode = ToolChoiceMode::None;
+        } else if (s == "required" || s == "any") {
+            spec.mode = ToolChoiceMode::Required;
+        } else {
+            throw std::runtime_error("Unsupported tool_choice: " + s);
+        }
+    } else if (tc.is_object()) {
+        const std::string t = tc.value("type", "");
+        if (t == "auto" || t.empty()) {
+            spec.mode = ToolChoiceMode::Auto;
+        } else if (t == "none") {
+            spec.mode = ToolChoiceMode::None;
+        } else if (t == "required" || t == "any") {
+            spec.mode = ToolChoiceMode::Required;
+        } else if (t == "function" || t == "tool") {
+            std::string fn_name;
+            if (tc.contains("function") && tc["function"].is_object()) {
+                fn_name = tc["function"].value("name", "");
+            } else if (tc.contains("name") && tc["name"].is_string()) {
+                fn_name = tc["name"].get<std::string>();
+            }
+            if (fn_name.empty()) {
+                throw std::runtime_error("tool_choice requires a non-empty function/tool name");
+            }
+            spec.mode = ToolChoiceMode::Named;
+            spec.function_name = std::move(fn_name);
+        } else {
+            throw std::runtime_error(
+                std::string("Unsupported ") + (is_anthropic ? "Anthropic" : "OpenAI") + " tool_choice type: " + t);
+        }
+    } else {
+        throw std::runtime_error("tool_choice must be a string or object");
+    }
+
+    if (spec.mode == ToolChoiceMode::Required) {
+        if (!tools.is_array() || tools.empty()) {
+            throw std::runtime_error("tool_choice requires at least one tool definition");
+        }
+        if (tools.size() == 1) {
+            std::string sole = tool_name_from_def(tools[0]);
+            if (!sole.empty()) {
+                spec.mode = ToolChoiceMode::Named;
+                spec.function_name = std::move(sole);
+            }
+        }
+    } else if (spec.mode == ToolChoiceMode::Named) {
+        if (!tools_contain_name(tools, spec.function_name)) {
+            throw std::runtime_error("tool_choice references unknown tool: " + spec.function_name);
+        }
+    }
+    return spec;
+}
+
+inline void apply_tool_choice_to_tools(const ToolChoiceSpec& spec, nlohmann::json& tools) {
+    if (spec.mode == ToolChoiceMode::None) {
+        tools = nlohmann::json::array();
+    }
+}
+
 // Incremental SSE splitter separating normal assistant text from <tool_call>...</tool_call> blocks
 // so OpenAI-compatible coding agents receive streaming delta.content AND delta.tool_calls.
 // When `enabled` is false (e.g. tools=[] or tool_choice="none"), passes all text straight through.
