@@ -21,6 +21,10 @@ struct ServerConfig {
     int cap_max_tokens = 65536;
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
     std::string model_dir;        // model weights dir; enables the vision tower
+    // Cap on <think> tokens per request, so a turn still ends in an answer or tool call:
+    // >0 fixed budget, 0 = half of the request's max_tokens, <0 off (the default: forcing
+    // </think> changes what the model writes, so an operator has to ask for it).
+    int think_budget = -1;
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).

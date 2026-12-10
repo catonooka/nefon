@@ -26,6 +26,15 @@ What it checks
       This is the range where an opt-in front anchor of 8,192 no longer fits.
   T6  decode speed: cold turn vs cache-hit turn on a long generation, with the DFly2
       acceptance rate, to show whether a warm-turn speedup is skipped work or not.
+  T7  a PHOTON conversation (33K): the same follow-up turn straight after turn 1, and
+      again after an unrelated conversation replaced what the server held. Both must
+      restore, stay fast and keep the needles.
+  T8  a short conversation (5K, no PHOTON; needs "guest"): turns resume in place, and a
+      small unrelated request must not cost the session its state: the next turn restores
+      the same count and answers the same as without the guest request.
+  T9  dead clients (needs the "cancel" feature): a non-streaming request whose client
+      disconnects, and a 134K-token prefill whose client disconnects, must both stop and
+      leave the server idle and usable.
 
 `--expect-capture auto|yes|no` says whether the server captures PHOTON prefills into the
 ring. `auto` reads it off T3 instead of trusting a build label. Requests are greedy and
@@ -57,6 +66,7 @@ WORDS = ["COBALT", "EMBER", "ORION", "HELIOS", "FROST", "ZEPHYR", "QUARTZ", "NOV
 
 HIT_RATIO_MIN = 0.97      # T2 / T4: share of the prompt a cache-hit turn must restore
 WARM_PREFILL_MAX = 0.35   # T2: warm prefill time as a fraction of the cold turn
+ROUTE_PREFILL_MAX = 0.75  # T7: same, for a ring restore, which also replays the cold span refresh (~1 s fixed)
 RECALL_DROP_MAX = 0       # T4: needles (of 3 * samples) a warm turn may lose versus the cold turn
 
 
@@ -407,7 +417,8 @@ def test_t1_health(url):
         return "FAIL", {"error": f"/health HTTP {st}"}
     rec = {"photon": h.get("photon_enabled"), "dfly2": h.get("dfly2_enabled"),
            "prefix_ring": h.get("prefix_ring_enabled"), "vram_kv_tokens": h.get("max_context_tokens"),
-           "capacity_tokens": h.get("total_context_capacity")}
+           "capacity_tokens": h.get("total_context_capacity"),
+           "version": h.get("version"), "features": h.get("features", [])}
     if not (rec["photon"] and rec["dfly2"] and rec["prefix_ring"]):
         rec["error"] = "server must run with PHOTON, DFly2 and the prefix ring enabled"
         return "FAIL", rec
@@ -472,14 +483,34 @@ def test_t2_long_agent(url, sizer, expect_capture, target):
         msgs.append({"role": "assistant", "content": "", "tool_calls": [tc]})
         msgs.append({"role": "tool", "tool_call_id": tc.get("id", f"call_{i}"), "content": result})
 
-    final_q = ("\n\nNo more tools. Answer in exactly this format, one line each, and nothing else:\n"
+    # Four tool turns in a row make a tool call the likely next move; say plainly that this
+    # turn is not one, or the reply is a tool call and the recall question goes unanswered.
+    final_q = ("\n\nNo more tools. Do not call any tool in this reply and do not write code. "
+               "Answer from the archive above in exactly this format, one line each, and nothing else:\n"
                "ALPHA=<passkey>\nBETA=<passkey>\nGAMMA=<passkey>\nF=<fahrenheit value>")
     msgs.append({"role": "user", "content": final_q})
-    final = chat(url, msgs, max_tokens=160)
+    final = chat(url, msgs, max_tokens=400)
+    # A passkey question about "the archive" with a database tool in reach: the model
+    # sometimes tries the tool first although the turn forbids it. Follow the agent
+    # protocol, report the tool as offline, ask once more, and judge the recall then.
+    tool_rounds = 0
+    while final["tool_calls"] and tool_rounds < 2:
+        for k, tc in enumerate(final["tool_calls"]):
+            msgs.append({"role": "assistant", "content": final["content"], "tool_calls": [tc]})
+            msgs.append({"role": "tool", "tool_call_id": tc.get("id", f"final_{tool_rounds}_{k}"),
+                         "content": "Error: this tool is offline in this environment. Nothing can be queried; "
+                                    "use the archive in the conversation."})
+        msgs.append({"role": "user", "content": "That failed. Do not call any tool. From the archive above, answer in "
+                                                "exactly this format:\nALPHA=<passkey>\nBETA=<passkey>\nGAMMA=<passkey>\nF=<fahrenheit value>"})
+        final = chat(url, msgs, max_tokens=400)
+        tool_rounds += 1
     frow = turn_row(final)
     found = [n for n in needles if n in final["content"]]
     frow.update({"turn": len(turns) + 1, "needles_found": len(found), "has_fahrenheit": "70.52" in final["content"],
-                 "content": final["content"][:200]})
+                 "content": final["content"][:200], "tool_rounds": tool_rounds})
+    if final["tool_calls"]:
+        called = [tc.get("function", {}).get("name") for tc in final["tool_calls"]]
+        failures.append(f"final turn kept calling tools ({', '.join(str(c) for c in called)}) instead of answering")
     if len(found) != len(needles):
         failures.append(f"final answer names {len(found)} of {len(needles)} passkeys")
     if not frow["has_fahrenheit"]:
@@ -549,14 +580,22 @@ def test_t4_paired_recall(url, sizer, expect_capture, samples, target):
                             "(engine is not deterministic; paired comparisons are noisy)")
     if expect_capture:
         for r in rows:
-            # The warm turn restores turn 1 up to the last 2,048 boundary that lies
-            # before the 256-token probe: floor((turn1 - 256) / 2048) * 2048. The new
-            # suffix (tool call, tool result, question) is ~1,000 tokens by design.
+            # A ring leaf restores turn 1 up to the last 2,048 boundary that lies before
+            # the 256-token probe: floor((turn1 - 256) / 2048) * 2048. A server that
+            # resumes the live session restores the whole of turn 1's prompt instead.
+            # The new suffix (tool call, tool result, question) is ~1,000 tokens by design.
             expected = ((r["cold"]["prompt_tokens"] - 256) // 2048) * 2048
             r["expected_cached"] = expected
-            if r["warm"]["cached"] != expected:
-                failures.append(f"sample {r['sample']}: warm turn restored {r['warm']['cached']} tokens, "
-                                f"expected {expected} (the last 2,048 boundary of turn 1)")
+            got = r["warm"]["cached"]
+            # A restored turn's exact suffix leaves a deeper ring boundary behind (its last
+            # 2,048 mark, which needs no probe margin), so a later turn may restore more.
+            deeper = expected < got < r["cold"]["prompt_tokens"] and got % 2048 == 0
+            r["route"] = ("session-resume" if got == r["cold"]["prompt_tokens"] else
+                          "ring" if got == expected else "ring, deeper leaf" if deeper else "none")
+            if got != expected and got != r["cold"]["prompt_tokens"] and not deeper:
+                failures.append(f"sample {r['sample']}: warm turn restored {got} tokens, expected {expected} "
+                                f"(the last 2,048 boundary of turn 1), a deeper 2,048 mark, or "
+                                f"{r['cold']['prompt_tokens']} (a session resume)")
     for r in rows:
         for which in ("cold", "warm"):
             if r[f"{which}_tool_call"]:
@@ -614,6 +653,154 @@ def test_t6_decode(url, sizer, expect_capture):
     return "MEASURE", rec
 
 
+def needle_hits(needles, reply):
+    return [n in reply["content"] for n in needles]
+
+
+def test_t7_routes(url, sizer, samples, target):
+    """The same follow-up turn straight after turn 1, and again after another conversation."""
+    rows = []
+    for i in range(samples):
+        doc, needles = sizer.build(target, [0.15, 0.50, 0.85], ["ALPHA", "BETA", "GAMMA"])
+        base = [{"role": "system", "content": SYSTEM_RECALL}, {"role": "user", "content": doc + NEEDLE_Q3}]
+        cold = chat(url, base, max_tokens=160)
+        follow = base + [
+            {"role": "assistant", "content": cold["content"]},
+            {"role": "user", "content": "\n\nState the three passkeys again, in the same format and nothing else."},
+        ]
+        direct = chat(url, follow, max_tokens=160)
+        # An unrelated conversation: another system prompt, long enough to take over the server.
+        other, _ = sizer.build(12000, [], [])
+        chat(url, [{"role": "system", "content": SYSTEM_AGENT},
+                   {"role": "user", "content": other + "\n\nReply with the single word OK and nothing else."}], max_tokens=8)
+        again = chat(url, follow, max_tokens=160)
+        boundary = ((cold["usage"]["prompt_tokens"] - 256) // 2048) * 2048
+        rows.append({"sample": i, "needles": needles, "ring_boundary": boundary, "turn1_prompt": cold["usage"]["prompt_tokens"],
+                     "cold_hits": needle_hits(needles, cold), "direct_hits": needle_hits(needles, direct),
+                     "again_hits": needle_hits(needles, again),
+                     "cold": turn_row(cold), "direct": turn_row(direct), "again": turn_row(again),
+                     "direct_answer": direct["content"][:100], "again_answer": again["content"][:100]})
+    n = len(rows) * 3
+    cold_n = sum(sum(r["cold_hits"]) for r in rows)
+    direct_n = sum(sum(r["direct_hits"]) for r in rows)
+    again_n = sum(sum(r["again_hits"]) for r in rows)
+    failures = []
+    for r in rows:
+        for which in ("direct", "again"):
+            if r[which]["cached"] < r["ring_boundary"]:
+                failures.append(f"sample {r['sample']}: {which} follow-up restored {r[which]['cached']} tokens, "
+                                f"expected >= {r['ring_boundary']} (the ring leaf of turn 1)")
+            if r[which]["prompt_ms"] > ROUTE_PREFILL_MAX * r["cold"]["prompt_ms"]:
+                failures.append(f"sample {r['sample']}: {which} follow-up prefill {r[which]['prompt_ms']:.0f} ms vs cold "
+                                f"{r['cold']['prompt_ms']:.0f} ms, expected <= {ROUTE_PREFILL_MAX:.0%} of cold")
+    if direct_n < cold_n - RECALL_DROP_MAX:
+        failures.append(f"follow-up straight after turn 1 lost needles: {direct_n}/{n} vs cold {cold_n}/{n}")
+    if again_n < cold_n - RECALL_DROP_MAX:
+        failures.append(f"follow-up after another conversation lost needles: {again_n}/{n} vs cold {cold_n}/{n}")
+    rec = {"samples": samples, "target_tokens": target, "needles": n,
+           "cold_recall": cold_n, "direct_recall": direct_n, "again_recall": again_n,
+           "direct_cached": [r["direct"]["cached"] for r in rows], "again_cached": [r["again"]["cached"] for r in rows],
+           "failures": failures, "rows": rows}
+    return ("PASS" if not failures else "FAIL"), rec
+
+
+def test_t8_guest(url, sizer, target):
+    """A small unrelated request must not cost the session its state."""
+    health = json.loads(urllib.request.urlopen(url + "/health").read().decode())
+    if "session_resume" not in health.get("features", []):
+        return "MEASURE", {"error": "not exercised: session resume is off on this server "
+                                    "(--session-resume enables it and the guest requests with it)"}
+    again = "\n\nState the three passkeys again, in the same format and nothing else."
+    # Short enough for an exact prefill (no PHOTON): the case an in-place resume is made for.
+    doc, needles = sizer.build(5000, [0.15, 0.50, 0.85], ["ALPHA", "BETA", "GAMMA"])
+    base = [{"role": "system", "content": SYSTEM_RECALL}, {"role": "user", "content": doc + NEEDLE_Q3}]
+    cold = chat(url, base, max_tokens=160)
+    if cold["usage"]["prompt_tokens"] >= 8192:
+        return "FAIL", {"error": f"conversation is {cold['usage']['prompt_tokens']} tokens, PHOTON territory"}
+    turn2 = base + [{"role": "assistant", "content": cold["content"]}, {"role": "user", "content": again}]
+    second = chat(url, turn2, max_tokens=160)
+    # A new turn of the same session, asked after the guest request. It shares the whole of
+    # turn 2, so a server that still holds the session resumes at the end of turn 2's prompt.
+    turn3 = turn2 + [{"role": "assistant", "content": second["content"]}, {"role": "user", "content": again}]
+    guest = chat(url, [{"role": "system", "content": "You suggest one-word titles. Answer with the title only."},
+                       {"role": "user", "content": "A story about a lighthouse keeper and a radio broadcast from the future."}], max_tokens=8)
+    third = chat(url, turn3, max_tokens=160)
+    # The same turn without a guest in front of it: the answer has to be the same.
+    chat(url, base, max_tokens=8)
+    second_b = chat(url, turn2, max_tokens=160)
+    third_control = chat(url, turn3, max_tokens=160)
+
+    failures = []
+    resume_at = second["usage"]["prompt_tokens"]
+    if third["timings"].get("prefix_cached_tokens", 0) != resume_at:
+        failures.append(f"the turn after the guest request restored {third['timings'].get('prefix_cached_tokens', 0)} tokens, "
+                        f"expected {resume_at} (the end of turn 2: the session did not survive the guest)")
+    if third["timings"].get("prefix_cached_tokens", 0) != third_control["timings"].get("prefix_cached_tokens", 0):
+        failures.append("the turn restored a different count with a guest request in front of it than without")
+    if third["content"] != third_control["content"]:
+        failures.append("the turn answered differently with a guest request in front of it")
+    if sum(needle_hits(needles, third)) < sum(needle_hits(needles, cold)) - RECALL_DROP_MAX:
+        failures.append("the turn after the guest request lost needles")
+    if not guest["content"].strip():
+        failures.append("the guest request produced no text")
+    rec = {"target_tokens": 5000, "guest_prompt_tokens": guest["usage"]["prompt_tokens"], "resume_at": resume_at,
+           "turn2": turn_row(second), "after_guest": turn_row(third), "control": turn_row(third_control),
+           "cold": turn_row(cold), "answer": third["content"][:100], "failures": failures}
+    return ("PASS" if not failures else "FAIL"), rec
+
+
+def test_t9_cancel(url, sizer, target):
+    """Requests whose client is gone must stop: a long generation and a long prefill."""
+    import socket
+    from urllib.parse import urlparse
+    u = urlparse(url)
+    host, port = u.hostname, u.port or 80
+
+    def abandon(payload, after_s):
+        body = json.dumps(payload).encode()
+        head = (f"POST /v1/chat/completions HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode()
+        s = socket.create_connection((host, port), timeout=10)
+        s.sendall(head + body)
+        time.sleep(after_s)
+        s.close()
+
+    def idle_after(payload, after_s, limit_s):
+        t0 = time.time()
+        abandon(payload, after_s)
+        while time.time() - t0 < limit_s:
+            st, h = get(url, "/health")
+            if st == 200 and not h.get("busy"):
+                return round(time.time() - t0, 1), round(time.time() - t0 - after_s, 1)
+            time.sleep(0.25)
+        return None, None
+
+    doc, _ = sizer.build(target, [], [])
+    gen_payload = {"model": MODEL_ID, "messages": [{"role": "user", "content": "Write a very long story about tides."}],
+                   "max_tokens": 3000, "temperature": 0.7, "enable_thinking": False, "stream": False}
+    pre_payload = {"model": MODEL_ID, "messages": [{"role": "system", "content": SYSTEM_RECALL},
+                                                   {"role": "user", "content": doc + "\n\nReply with the single word OK."}],
+                   "max_tokens": 16, "temperature": 0.0, "enable_thinking": False, "stream": False}
+    gen_idle_s, gen_after_s = idle_after(gen_payload, 3.0, 60.0)
+    pre_idle_s, pre_after_s = idle_after(pre_payload, 1.5, 60.0)
+    probe = chat(url, [{"role": "user", "content": "Reply with the single word OK."}], max_tokens=8)
+    failures = []
+    if gen_idle_s is None:
+        failures.append("server still busy 60 s after the client of a 3,000-token generation went away")
+    elif gen_after_s > 8.0:
+        failures.append(f"generation went on {gen_after_s:.1f} s after the client went away")
+    if pre_idle_s is None:
+        failures.append("server still busy 60 s after the client of a 134K-token prefill went away")
+    elif pre_after_s > 8.0:
+        failures.append(f"prefill went on {pre_after_s:.1f} s after the client went away")
+    if not probe["content"].strip():
+        failures.append("the server did not answer normally afterwards")
+    st, h = get(url, "/health")
+    rec = {"target_tokens": target, "generation_idle_after_s": gen_after_s, "prefill_idle_after_s": pre_after_s,
+           "health_errors": h.get("errors"), "failures": failures}
+    return ("PASS" if not failures else "FAIL"), rec
+
+
 # --------------------------------------------------------------------------- main
 
 def pretty(tid, r):
@@ -632,7 +819,8 @@ def pretty(tid, r):
         for t in r["turns"]:
             row(f"turn {t['turn']}", {**t, "valid": "ok" if t["valid"] else "INVALID " + "; ".join(t["problems"])})
         f = r["final"]
-        print(f"    turn {f['turn']} (answer): needles {f['needles_found']}/3, fahrenheit={f['has_fahrenheit']}, {f['content'][:90]!r}")
+        print(f"    turn {f['turn']} (answer): needles {f['needles_found']}/3, fahrenheit={f['has_fahrenheit']}, "
+              f"tool rounds {f.get('tool_rounds', 0)}, {f['content'][:90]!r}")
         print(f"    mean warm / cold prefill speedup: {r['speedup_prefill']}x")
     elif tid == "T4":
         print(f"    needles found: cold {r['cold_recall']}/{r['needles']} ({r['cold_recall_rate']:.0%}), "
@@ -650,6 +838,21 @@ def pretty(tid, r):
         row("cold", r["cold"])
         row("warm", r["warm"])
         print(f"    decode speed warm / cold = {r['decode_tps_ratio_warm_over_cold']}x")
+    elif tid == "T7":
+        print(f"    needles found: cold {r['cold_recall']}/{r['needles']}, follow-up straight after "
+              f"{r['direct_recall']}/{r['needles']}, after another conversation {r['again_recall']}/{r['needles']}")
+        for x in r["rows"]:
+            print(f"      sample {x['sample']}: restored straight after {x['direct']['cached']} "
+                  f"({x['direct']['prompt_ms']:.0f} ms), after another conversation {x['again']['cached']} "
+                  f"({x['again']['prompt_ms']:.0f} ms); cold {x['cold']['prompt_ms']:.0f} ms")
+    elif tid == "T8":
+        row("turn 2", r["turn2"])
+        row("after", r["after_guest"])
+        row("control", r["control"])
+        print(f"    guest prompt {r['guest_prompt_tokens']} tokens; turn 3 resumes at {r['resume_at']}; answer {r['answer']!r}")
+    elif tid == "T9":
+        print(f"    idle {r['generation_idle_after_s']} s after the generation's client went away, "
+              f"{r['prefill_idle_after_s']} s after the prefill's client went away")
     elif "error" in r:
         print("    " + r["error"].strip().splitlines()[-1][:200])
     for problem in r.get("failures", []):
@@ -687,6 +890,8 @@ def main():
         print(f"server unreachable: {e}")
         return 2
     record("T1", t1_status, t1)
+    if t1.get("version"):
+        print(f"    server version {t1['version']}; features {t1['features']}")
     if t1_status != "PASS":
         print(json.dumps(results, indent=1))
         return 1
@@ -746,6 +951,25 @@ def main():
         except Exception:
             traceback.print_exc()
             record("T5", "FAIL", {"error": traceback.format_exc()[-600:]})
+    features = t1.get("features", [])
+    if "7" not in skip and expect:
+        try:
+            record("T7", *test_t7_routes(args.url, sizer, max(2, args.samples // 3), args.needle_target))
+        except Exception:
+            traceback.print_exc()
+            record("T7", "FAIL", {"error": traceback.format_exc()[-600:]})
+    if "8" not in skip and expect and "guest" in features:
+        try:
+            record("T8", *test_t8_guest(args.url, sizer, args.needle_target))
+        except Exception:
+            traceback.print_exc()
+            record("T8", "FAIL", {"error": traceback.format_exc()[-600:]})
+    if "9" not in skip and expect and "cancel" in features:
+        try:
+            record("T9", *test_t9_cancel(args.url, sizer, args.long_target))
+        except Exception:
+            traceback.print_exc()
+            record("T9", "FAIL", {"error": traceback.format_exc()[-600:]})
     if "6" not in skip and expect is not None:
         try:
             record("T6", *test_t6_decode(args.url, sizer, expect))
