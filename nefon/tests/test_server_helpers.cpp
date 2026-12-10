@@ -209,12 +209,30 @@ void test_p0_1_tool_choice() {
     }
 }
 
+void test_p1_2_openai_usage_cached() {
+    const json u = make_openai_usage(11345, 120, 11249);
+    check(u["prompt_tokens"] == 11345 && u["completion_tokens"] == 120 && u["total_tokens"] == 11465,
+          "usage basic token totals match");
+    check(u.contains("prompt_tokens_details") &&
+          u["prompt_tokens_details"]["cached_tokens"] == 11249,
+          "usage exposes prompt_tokens_details.cached_tokens");
+
+    const json u_zero = make_openai_usage(500, 10, 0);
+    check(u_zero["prompt_tokens_details"]["cached_tokens"] == 0,
+          "usage reports 0 cached_tokens on cold prefill");
+
+    const json u_clamp = make_openai_usage(100, 5, 250);
+    check(u_clamp["prompt_tokens_details"]["cached_tokens"] == 100,
+          "usage clamps cached_tokens to prompt_tokens");
+}
+
 } // namespace
 
 int main() {
     std::printf("== server helpers ==\n");
     test_p0_2_empty_tools_gating();
     test_p0_1_tool_choice();
+    test_p1_2_openai_usage_cached();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

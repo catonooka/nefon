@@ -156,6 +156,22 @@ inline void apply_tool_choice_to_tools(const ToolChoiceSpec& spec, nlohmann::jso
     }
 }
 
+// OpenAI Chat Completions usage object including standard prompt_tokens_details.cached_tokens
+// so Hermes Agent and OpenAI SDK clients report accurate prefix cache hit rates.
+inline nlohmann::json make_openai_usage(size_t prompt_tokens, int completion_tokens, int cached_tokens) {
+    const size_t clamped_cached = (cached_tokens > 0)
+        ? std::min(static_cast<size_t>(cached_tokens), prompt_tokens)
+        : 0;
+    return {
+        {"prompt_tokens", prompt_tokens},
+        {"completion_tokens", completion_tokens},
+        {"total_tokens", prompt_tokens + static_cast<size_t>(std::max(0, completion_tokens))},
+        {"prompt_tokens_details", {
+            {"cached_tokens", clamped_cached}
+        }}
+    };
+}
+
 // Incremental SSE splitter separating normal assistant text from <tool_call>...</tool_call> blocks
 // so OpenAI-compatible coding agents receive streaming delta.content AND delta.tool_calls.
 // When `enabled` is false (e.g. tools=[] or tool_choice="none"), passes all text straight through.

@@ -905,11 +905,7 @@ void OpenAiHttpServer::run() {
                         {"message", msg},
                         {"finish_reason", finish_reason}
                     }}},
-                    {"usage", {
-                        {"prompt_tokens", prompt_ids.size()},
-                        {"completion_tokens", out_tokens},
-                        {"total_tokens", prompt_ids.size() + out_tokens}
-                    }},
+                    {"usage", make_openai_usage(prompt_ids.size(), out_tokens, restored)},
                     {"timings", {
                         {"prompt_ms", prefill_ms},
                         {"prompt_per_second", prompt_ids.size() * 1000.0 / std::max(prefill_ms, 0.001)},
@@ -1142,11 +1138,7 @@ void OpenAiHttpServer::run() {
                         {"id", req_id}, {"object", "chat.completion.chunk"},
                         {"created", created}, {"model", cfg_.model_id},
                         {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", finish_reason}}}},
-                        {"usage", {
-                            {"prompt_tokens", pids.size()},
-                            {"completion_tokens", out_tokens},
-                            {"total_tokens", pids.size() + out_tokens}
-                        }},
+                        {"usage", make_openai_usage(pids.size(), out_tokens, restored)},
                         {"timings", {
                             {"prompt_ms", prefill_ms},
                             {"predicted_ms", decode_ms},
