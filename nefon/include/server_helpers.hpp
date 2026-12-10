@@ -479,6 +479,7 @@ public:
 
     bool emitted_any_tool() const { return tool_idx_ > 0; }
     bool in_call() const { return in_call_; }
+    bool is_buffering() const { return in_call_; }
     bool enabled() const { return enabled_; }
 
 private:
@@ -509,6 +510,25 @@ private:
     std::string buf_;
     bool in_call_ = false;
     int tool_idx_ = 0;
+};
+
+// Periodic SSE keep-alive tracker during long buffered <tool_call> generation
+// so HTTP clients/proxies never hit stream idle timeouts while writing large files.
+struct SseKeepAlive {
+    int64_t interval_ms = 2000;
+    int64_t last_emit_ms = 0;
+
+    explicit SseKeepAlive(int64_t now_ms, int64_t interval_ms_in = 2000)
+        : interval_ms(interval_ms_in), last_emit_ms(now_ms) {}
+
+    void mark_emitted(int64_t now_ms) { last_emit_ms = now_ms; }
+
+    bool due(int64_t now_ms, bool buffering) const {
+        return buffering && interval_ms > 0 && (now_ms - last_emit_ms) >= interval_ms;
+    }
+
+    static const char* openai_ping_frame() { return ": ping\n\n"; }
+    static const char* anthropic_ping_frame() { return "event: ping\ndata: {\"type\":\"ping\"}\n\n"; }
 };
 
 } // namespace hf

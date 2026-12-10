@@ -370,6 +370,34 @@ void test_p2_3_anthropic_parity() {
     }
 }
 
+void test_p2_4_sse_keep_alive() {
+    ToolCallStreamParser p(sample_tools(), "call_");
+    std::string content;
+    json emitted = json::array();
+    auto on_txt = [&](const std::string& t) { content += t; };
+    auto on_tc = [&](const json& tc) { emitted.push_back(tc); };
+
+    check(!p.is_buffering(), "ToolCallStreamParser starts not buffering");
+    p.feed("hello <tool_call>\n<function=read_file>\n<parameter=path>\n", on_txt, on_tc);
+    check(p.is_buffering(), "ToolCallStreamParser enters buffering inside <tool_call>");
+
+    SseKeepAlive ka(1000, 2000);
+    check(!ka.due(2500, p.is_buffering()), "keep-alive not due before interval");
+    check(!ka.due(5000, false), "keep-alive not due when not buffering");
+    check(ka.due(3000, p.is_buffering()), "keep-alive due once interval elapses while buffering");
+    ka.mark_emitted(3000);
+    check(!ka.due(4999, p.is_buffering()), "keep-alive resets timer after ping");
+    check(ka.due(5000, p.is_buffering()), "keep-alive fires again on next interval");
+
+    p.feed("/tmp/a\n</parameter>\n</function>\n</tool_call>", on_txt, on_tc);
+    check(!p.is_buffering() && emitted.size() == 1,
+          "ToolCallStreamParser exits buffering once </tool_call> completes");
+    check(std::string(SseKeepAlive::openai_ping_frame()) == ": ping\n\n",
+          "OpenAI SSE keep-alive uses RFC 8895 comment frame");
+    check(std::string(SseKeepAlive::anthropic_ping_frame()) == "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+          "Anthropic SSE keep-alive uses official ping event frame");
+}
+
 } // namespace
 
 int main() {
@@ -381,6 +409,7 @@ int main() {
     test_p1_5_models_context_length();
     test_p2_1_default_max_tokens_cli();
     test_p2_3_anthropic_parity();
+    test_p2_4_sse_keep_alive();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

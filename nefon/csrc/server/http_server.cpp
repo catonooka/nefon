@@ -794,6 +794,13 @@ void OpenAiHttpServer::run() {
                     const auto& tdefs = *sp_tools;
                     const auto& stop_list = *sp_stops;
 
+                    ToolCallStreamParser tc_parser(tdefs, call_prefix);
+                    auto steady_now_ms = []() -> int64_t {
+                        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                    };
+                    SseKeepAlive keep_alive(steady_now_ms(), 2000);
+
                     std::string sse_buf;
                     sse_buf.reserve(4096);
                     auto queue_sse = [&](const nlohmann::json& chunk) {
@@ -802,9 +809,16 @@ void OpenAiHttpServer::run() {
                         sse_buf += "\n\n";
                     };
                     auto flush_sse = [&]() {
-                        if (!sse_buf.empty() && sink.is_writable()) {
+                        if (!sink.is_writable()) return;
+                        const int64_t now_ms = steady_now_ms();
+                        if (!sse_buf.empty()) {
                             sink.write(sse_buf.data(), sse_buf.size());
                             sse_buf.clear();
+                            keep_alive.mark_emitted(now_ms);
+                        } else if (keep_alive.due(now_ms, tc_parser.is_buffering())) {
+                            const char* ping = SseKeepAlive::openai_ping_frame();
+                            sink.write(ping, std::char_traits<char>::length(ping));
+                            keep_alive.mark_emitted(now_ms);
                         }
                     };
                     auto write_sse = [&](const nlohmann::json& chunk) {
@@ -823,7 +837,6 @@ void OpenAiHttpServer::run() {
                     auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
-                    ToolCallStreamParser tc_parser(tdefs, call_prefix);
                     Utf8StreamDecoder utf8;
                     std::string finish_reason = "length";
                     std::string acc_content_stop;
@@ -1329,6 +1342,13 @@ void OpenAiHttpServer::run() {
                     const auto& tdefs = *sp_tools;
                     const auto& stop_list = *sp_stops;
 
+                    ToolCallStreamParser tc_parser(tdefs, call_prefix);
+                    auto steady_now_ms = []() -> int64_t {
+                        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                    };
+                    SseKeepAlive keep_alive(steady_now_ms(), 2000);
+
                     std::string sse_buf;
                     sse_buf.reserve(4096);
                     auto queue_ev = [&](const char* ev_name, const nlohmann::json& payload) {
@@ -1339,9 +1359,16 @@ void OpenAiHttpServer::run() {
                         sse_buf += "\n\n";
                     };
                     auto flush_ev = [&]() {
-                        if (!sse_buf.empty() && sink.is_writable()) {
+                        if (!sink.is_writable()) return;
+                        const int64_t now_ms = steady_now_ms();
+                        if (!sse_buf.empty()) {
                             sink.write(sse_buf.data(), sse_buf.size());
                             sse_buf.clear();
+                            keep_alive.mark_emitted(now_ms);
+                        } else if (keep_alive.due(now_ms, tc_parser.is_buffering())) {
+                            const char* ping = SseKeepAlive::anthropic_ping_frame();
+                            sink.write(ping, std::char_traits<char>::length(ping));
+                            keep_alive.mark_emitted(now_ms);
                         }
                     };
 
@@ -1457,7 +1484,6 @@ void OpenAiHttpServer::run() {
                     auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
-                    ToolCallStreamParser tc_parser(tdefs, call_prefix);
                     if (prefill_forced_tool) {
                         tc_parser.feed(forced_tool_text, emit_text_delta, emit_tool_block);
                     }
