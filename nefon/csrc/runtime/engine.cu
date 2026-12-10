@@ -947,6 +947,7 @@ const float* HyperFoldEngine::forward_tokens(
                                  std::to_string(total_context_capacity()) + ")");
     }
     last_fwd_computed_argmax_ = false;
+    if (M == 1) last_step_had_overhead_ = false;
 
     // ULTRA-FAST M=1 STATIC CUDA GRAPH PATH (1 x 5KB H2D DMA + 1 x cudaGraphLaunch = ZERO launch gaps!)
     // Note: when Tier-2 Cold KV is active past VRAM cap, fall back to eager M=1 so score_stride adapts cleanly!
@@ -965,6 +966,7 @@ const float* HyperFoldEngine::forward_tokens(
         const int is_sparse = (kv_.seq_len >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
         if (graph_m1_exec_[slot][is_sparse] == nullptr) {
             capture_m1_graph(slot, is_sparse);
+            last_step_had_overhead_ = true;
         }
 
         HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -1914,11 +1916,13 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
         if (!guest_) sess_tiles_ = lazy_exact_tiles_; // what a resumed turn still has exact
 
     // Materialize 100% Exact 1x KV for newly-attended spans (leaves state_, idx_raw, d_last_mixed_, d_logits_ untouched!)
+    last_step_had_overhead_ = true;
     refresh_compressed_spans_exact(
         lazy_prompt_tokens_.data(), starts.data(), is_head.data(),
         static_cast<int>(starts.size()), /*halo_tokens=*/16);
 
-    // Sync updated exactness mask & clear hit counters for next window
+    // Sync updated exactness mask & clear hit counters for next window, then synchronize
+    // stream_compute_ so refresh latency stays contained in this step instead of spilling into step N+1.
     HF_CUDA_CHECK(cudaMemcpyAsync(
         kv_.d_exact_blk_mask + blk_lo, lazy_exact_blk_mask_.data() + blk_lo,
         static_cast<size_t>(n_blks) * sizeof(uint8_t),
@@ -1926,6 +1930,7 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
     HF_CUDA_CHECK(cudaMemsetAsync(
         kv_.d_unexact_blk_hits + blk_lo, 0,
         static_cast<size_t>(n_blks) * sizeof(uint32_t), stream_compute_));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
 
     ++lazy_triggers_used_;
     if (lazy_triggers_used_ >= MAX_LAZY_TRIGGERS || remaining_unexact <= pick_n) {
@@ -2966,9 +2971,11 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
     }
     draft_k = std::max(1, std::min({draft_k, 5, avail_toks - 1}));
     const int M = draft_k + 1;
+    last_step_had_overhead_ = false;
 
     // 1. Static CUDA Graph 5-step Cross-QSA DFly2 Draft purely on GPU (<= 0.95 ms, ZERO host sync across steps!)
     if (graph_dfly2_exec_[draft_k] == nullptr) {
+        last_step_had_overhead_ = true;
         cudaGraph_t g = nullptr;
         HF_CUDA_CHECK(cudaStreamBeginCapture(stream_compute_, cudaStreamCaptureModeRelaxed));
         launch_dfly2_draft_k_gpu(

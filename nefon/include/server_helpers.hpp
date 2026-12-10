@@ -677,4 +677,168 @@ struct SseKeepAlive {
     static const char* anthropic_ping_frame() { return "event: ping\ndata: {\"type\":\"ping\"}\n\n"; }
 };
 
+// Self-tuning DFly2 speculative decode controller:
+//  - Dynamic K ladder (5 <-> 3 <-> 2 <-> M=1 CUDA Graph)
+//  - Spike-immune: steps flagged with one-time overhead (CUDA graph capture or LazyPHOTON
+//    span refresh) never poison steady-state k_ms / m1_ms_per_tok latency estimates.
+//  - Deterministic mode: when a request supplies an explicit `seed` with T > 0, control-flow
+//    transitions depend purely on deterministic acceptance EMA rather than noisy wall-clock
+//    timings, guaranteeing bit-exact reproducibility for identical seeded requests.
+struct AdaptiveSpecController {
+    bool  enabled = false;
+    bool  use_spec = false;
+    bool  deterministic = false;
+    int   max_k = 5;
+    int   cur_k = 5;
+    float ema_acc = 1.5f;
+    float ema_step_ms = 9.0f;
+    float ema_emitted = 2.0f;
+    float m1_ms_per_tok = 5.82f;
+    float k_ms[6] = {5.82f, 8.00f, 9.00f, 9.60f, 10.50f, 11.40f};
+    bool  m1_seeded = false;
+    bool  spec_seeded[6] = {};
+    int   steps_in_mode = 0;
+    int   m1_cooldown = 0;
+    int   m1_backoff = 20;
+    int   total_spec_steps = 0;
+    int   total_m1_steps = 0;
+    int   total_accepted = 0;
+
+    static float expected_spec_to_m1_ratio(int k) {
+        if (k <= 2) return 1.80f;
+        if (k == 3) return 2.00f;
+        return 2.30f;
+    }
+
+    void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0,
+              bool deterministic_mode = false, float prior_m1_ms = 0.0f) {
+        enabled       = has_dfly2;
+        max_k         = std::max(1, std::min(cfg_k, 5));
+        use_spec      = has_dfly2;
+        deterministic = deterministic_mode && (temperature > 1e-5f);
+        const bool sparse = (prompt_len >= 2048);
+        if (prior_m1_ms > 0.5f && prior_m1_ms < 250.0f) {
+            m1_ms_per_tok = prior_m1_ms;
+            m1_seeded = true;
+            for (int k = 1; k <= 5; ++k) k_ms[k] = m1_ms_per_tok * expected_spec_to_m1_ratio(k);
+        } else {
+            m1_ms_per_tok = sparse ? 6.36f : 5.82f;
+            k_ms[1] = sparse ? 9.50f  : 8.20f;
+            k_ms[2] = sparse ? 10.55f : 9.00f;
+            k_ms[3] = sparse ? 11.65f : 9.60f;
+            k_ms[4] = sparse ? 13.00f : 10.50f;
+            k_ms[5] = sparse ? 14.35f : 11.40f;
+            m1_seeded = false;
+        }
+        for (int i = 0; i < 6; ++i) spec_seeded[i] = false;
+        cur_k       = (temperature >= 0.45f) ? std::min(max_k, 2) : std::min(max_k, 3);
+        ema_acc     = (cur_k >= 3) ? 1.4f : 0.9f;
+        ema_step_ms = k_ms[cur_k];
+        ema_emitted = 1.0f + ema_acc;
+        steps_in_mode = 0;
+        m1_cooldown = 0;
+        m1_backoff = 20;
+        total_spec_steps = 0;
+        total_m1_steps = 0;
+        total_accepted = 0;
+    }
+
+    void observe_spec(int accepted, int emitted, double step_ms, bool step_had_overhead = false) {
+        ++total_spec_steps;
+        total_accepted += accepted;
+        const float sms = static_cast<float>(step_ms);
+        if (!step_had_overhead) {
+            // Reject one-time spikes (> 250ms or > 4x calibrated M=1 before seeding, or > 2.2x EMA after seeding)
+            const float seed_cap = m1_seeded ? std::min(250.0f, m1_ms_per_tok * 4.0f) : 250.0f;
+            if (!spec_seeded[cur_k]) {
+                if (sms > 0.5f && sms < seed_cap) {
+                    spec_seeded[cur_k] = true;
+                    k_ms[cur_k] = sms;
+                    ema_step_ms = sms;
+                    if (!m1_seeded) {
+                        m1_ms_per_tok = sms / expected_spec_to_m1_ratio(cur_k);
+                        for (int k = 1; k <= 5; ++k) {
+                            if (!spec_seeded[k]) k_ms[k] = m1_ms_per_tok * expected_spec_to_m1_ratio(k);
+                        }
+                    }
+                }
+            } else if (sms < ema_step_ms * 2.2f) {
+                ema_step_ms = 0.78f * ema_step_ms + 0.22f * sms;
+                k_ms[cur_k] = ema_step_ms;
+            }
+        }
+        ema_acc     = 0.78f * ema_acc     + 0.22f * static_cast<float>(accepted);
+        ema_emitted = 0.78f * ema_emitted + 0.22f * static_cast<float>(emitted);
+        ++steps_in_mode;
+        if (steps_in_mode < 6) return;
+
+        if (cur_k >= 5 && ema_acc < 1.45f) {
+            cur_k = std::min(max_k, 3);
+            ema_step_ms = k_ms[cur_k];
+            steps_in_mode = 0;
+        } else if (cur_k == 3) {
+            if (max_k >= 5 && ema_acc > 1.65f) {
+                cur_k = max_k;
+                ema_step_ms = k_ms[cur_k];
+                steps_in_mode = 0;
+                m1_backoff = 20;
+            } else if (ema_acc < 0.90f) {
+                cur_k = 2;
+                ema_step_ms = k_ms[cur_k];
+                steps_in_mode = 0;
+            }
+        } else if (cur_k <= 2) {
+            if (max_k >= 3 && ema_acc > 1.15f) {
+                cur_k = 3;
+                ema_step_ms = k_ms[cur_k];
+                steps_in_mode = 0;
+                m1_backoff = 20;
+            } else if (deterministic) {
+                // Purely deterministic acceptance cutoff (no wall-clock noise -> bit-exact seeded runs)
+                if (ema_acc < 0.72f) {
+                    use_spec = false;
+                    m1_cooldown = m1_backoff;
+                    m1_backoff = std::min(48, m1_backoff + 14);
+                    steps_in_mode = 0;
+                } else if (ema_acc >= 0.85f) {
+                    m1_backoff = 20;
+                }
+            } else {
+                const float true_ms_per_tok = ema_step_ms / std::max(1.0f, ema_emitted);
+                if (true_ms_per_tok > m1_ms_per_tok * 1.03f) {
+                    use_spec = false;
+                    m1_cooldown = m1_backoff;
+                    m1_backoff = std::min(48, m1_backoff + 14);
+                    steps_in_mode = 0;
+                } else if (true_ms_per_tok < m1_ms_per_tok * 0.96f) {
+                    m1_backoff = 20;
+                }
+            }
+        }
+    }
+
+    void observe_m1(double step_ms, bool step_had_overhead = false) {
+        ++total_m1_steps;
+        const float sms = static_cast<float>(step_ms);
+        if (!step_had_overhead) {
+            if (!m1_seeded) {
+                if (sms > 0.5f && sms < 250.0f) {
+                    m1_seeded = true;
+                    m1_ms_per_tok = sms;
+                }
+            } else if (sms < m1_ms_per_tok * 2.2f) {
+                m1_ms_per_tok = 0.80f * m1_ms_per_tok + 0.20f * sms;
+            }
+        }
+        if (enabled && m1_cooldown > 0 && --m1_cooldown == 0) {
+            use_spec = true;
+            cur_k = std::min(max_k, 2);
+            ema_acc = 0.85f;
+            ema_step_ms = k_ms[cur_k];
+            ema_emitted = 1.85f;
+            steps_in_mode = 0;
+        }
+    }
+};
+
 } // namespace hf

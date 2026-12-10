@@ -84,6 +84,14 @@ public:
     // Polled between prefill chunks; returning true aborts the prefill with RequestCancelled. Set per request.
     void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
 
+    // True if the most recent decode step ran one-time overhead (CUDA graph capture or LazyPHOTON
+    // span refresh) whose latency must not poison AdaptiveSpecController's steady-state timing EMA.
+    bool consume_step_overhead() {
+        bool v = last_step_had_overhead_;
+        last_step_had_overhead_ = false;
+        return v;
+    }
+
     // Post-L2 PHOTON Prefill (Invariant 4):
     //   - N < photon_threshold (or adapter unloaded): falls back to exact 1x `forward_tokens`.
     //   - N >= photon_threshold: executes L0 -> L1.ple -> L1 -> L2 at EXACT 1x resolution,
@@ -409,6 +417,7 @@ private:
     SessionStash stash_;
     bool guest_ = false;
     int consecutive_guests_ = 0;
+    bool last_step_had_overhead_ = false;
     std::function<bool()> cancel_;
     void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;

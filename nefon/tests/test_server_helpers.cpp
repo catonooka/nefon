@@ -563,6 +563,67 @@ void test_session_guest_policy() {
           "guest policy yields stale session after 3 consecutive unrelated guests");
 }
 
+void test_adaptive_spec_controller() {
+    // 1. Overhead steps (CUDA graph capture / LazyPHOTON refresh) never poison k_ms or m1_ms_per_tok
+    {
+        AdaptiveSpecController sc;
+        sc.init(true, 5, 0.6f, 4096, /*deterministic=*/false, /*prior_m1_ms=*/6.2f);
+        check(sc.m1_seeded && std::abs(sc.m1_ms_per_tok - 6.2f) < 0.01f,
+              "prior_m1_ms seeds controller immediately");
+        const float orig_k2 = sc.k_ms[2];
+        // Flagged overhead step (e.g. 140ms LazyPHOTON refresh)
+        sc.observe_spec(1, 2, 140.0, /*step_had_overhead=*/true);
+        check(!sc.spec_seeded[2] && std::abs(sc.k_ms[2] - orig_k2) < 0.01f,
+              "flagged overhead spec step does not seed or distort k_ms");
+        // Unflagged transient spike > 4x m1_ms_per_tok (40ms > 24.8ms) also rejected before seeding
+        sc.observe_spec(1, 2, 40.0, /*step_had_overhead=*/false);
+        check(!sc.spec_seeded[2],
+              "unflagged >4x M=1 spike rejected before spec_seeded");
+        // Normal steady-state step seeds cleanly
+        sc.observe_spec(1, 2, 11.2, /*step_had_overhead=*/false);
+        check(sc.spec_seeded[2] && std::abs(sc.k_ms[2] - 11.2f) < 0.01f,
+              "normal steady-state step seeds k_ms accurately");
+        // Flagged M=1 overhead (graph capture 180ms) does not poison m1_ms_per_tok
+        sc.observe_m1(180.0, /*step_had_overhead=*/true);
+        check(std::abs(sc.m1_ms_per_tok - 6.2f) < 0.01f,
+              "flagged overhead M=1 step does not poison m1_ms_per_tok");
+    }
+
+    // 2. Deterministic mode (explicit seed, T > 0): immune to wall-clock jitter
+    {
+        AdaptiveSpecController a, b;
+        a.init(true, 5, 0.6f, 1024, /*deterministic=*/true, 5.8f);
+        b.init(true, 5, 0.6f, 1024, /*deterministic=*/true, 5.8f);
+        const int acc_seq[] = {0, 1, 0, 0, 1, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2, 2};
+        bool identical = true;
+        for (int i = 0; i < 16; ++i) {
+            if (a.use_spec != b.use_spec || a.cur_k != b.cur_k) identical = false;
+            if (a.use_spec) {
+                a.observe_spec(acc_seq[i], acc_seq[i] + 1, 8.5, false);
+                b.observe_spec(acc_seq[i], acc_seq[i] + 1, 21.0, false); // wildly different latency!
+            } else {
+                a.observe_m1(5.5, false);
+                b.observe_m1(14.0, false);
+            }
+        }
+        check(identical, "deterministic mode makes identical spec/M1 decisions despite wall-clock jitter");
+    }
+
+    // 3. Non-deterministic mode falls back to M=1 when spec true_ms_per_tok > 1.03x M=1 and recovers
+    {
+        AdaptiveSpecController sc;
+        sc.init(true, 5, 0.6f, 4096, /*deterministic=*/false, 6.0f);
+        for (int i = 0; i < 8; ++i) {
+            sc.observe_spec(0, 1, 11.5, false); // 11.5 ms/tok >> 6.0 ms/tok
+        }
+        check(!sc.use_spec && sc.m1_cooldown == 20,
+              "low-acc spec cleanly falls back to M=1 cooldown");
+        for (int i = 0; i < 20; ++i) sc.observe_m1(6.0, false);
+        check(sc.use_spec && sc.cur_k == 2,
+              "controller re-enables spec at K=2 after M=1 cooldown expires");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -578,6 +639,7 @@ int main() {
     test_stream_parser_hardening();
     test_parallel_tool_cap_and_helpers();
     test_session_guest_policy();
+    test_adaptive_spec_controller();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }
