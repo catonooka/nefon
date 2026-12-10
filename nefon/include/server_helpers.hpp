@@ -1,0 +1,146 @@
+#pragma once
+
+#include <algorithm>
+#include <string>
+
+#include "chat_encoder.hpp"
+#include "json.hpp"
+
+namespace hf {
+
+inline std::string trim_ascii_ws(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\n' || s[b] == '\r')) ++b;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\n' || s[e - 1] == '\r')) --e;
+    return s.substr(b, e - b);
+}
+
+// Parse <tool_call> blocks only when tools are provided; otherwise preserve raw text verbatim (trimmed)
+// so prose mentioning <tool_call> is never hijacked into fake tool calls.
+inline void parse_tool_calls_if_enabled(
+    const std::string& content_raw,
+    std::string& out_clean_content,
+    nlohmann::json& out_tool_calls,
+    const nlohmann::json& tools,
+    const std::string& id_prefix
+) {
+    if (!tools.is_array() || tools.empty()) {
+        out_tool_calls = nlohmann::json::array();
+        out_clean_content = trim_ascii_ws(content_raw);
+        return;
+    }
+    Qwen4ChatEncoder::parse_tool_calls(content_raw, out_clean_content, out_tool_calls, tools, id_prefix);
+}
+
+// Incremental SSE splitter separating normal assistant text from <tool_call>...</tool_call> blocks
+// so OpenAI-compatible coding agents receive streaming delta.content AND delta.tool_calls.
+// When `enabled` is false (e.g. tools=[] or tool_choice="none"), passes all text straight through.
+class ToolCallStreamParser {
+public:
+    ToolCallStreamParser(const nlohmann::json& tools, std::string id_prefix)
+        : ToolCallStreamParser(tools, std::move(id_prefix), tools.is_array() && !tools.empty()) {}
+
+    ToolCallStreamParser(const nlohmann::json& tools, std::string id_prefix, bool enabled)
+        : tools_(tools), id_prefix_(std::move(id_prefix)), enabled_(enabled) {}
+
+    template <typename EmitContentFn, typename EmitToolFn>
+    void feed(const std::string& delta, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
+        if (!enabled_) {
+            if (!delta.empty()) on_content(delta);
+            return;
+        }
+        static const std::string OPEN = "<tool_call>";
+        static const std::string CLOSE = "</tool_call>";
+        buf_ += delta;
+        while (!buf_.empty()) {
+            if (!in_call_) {
+                size_t pos = buf_.find(OPEN);
+                if (pos != std::string::npos) {
+                    if (pos > 0) on_content(buf_.substr(0, pos));
+                    buf_.erase(0, pos + OPEN.size());
+                    in_call_ = true;
+                    continue;
+                }
+                // Hold back only a trailing suffix that could be a partial "<tool_call>"
+                size_t safe = buf_.size();
+                for (size_t k = std::min(OPEN.size() - 1, buf_.size()); k >= 1; --k) {
+                    if (buf_.compare(buf_.size() - k, k, OPEN, 0, k) == 0) {
+                        safe = buf_.size() - k;
+                        break;
+                    }
+                }
+                if (safe > 0) {
+                    on_content(buf_.substr(0, safe));
+                    buf_.erase(0, safe);
+                }
+                break;
+            } else {
+                size_t pos = find_closing_tool_call(buf_);
+                if (pos == std::string::npos) break;
+                std::string block = OPEN + buf_.substr(0, pos) + CLOSE;
+                buf_.erase(0, pos + CLOSE.size());
+                in_call_ = false;
+                std::string dummy_clean;
+                nlohmann::json parsed;
+                Qwen4ChatEncoder::parse_tool_calls(block, dummy_clean, parsed, tools_, id_prefix_);
+                if (parsed.is_array()) {
+                    for (auto& tc : parsed) {
+                        tc["index"] = tool_idx_;
+                        tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
+                        ++tool_idx_;
+                        on_tool(tc);
+                    }
+                }
+            }
+        }
+    }
+
+    template <typename EmitContentFn, typename EmitToolFn>
+    void finish(EmitContentFn&& on_content, EmitToolFn&& on_tool) {
+        if (!enabled_ || buf_.empty()) {
+            buf_.clear();
+            in_call_ = false;
+            return;
+        }
+        if (!in_call_) {
+            on_content(buf_);
+        } else {
+            std::string block = "<tool_call>" + buf_ + "</tool_call>";
+            std::string dummy_clean;
+            nlohmann::json parsed;
+            Qwen4ChatEncoder::parse_tool_calls(block, dummy_clean, parsed, tools_, id_prefix_);
+            if (parsed.is_array() && !parsed.empty()) {
+                for (auto& tc : parsed) {
+                    tc["index"] = tool_idx_;
+                    tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
+                    ++tool_idx_;
+                    on_tool(tc);
+                }
+            } else {
+                on_content("<tool_call>" + buf_);
+            }
+        }
+        buf_.clear();
+        in_call_ = false;
+    }
+
+    bool emitted_any_tool() const { return tool_idx_ > 0; }
+    bool in_call() const { return in_call_; }
+    bool enabled() const { return enabled_; }
+
+private:
+    static size_t find_closing_tool_call(const std::string& s) {
+        static const std::string CLOSE = "</tool_call>";
+        return s.find(CLOSE);
+    }
+
+    nlohmann::json tools_;
+    std::string id_prefix_;
+    bool enabled_ = true;
+    std::string buf_;
+    bool in_call_ = false;
+    int tool_idx_ = 0;
+};
+
+} // namespace hf

@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "server_helpers.hpp"
 #ifndef NEFON_VERSION
 #define NEFON_VERSION "dev"
 #endif
@@ -223,96 +224,6 @@ static int json_int_or(const nlohmann::json& obj, const char* key, int def) {
     if (it != obj.end() && it->is_number_integer()) return it->get<int>();
     return def;
 }
-
-// Incremental SSE splitter separating normal assistant text from <tool_call>...</tool_call> blocks
-// so OpenAI-compatible coding agents (e.g. omp) receive streaming delta.content AND delta.tool_calls!
-class ToolCallStreamParser {
-public:
-    ToolCallStreamParser(const nlohmann::json& tools, std::string id_prefix)
-        : tools_(tools), id_prefix_(std::move(id_prefix)) {}
-
-    template <typename EmitContentFn, typename EmitToolFn>
-    void feed(const std::string& delta, EmitContentFn&& on_content, EmitToolFn&& on_tool) {
-        static const std::string OPEN = "<tool_call>";
-        static const std::string CLOSE = "</tool_call>";
-        buf_ += delta;
-        while (!buf_.empty()) {
-            if (!in_call_) {
-                size_t pos = buf_.find(OPEN);
-                if (pos != std::string::npos) {
-                    if (pos > 0) on_content(buf_.substr(0, pos));
-                    buf_.erase(0, pos + OPEN.size());
-                    in_call_ = true;
-                    continue;
-                }
-                // Hold back only a trailing suffix that could be a partial "<tool_call>"
-                size_t safe = buf_.size();
-                for (size_t k = std::min(OPEN.size() - 1, buf_.size()); k >= 1; --k) {
-                    if (buf_.compare(buf_.size() - k, k, OPEN, 0, k) == 0) {
-                        safe = buf_.size() - k;
-                        break;
-                    }
-                }
-                if (safe > 0) {
-                    on_content(buf_.substr(0, safe));
-                    buf_.erase(0, safe);
-                }
-                break;
-            } else {
-                size_t pos = buf_.find(CLOSE);
-                if (pos == std::string::npos) break;
-                std::string block = OPEN + buf_.substr(0, pos) + CLOSE;
-                buf_.erase(0, pos + CLOSE.size());
-                in_call_ = false;
-                std::string dummy_clean;
-                nlohmann::json parsed;
-                Qwen4ChatEncoder::parse_tool_calls(block, dummy_clean, parsed, tools_, id_prefix_);
-                if (parsed.is_array()) {
-                    for (auto& tc : parsed) {
-                        tc["index"] = tool_idx_;
-                        tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
-                        ++tool_idx_;
-                        on_tool(tc);
-                    }
-                }
-            }
-        }
-    }
-
-    template <typename EmitContentFn, typename EmitToolFn>
-    void finish(EmitContentFn&& on_content, EmitToolFn&& on_tool) {
-        if (buf_.empty()) return;
-        if (!in_call_) {
-            on_content(buf_);
-        } else {
-            std::string block = "<tool_call>" + buf_ + "</tool_call>";
-            std::string dummy_clean;
-            nlohmann::json parsed;
-            Qwen4ChatEncoder::parse_tool_calls(block, dummy_clean, parsed, tools_, id_prefix_);
-            if (parsed.is_array() && !parsed.empty()) {
-                for (auto& tc : parsed) {
-                    tc["index"] = tool_idx_;
-                    tc["id"] = id_prefix_ + std::to_string(tool_idx_ + 1);
-                    ++tool_idx_;
-                    on_tool(tc);
-                }
-            } else {
-                on_content("<tool_call>" + buf_);
-            }
-        }
-        buf_.clear();
-        in_call_ = false;
-    }
-
-    bool emitted_any_tool() const { return tool_idx_ > 0; }
-
-private:
-    nlohmann::json tools_;
-    std::string id_prefix_;
-    std::string buf_;
-    bool in_call_ = false;
-    int tool_idx_ = 0;
-};
 
 struct BusyGuard {
     std::atomic<bool>& flag;
@@ -885,7 +796,7 @@ void OpenAiHttpServer::run() {
 
                 std::string clean_content;
                 nlohmann::json tool_calls;
-                Qwen4ChatEncoder::parse_tool_calls(acc_content, clean_content, tool_calls, tools, call_prefix);
+                parse_tool_calls_if_enabled(acc_content, clean_content, tool_calls, tools, call_prefix);
                 if (!tool_calls.empty()) finish_reason = "tool_calls";
 
                 nlohmann::json msg = {{"role", "assistant"}, {"content", clean_content}};
@@ -1358,7 +1269,7 @@ void OpenAiHttpServer::run() {
 
                 std::string clean_content;
                 nlohmann::json tool_calls;
-                Qwen4ChatEncoder::parse_tool_calls(acc_content, clean_content, tool_calls, tools, call_prefix);
+                parse_tool_calls_if_enabled(acc_content, clean_content, tool_calls, tools, call_prefix);
 
                 nlohmann::json content_blocks = nlohmann::json::array();
                 if (!acc_reasoning.empty()) {

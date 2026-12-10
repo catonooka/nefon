@@ -147,6 +147,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
 
+    # HTTP server helper contracts (CPU).
+    add_executable(test_server_helpers tests/test_server_helpers.cpp)
+    target_link_libraries(test_server_helpers PRIVATE nefon_core)
+    add_test(NAME server_helpers COMMAND test_server_helpers)
+
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)
     add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
