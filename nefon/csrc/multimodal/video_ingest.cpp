@@ -160,13 +160,21 @@ std::pair<int, int> smart_resize(int h, int w, int factor,
 }
 
 // Read exactly `bytes` from a FILE* (ffmpeg rawvideo stdout).
-std::string read_exact(FILE* f, size_t bytes) {
-    std::string out(bytes, '\0');
-    size_t got = std::fread(out.data(), 1, bytes, f);
-    if (got != bytes)
-        throw std::runtime_error("ffmpeg output truncated: got " + std::to_string(got) +
-                                 " of " + std::to_string(bytes) + " bytes");
-    return out;
+// Returns false on clean EOF before any bytes of the next frame are read.
+// Throws if the stream ends midway through a frame.
+bool read_frame_exact(FILE* f, size_t bytes, std::string& out) {
+    out.resize(bytes);
+    size_t got = 0;
+    while (got < bytes) {
+        size_t n = std::fread(out.data() + got, 1, bytes - got, f);
+        if (n == 0) {
+            if (got == 0) return false; // clean EOF
+            throw std::runtime_error("ffmpeg output truncated: got " + std::to_string(got) +
+                                     " of " + std::to_string(bytes) + " bytes");
+        }
+        got += n;
+    }
+    return true;
 }
 
 } // namespace
@@ -309,8 +317,11 @@ VideoClip decode_video(const std::string& source,
     }
     const size_t frame_bytes = static_cast<size_t>(out_w) * out_h * 3;
     int frame_idx = 0;
+    std::string raw;
     while (frame_idx < opts.max_frames) {
-        std::string raw = read_exact(pipe, frame_bytes);
+        if (!read_frame_exact(pipe, frame_bytes, raw)) {
+            break; // clean EOF: no more frames in the video
+        }
         VideoFrame f;
         f.width = out_w;
         f.height = out_h;
@@ -361,7 +372,12 @@ VideoFrame load_image(const std::string& source,
         throw std::runtime_error("popen failed for ffmpeg image decode");
     }
     const size_t frame_bytes = static_cast<size_t>(out_w) * out_h * 3;
-    std::string raw = read_exact(pipe, frame_bytes);
+    std::string raw;
+    if (!read_frame_exact(pipe, frame_bytes, raw)) {
+        pclose(pipe);
+        if (!tmp_path.empty()) std::remove(tmp_path.c_str());
+        throw std::runtime_error("ffmpeg produced 0 bytes for image: " + source);
+    }
     pclose(pipe);
     if (!tmp_path.empty()) std::remove(tmp_path.c_str());
 

@@ -96,6 +96,9 @@ if(BUILD_TESTING)
     target_link_libraries(test_video_ingest PRIVATE nefon_core)
     add_test(NAME video_ingest COMMAND test_video_ingest)
 
+    add_executable(test_vision_tower_weights tests/test_vision_tower_weights.cpp)
+    target_link_libraries(test_vision_tower_weights PRIVATE nefon_core)
+
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)
     add_test(NAME prefix_ring_cache COMMAND test_prefix_ring_cache)
