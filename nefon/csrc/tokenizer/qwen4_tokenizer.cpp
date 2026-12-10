@@ -92,7 +92,7 @@ void Qwen4Tokenizer::load(const std::string& model_dir) {
     if (!regex_) {
         throw std::runtime_error("Qwen4Tokenizer: PCRE2 compile failed at offset " + std::to_string(erroff));
     }
-    pcre2_jit_compile(regex_, PCRE2_JIT_COMPLETE);
+    regex_jit_ = (pcre2_jit_compile(regex_, PCRE2_JIT_COMPLETE) == 0);
 
     // 2. Load tiktoken.model (248,044 base BPE ranks)
     std::string tk_path = model_dir + "/tiktoken.model";
@@ -163,8 +163,8 @@ void Qwen4Tokenizer::load(const std::string& model_dir) {
 void Qwen4Tokenizer::bpe_encode_piece(std::string_view piece, std::vector<int64_t>& out) const {
     if (piece.empty()) return;
 
-    // Fast path: whole piece already in vocab!
-    auto full_it = encoder_.find(std::string(piece));
+    // Fast path: whole piece already in vocab (zero-allocation transparent lookup)!
+    auto full_it = encoder_.find(piece);
     if (full_it != encoder_.end()) {
         out.push_back(full_it->second);
         return;
@@ -286,31 +286,84 @@ void Qwen4Tokenizer::bpe_encode_piece(std::string_view piece, std::vector<int64_
     }
 }
 
-void Qwen4Tokenizer::encode_ordinary(std::string_view text, std::vector<int64_t>& out) const {
-    if (text.empty()) return;
-    pcre2_match_data* md = pcre2_match_data_create_from_pattern(regex_, nullptr);
-    PCRE2_SIZE offset = 0;
-    const PCRE2_SIZE len = text.size();
-    const PCRE2_SPTR subj = reinterpret_cast<PCRE2_SPTR>(text.data());
-
-    while (offset < len) {
-        int rc = pcre2_match(regex_, subj, len, offset, 0, md, nullptr);
-        if (rc < 0) {
-            // Fallback single byte if invalid UTF-8 byte appears
-            bpe_encode_piece(text.substr(offset, 1), out);
-            ++offset;
+size_t find_invalid_utf8(std::string_view s) {
+    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char b0 = p[i];
+        if (b0 < 0x80) {
+            ++i;
             continue;
         }
-        PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
-        PCRE2_SIZE m0 = ov[0], m1 = ov[1];
-        if (m0 > offset) {
-            bpe_encode_piece(text.substr(offset, m0 - offset), out);
-        }
-        if (m1 > m0) {
-            bpe_encode_piece(text.substr(m0, m1 - m0), out);
-            offset = m1;
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= n || (p[i + 1] & 0xC0) != 0x80) return i;
+            i += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= n) return i;
+            const unsigned char b1 = p[i + 1], b2 = p[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return i;
+            if (b0 == 0xE0 && b1 < 0xA0) return i; // overlong
+            if (b0 == 0xED && b1 >= 0xA0) return i; // UTF-16 surrogate U+D800..U+DFFF
+            i += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= n) return i;
+            const unsigned char b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return i;
+            if (b0 == 0xF0 && b1 < 0x90) return i; // overlong
+            if (b0 == 0xF4 && b1 > 0x8F) return i; // > U+10FFFF
+            i += 4;
         } else {
-            ++offset;
+            return i;
+        }
+    }
+    return n;
+}
+
+void Qwen4Tokenizer::encode_ordinary(std::string_view text, std::vector<int64_t>& out) const {
+    if (text.empty()) return;
+    out.reserve(out.size() + text.size() / 3 + 16);
+    pcre2_match_data* md = pcre2_match_data_create_from_pattern(regex_, nullptr);
+    size_t span_pos = 0;
+
+    // Validate UTF-8 once per valid span in linear O(N) time and run PCRE2 with
+    // PCRE2_NO_UTF_CHECK so matching a 100K-token prompt doesn't re-validate the
+    // entire subject buffer on every match (which was O(N^2), ~7.8s at 111K tokens).
+    while (span_pos < text.size()) {
+        const std::string_view rem = text.substr(span_pos);
+        const size_t valid_len = find_invalid_utf8(rem);
+        if (valid_len > 0) {
+            const std::string_view span = rem.substr(0, valid_len);
+            const PCRE2_SPTR subj = reinterpret_cast<PCRE2_SPTR>(span.data());
+            const PCRE2_SIZE len = span.size();
+            PCRE2_SIZE offset = 0;
+            while (offset < len) {
+                int rc = regex_jit_
+                    ? pcre2_jit_match(regex_, subj, len, offset, PCRE2_NO_UTF_CHECK, md, nullptr)
+                    : pcre2_match(regex_, subj, len, offset, PCRE2_NO_UTF_CHECK, md, nullptr);
+                if (rc < 0) {
+                    bpe_encode_piece(span.substr(offset, 1), out);
+                    ++offset;
+                    continue;
+                }
+                PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
+                PCRE2_SIZE m0 = ov[0], m1 = ov[1];
+                if (m0 > offset) {
+                    bpe_encode_piece(span.substr(offset, m0 - offset), out);
+                }
+                if (m1 > m0) {
+                    bpe_encode_piece(span.substr(m0, m1 - m0), out);
+                    offset = m1;
+                } else {
+                    ++offset;
+                }
+            }
+            span_pos += valid_len;
+        }
+        if (span_pos < text.size()) {
+            // Single invalid UTF-8 byte fallback
+            bpe_encode_piece(text.substr(span_pos, 1), out);
+            ++span_pos;
         }
     }
     pcre2_match_data_free(md);

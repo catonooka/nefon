@@ -57,6 +57,18 @@ int main() {
         // valid can come out of that prefix, and z must still arrive.
         check(b.find('z') != std::string::npos, "text after a broken sequence still arrives");
     }
+
+    // find_invalid_utf8 validation (RFC 3629 rules for PCRE2_NO_UTF_CHECK safety)
+    {
+        const std::string valid_mix = "Hello Ti\xE1\xBA\xBFng Vi\xE1\xBB\x87t \xF0\x9F\x9A\x80 123";
+        check(find_invalid_utf8(valid_mix) == valid_mix.size(), "valid ASCII + Vietnamese + 4-byte emoji passes");
+        check(find_invalid_utf8(std::string("ab\x80" "cd", 5)) == 2, "stray continuation byte caught at offset 2");
+        check(find_invalid_utf8(std::string("a\xC0\xAF" "b", 4)) == 1, "overlong 2-byte UTF-8 caught");
+        check(find_invalid_utf8(std::string("a\xE0\x80\xAF", 4)) == 1, "overlong 3-byte UTF-8 caught");
+        check(find_invalid_utf8(std::string("a\xED\xA0\x80", 4)) == 1, "UTF-16 surrogate U+D800 caught");
+        check(find_invalid_utf8(std::string("a\xF4\x90\x80\x80", 5)) == 1, "codepoint > U+10FFFF caught");
+        check(find_invalid_utf8(std::string("ok\xE1\xBA", 4)) == 2, "truncated trailing 3-byte codepoint caught");
+    }
     std::printf("== utf8 stream: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }
