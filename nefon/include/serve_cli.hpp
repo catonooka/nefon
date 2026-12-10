@@ -50,6 +50,16 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.ecfg.photon_threshold = thr;
         }
         else if (a == "--photon-front-exact") opt.ecfg.photon_front_exact = std::stoi(next());
+        else if (a == "--photon-lazy-bursts") {
+            int lb = std::stoi(next());
+            if (lb < 0) throw std::invalid_argument("--photon-lazy-bursts must be >= 0");
+            opt.ecfg.photon_lazy_bursts = lb;
+        }
+        else if (a == "--photon-lazy-tiles") {
+            int lt = std::stoi(next());
+            if (lt < 1) throw std::invalid_argument("--photon-lazy-tiles must be >= 1");
+            opt.ecfg.photon_lazy_tiles = lt;
+        }
         else if (a == "--photon-mode-b") opt.ecfg.photon_mode_b = true;
         else if (a == "--vram-kv-cap") opt.ecfg.vram_kv_cap_override = std::stoi(next());
         else if (a == "--vram-arena-mib") opt.ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
@@ -79,7 +89,7 @@ inline void print_serve_usage() {
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] "
                 "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
-                "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-mode-b] "
+                "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--think-budget <tok>] [--session-resume]\n");
 }

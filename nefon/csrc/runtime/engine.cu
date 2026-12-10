@@ -426,6 +426,8 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
         }
     }
 #endif
+    if (cfg_.photon_lazy_bursts >= 0) lazy_max_triggers_    = cfg_.photon_lazy_bursts;
+    if (cfg_.photon_lazy_tiles  >= 1) lazy_max_tiles_burst_ = cfg_.photon_lazy_tiles;
 
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_compute_, cudaStreamNonBlocking));
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux_,     cudaStreamNonBlocking));
@@ -1644,7 +1646,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                 if (head_n > 0) {
                     forward_tokens(tokens + pos, head_n, /*compute_logits=*/false, nullptr);
                     // What the head of the suffix attended most is worth a first burst.
-                    lazy_decode_steps_ = 1; // the next check fires
+                    lazy_decode_steps_ = 3; // the next check fires (step 4)
                     maybe_lazy_refresh_decode();
                     if (lazy_triggers_used_ == 0) {
                         lazy_decode_steps_ = 0; // nothing qualified yet: keep the decode-step-2 check
@@ -1654,6 +1656,18 @@ int HyperFoldEngine::prefill_with_prefix_cache(
                 // the compressed middle, make that exact, then run them again for the answer.
                 probe_refresh_for_question(tokens, end_pos - probe_n, probe_n);
                 forward_tokens(tokens + end_pos - probe_n, probe_n, true, nullptr);
+                // Reset prefill/probe hit counters so decode-time LazyPHOTON only responds to
+                // fresh decode attention shifts rather than stale prefill queries.
+                if (lazy_active_ && kv_.d_unexact_blk_hits != nullptr) {
+                    const int blk_lo = lazy_comp_start_ / 4;
+                    const int blk_hi = std::min(kv_.max_blocks, lazy_comp_end_ / 4);
+                    if (blk_hi > blk_lo) {
+                        HF_CUDA_CHECK(cudaMemsetAsync(
+                            kv_.d_unexact_blk_hits + blk_lo, 0,
+                            static_cast<size_t>(blk_hi - blk_lo) * sizeof(uint32_t), stream_compute_));
+                    }
+                    lazy_decode_steps_ = 0;
+                }
             } else {
                 forward_tokens(tokens + pos, end_pos - pos, computes_logits, nullptr);
             }
@@ -1697,16 +1711,11 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     if (resumable) {
         remember_session_refinement(resumed);
         session_prompt_.assign(tokens, tokens + M);
-        // The end of a prompt that left a compressed middle behind is not a safe point to
-        // resume from. The live KV is the cold prefill's compressed middle plus whatever
-        // the decode-time bursts got to, and a short follow-up gives LazyPHOTON too few
-        // queries to find what the new question needs: at 134K tokens the agent test's
-        // last turn kept missing all three passkeys. Only the pinned exact prefix stays a
-        // resume point for such a session; a longer one comes from the ring, whose restore
-        // replays the cold span refresh, or from a PHOTON run over the rest.
-        if (sess_comp_end_ == sess_comp_start_) {
-            save_checkpoint(ckpt_last_, M);
-        }
+        // Save end-of-prompt recurrent checkpoint for both exact and PHOTON sessions.
+        // For PHOTON sessions, resume_session() re-arms LazyPHOTON over the live KV (preserving
+        // every previously exacted span with 0 DMA and 0 span replay) and exact_range() runs
+        // probe_refresh_for_question() on the new turn's suffix before decoding.
+        save_checkpoint(ckpt_last_, M);
     }
     return restored;
 }
@@ -1850,15 +1859,18 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
     if (!lazy_active_ || kv_.d_unexact_blk_hits == nullptr || kv_.d_exact_blk_mask == nullptr) return;
     ++lazy_decode_steps_;
 
-    // Check right after early CoT onset (step 2), then every 10 decode steps (bounded bursts!)
+    // Check after early CoT onset (step 4), then every 20 decode steps (bounded bursts!).
+    // Require concentrated peak-block attention (not scattered speculative-verify noise) so
+    // turns already covered by Stage 3b / probe_refresh_for_question incur 0 ms decode stalls.
     const int MAX_LAZY_TRIGGERS   = lazy_max_triggers_;
     const int MAX_TILES_PER_BURST = lazy_max_tiles_burst_;
-    constexpr uint32_t HIT_THRESHOLD  = 18u; // meaningful multi-layer/step attention onto un-refreshed tile
-    if (lazy_triggers_used_ >= MAX_LAZY_TRIGGERS) {
+    constexpr uint32_t TILE_HIT_THRESHOLD = 48u;
+    constexpr uint32_t PEAK_BLK_THRESHOLD = 12u;
+    if (MAX_LAZY_TRIGGERS <= 0 || lazy_triggers_used_ >= MAX_LAZY_TRIGGERS) {
         disarm_lazy_photon();
         return;
     }
-    if (lazy_decode_steps_ != 2 && ((lazy_decode_steps_ - 2) % 10) != 0) return;
+    if (lazy_decode_steps_ != 4 && (lazy_decode_steps_ < 4 || ((lazy_decode_steps_ - 4) % 20) != 0)) return;
 
     const int blk_lo = lazy_comp_start_ / 4;
     const int blk_hi = std::min(kv_.max_blocks, lazy_comp_end_ / 4);
@@ -1884,8 +1896,13 @@ void HyperFoldEngine::maybe_lazy_refresh_decode() {
         if (lazy_exact_blk_mask_[b0] != 0) continue;
         ++remaining_unexact;
         uint32_t sc = 0;
-        for (int j = 0; j < 12; ++j) sc += h_hits[t * 12 + j];
-        if (sc >= HIT_THRESHOLD) cands.push_back({sc, t});
+        uint32_t mx = 0;
+        for (int j = 0; j < 12; ++j) {
+            const uint32_t v = h_hits[t * 12 + j];
+            sc += v;
+            if (v > mx) mx = v;
+        }
+        if (sc >= TILE_HIT_THRESHOLD && mx >= PEAK_BLK_THRESHOLD) cands.push_back({sc + 2u * mx, t});
     }
     if (remaining_unexact == 0) {
         disarm_lazy_photon();

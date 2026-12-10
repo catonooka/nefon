@@ -255,6 +255,23 @@ void test_p1_3_photon_threshold_cli() {
         }
         check(threw, "CLI --photon-threshold 0 throws invalid_argument");
     }
+    // Custom --photon-lazy-bursts 0 and --photon-lazy-tiles 4
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--photon", "/tmp/p.hfp",
+                              "--photon-lazy-bursts", "0", "--photon-lazy-tiles", "4"};
+        auto opt = parse_serve_cli(9, argv);
+        check(opt.ecfg.photon_lazy_bursts == 0 && opt.ecfg.photon_lazy_tiles == 4 && opt.unknown_flags.empty(),
+              "CLI --photon-lazy-bursts 0 --photon-lazy-tiles 4 parsed cleanly");
+    }
+    // Invalid --photon-lazy-bursts -1 and --photon-lazy-tiles 0 throw
+    {
+        bool threw_b = false, threw_t = false;
+        try { const char* argv[] = {"nefon-serve", "--photon-lazy-bursts", "-1"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::exception&) { threw_b = true; }
+        try { const char* argv[] = {"nefon-serve", "--photon-lazy-tiles", "0"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::exception&) { threw_t = true; }
+        check(threw_b && threw_t, "CLI invalid --photon-lazy-bursts/-tiles throws invalid_argument");
+    }
 }
 
 void test_p1_5_models_context_length() {
