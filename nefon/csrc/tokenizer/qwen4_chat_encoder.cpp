@@ -262,7 +262,9 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
                     if (args.is_object()) {
                         for (auto it = args.begin(); it != args.end(); ++it) {
                             body += "<parameter=" + it.key() + ">\n";
-                            body += it.value().is_string() ? it.value().get<std::string>() : it.value().dump();
+                            body += it.value().is_string()
+                                ? it.value().get<std::string>()
+                                : it.value().dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
                             body += "\n</parameter>\n";
                         }
                     }
@@ -387,6 +389,16 @@ static bool boolean_from_text(const std::string& raw, bool& out) {
     return false;
 }
 
+static std::string strip_markdown_code_fence(const std::string& s) {
+    std::string t = strip_ws(s);
+    if (t.size() < 6 || t.compare(0, 3, "```") != 0) return t;
+    size_t nl = t.find('\n', 3);
+    if (nl == std::string::npos) return t;
+    size_t end_fence = t.rfind("```");
+    if (end_fence == std::string::npos || end_fence <= nl) return t;
+    return strip_ws(t.substr(nl + 1, end_fence - (nl + 1)));
+}
+
 static nlohmann::ordered_json decode_tool_param_value(const std::string& raw, const nlohmann::json& prop_schema) {
     const std::string kind = infer_schema_type(prop_schema);
     if (kind == "string") return raw;
@@ -395,9 +407,40 @@ static nlohmann::ordered_json decode_tool_param_value(const std::string& raw, co
         if (boolean_from_text(raw, b)) return nlohmann::ordered_json(b);
     }
     try {
-        // A number typed as a quoted string ("50") is the same drift; read past the quotes.
-        const std::string text = (kind == "integer" || kind == "number") ? unquote_json_string(raw) : raw;
-        nlohmann::ordered_json val = nlohmann::ordered_json::parse(text);
+        // A number typed as a quoted string ("50") or signed ("+50") is the same drift; read past it.
+        std::string text = (kind == "integer" || kind == "number")
+            ? strip_ws(unquote_json_string(strip_ws(raw)))
+            : strip_ws(raw);
+        if ((kind == "integer" || kind == "number") && text.size() >= 2 && text[0] == '+' &&
+            (std::isdigit(static_cast<unsigned char>(text[1])) || text[1] == '.')) {
+            text.erase(0, 1);
+        }
+        nlohmann::ordered_json val;
+        bool parsed_ok = false;
+        try {
+            val = nlohmann::ordered_json::parse(text);
+            parsed_ok = true;
+        } catch (...) {
+            if (kind == "object" || kind == "array") {
+                std::string unfenced = strip_markdown_code_fence(text);
+                if (unfenced != text) {
+                    val = nlohmann::ordered_json::parse(unfenced);
+                    parsed_ok = true;
+                }
+            }
+        }
+        if (!parsed_ok) return raw;
+
+        // Unwrap one layer of double-encoded JSON string for object/array properties (e.g. "\"{\\\"a\\\":1}\"")
+        if ((kind == "object" || kind == "array") && val.is_string()) {
+            try {
+                auto inner = nlohmann::ordered_json::parse(strip_markdown_code_fence(val.get<std::string>()));
+                if ((kind == "object" && inner.is_object()) || (kind == "array" && inner.is_array())) {
+                    return inner;
+                }
+            } catch (...) {}
+        }
+
         if (kind == "integer") {
             if (val.is_number_integer()) return val;
             if (val.is_number_float()) {
@@ -418,7 +461,7 @@ static nlohmann::ordered_json decode_tool_param_value(const std::string& raw, co
 }
 
 // Structural XML boundary finders for parse_tool_calls so literal </parameter>, </function>,
-// or </tool_call> inside code/file-content parameters never truncate the value.
+// or nested <tool_call>...</tool_call> inside code/file-content parameters never truncate the value.
 static bool preceded_by_token_ws(const std::string& s, size_t pos, const char* suffix) {
     const size_t slen = std::char_traits<char>::length(suffix);
     size_t e = pos;
@@ -431,13 +474,25 @@ static size_t find_tool_call_close(const std::string& s, size_t start) {
     static const std::string CLOSE = "</tool_call>";
     size_t first_any = std::string::npos;
     size_t search = start;
+    int depth = 0;
     while (search < s.size()) {
+        size_t o = s.find(OPEN, search);
         size_t c = s.find(CLOSE, search);
         if (c == std::string::npos) break;
+        if (o != std::string::npos && o < c) {
+            ++depth;
+            search = o + OPEN.size();
+            continue;
+        }
+        if (depth > 0) {
+            --depth;
+            search = c + CLOSE.size();
+            continue;
+        }
         if (first_any == std::string::npos) first_any = c;
         if (preceded_by_token_ws(s, c, "</function>") || preceded_by_token_ws(s, c, "}")) {
-            // Guard against a parameter containing literal "</function>\n</tool_call>" followed
-            // later by the real outer "</parameter>\n</function>\n</tool_call>".
+            // Guard against an unbalanced stray "</function>\n</tool_call>" inside a parameter
+            // followed later by the real outer "</parameter>\n</function>\n</tool_call>".
             size_t after = c + CLOSE.size();
             size_t next_open = s.find(OPEN, after);
             size_t bound = (next_open == std::string::npos) ? s.size() : next_open;
@@ -519,9 +574,32 @@ void Qwen4ChatEncoder::parse_tool_calls(
         }
         out_clean_content += content_raw.substr(pos, o - pos);
         size_t c = find_tool_call_close(content_raw, o + OPEN.size());
+        bool implicit_close = false;
         if (c == std::string::npos) {
-            out_clean_content += content_raw.substr(o);
-            break;
+            // Recover an unclosed <tool_call> ONLY if the inner </function> or complete JSON object
+            // already closed before EOS; never emit a truncated partial call on max_tokens cutoff.
+            std::string tail = content_raw.substr(o + OPEN.size());
+            std::string tail_norm = tail;
+            tail_norm.erase(std::remove(tail_norm.begin(), tail_norm.end(), '\r'), tail_norm.end());
+            size_t fn_pos_t = tail_norm.find("<function=");
+            size_t fn_close_t = tail_norm.rfind("</function>");
+            bool has_complete_xml = (fn_pos_t != std::string::npos && fn_close_t != std::string::npos && fn_close_t > fn_pos_t);
+            bool has_complete_json = false;
+            if (!has_complete_xml) {
+                std::string tr = strip_ws(tail_norm);
+                if (tr.size() >= 2 && tr.front() == '{' && tr.back() == '}') {
+                    try {
+                        auto j = nlohmann::ordered_json::parse(tr);
+                        has_complete_json = j.is_object() && j.contains("name") && j["name"].is_string();
+                    } catch (...) {}
+                }
+            }
+            if (!has_complete_xml && !has_complete_json) {
+                out_clean_content += content_raw.substr(o);
+                break;
+            }
+            c = content_raw.size();
+            implicit_close = true;
         }
 
         std::string block = content_raw.substr(o + OPEN.size(), c - (o + OPEN.size()));
@@ -540,25 +618,41 @@ void Qwen4ChatEncoder::parse_tool_calls(
                 ? block.substr(fn_end + 1, fn_close - (fn_end + 1))
                 : block.substr(fn_end + 1);
 
+            bool truncated_param = false;
             size_t p = 0;
             while (true) {
                 size_t ps = body.find("<parameter=", p);
                 if (ps == std::string::npos) break;
                 size_t pe = body.find('>', ps + 11);
-                if (pe == std::string::npos) break;
+                if (pe == std::string::npos) {
+                    truncated_param = true;
+                    break;
+                }
                 std::string pname = strip_ws(body.substr(ps + 11, pe - (ps + 11)));
                 size_t pc = find_parameter_close(body, pe + 1, props);
-                if (pc == std::string::npos) break;
-                std::string pval = body.substr(pe + 1, pc - (pe + 1));
+                std::string pval;
+                if (pc == std::string::npos) {
+                    if (fn_close != std::string::npos) {
+                        // Complete </function> present: recover final parameter missing </parameter>
+                        pval = body.substr(pe + 1);
+                        p = body.size();
+                    } else {
+                        truncated_param = true;
+                        break;
+                    }
+                } else {
+                    pval = body.substr(pe + 1, pc - (pe + 1));
+                    p = pc + 12;
+                }
                 // Strip single leading/trailing newline from XML wrapper
                 if (!pval.empty() && pval.front() == '\n') pval.erase(0, 1);
                 if (!pval.empty() && pval.back() == '\n') pval.pop_back();
                 const nlohmann::json prop_schema =
                     (props.is_object() && props.contains(pname)) ? props[pname] : nlohmann::json();
                 args[pname] = decode_tool_param_value(pval, prop_schema);
-                p = pc + 12;
+                if (pc == std::string::npos) break;
             }
-            if (!fn_name.empty()) {
+            if (!fn_name.empty() && !truncated_param) {
                 out_tool_calls.push_back({
                     {"id", id_prefix + std::to_string(++call_idx)},
                     {"type", "function"},
@@ -567,6 +661,8 @@ void Qwen4ChatEncoder::parse_tool_calls(
                         {"arguments", args.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace)}
                     }}
                 });
+            } else if (truncated_param) {
+                out_clean_content += content_raw.substr(o, (implicit_close ? c : c + CLOSE.size()) - o);
             }
         } else {
             // Fallback: JSON-encoded tool call inside <tool_call>{"name":..., "arguments":...}</tool_call>
@@ -576,7 +672,25 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     auto j = nlohmann::ordered_json::parse(trimmed);
                     if (j.is_object() && j.contains("name") && j["name"].is_string()) {
                         std::string fn_name = strip_ws(j["name"].get<std::string>());
-                        nlohmann::ordered_json args = j.contains("arguments") ? j["arguments"] : nlohmann::ordered_json::object();
+                        nlohmann::ordered_json args = nlohmann::ordered_json::object();
+                        if (j.contains("arguments")) args = j["arguments"];
+                        else if (j.contains("parameters")) args = j["parameters"];
+                        if (args.is_string()) {
+                            try {
+                                auto parsed_args = nlohmann::ordered_json::parse(args.get<std::string>());
+                                if (parsed_args.is_object()) args = std::move(parsed_args);
+                            } catch (...) {}
+                        }
+                        if (args.is_object()) {
+                            nlohmann::json props = find_tool_properties(tools, fn_name);
+                            if (props.is_object() && !props.empty()) {
+                                for (auto it = args.begin(); it != args.end(); ++it) {
+                                    if (props.contains(it.key()) && it.value().is_string()) {
+                                        it.value() = decode_tool_param_value(it.value().get<std::string>(), props[it.key()]);
+                                    }
+                                }
+                            }
+                        }
                         std::string args_str = args.is_string()
                             ? args.get<std::string>()
                             : args.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
@@ -594,7 +708,7 @@ void Qwen4ChatEncoder::parse_tool_calls(
                 } catch (...) {}
             }
         }
-        pos = c + CLOSE.size();
+        pos = implicit_close ? c : (c + CLOSE.size());
     }
     out_clean_content = strip_ws(out_clean_content);
 }

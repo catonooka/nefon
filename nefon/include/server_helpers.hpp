@@ -458,7 +458,10 @@ public:
         if (!in_call_) {
             on_content(buf_);
         } else {
-            std::string block = "<tool_call>" + buf_ + "</tool_call>";
+            // Only recover a missing trailing </tool_call> if the inner </function> or
+            // JSON object is already complete; truncated calls on max_tokens must NOT be
+            // emitted as corrupted partial tool calls.
+            std::string block = "<tool_call>" + buf_;
             std::string dummy_clean;
             nlohmann::json parsed;
             Qwen4ChatEncoder::parse_tool_calls(block, dummy_clean, parsed, tools_, id_prefix_);
@@ -470,7 +473,7 @@ public:
                     on_tool(tc);
                 }
             } else {
-                on_content("<tool_call>" + buf_);
+                on_content(block);
             }
         }
         buf_.clear();
@@ -491,11 +494,24 @@ private:
     }
 
     static size_t find_closing_tool_call(const std::string& s) {
+        static const std::string OPEN = "<tool_call>";
         static const std::string CLOSE = "</tool_call>";
         size_t search = 0;
+        int depth = 0;
         while (search < s.size()) {
+            size_t o = s.find(OPEN, search);
             size_t c = s.find(CLOSE, search);
             if (c == std::string::npos) return std::string::npos;
+            if (o != std::string::npos && o < c) {
+                ++depth;
+                search = o + OPEN.size();
+                continue;
+            }
+            if (depth > 0) {
+                --depth;
+                search = c + CLOSE.size();
+                continue;
+            }
             if (preceded_by_token_ws(s, c, "</function>") || preceded_by_token_ws(s, c, "}")) {
                 return c;
             }

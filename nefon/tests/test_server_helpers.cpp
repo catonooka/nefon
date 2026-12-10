@@ -398,6 +398,72 @@ void test_p2_4_sse_keep_alive() {
           "Anthropic SSE keep-alive uses official ping event frame");
 }
 
+void test_stream_parser_hardening() {
+    // 1. Nested <tool_call>...</tool_call> inside write_file content streamed byte-by-byte!
+    {
+        const json t = json::parse(R"([
+          {"type":"function","function":{"name":"write_file","description":"",
+           "parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}
+        ])");
+        const std::string inner =
+            "Doc:\n<tool_call>\n<function=demo>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\n"
+            "Second:\n<tool_call>\n<function=demo2>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call>\nEnd";
+        const std::string stream =
+            "Prose before. <tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/nested.md\n</parameter>\n"
+            "<parameter=content>\n" + inner + "\n</parameter>\n</function>\n</tool_call> Prose after.";
+
+        ToolCallStreamParser p(t, "call_");
+        std::string content;
+        json emitted = json::array();
+        auto on_txt = [&](const std::string& s) { content += s; };
+        auto on_tc = [&](const json& tc) { emitted.push_back(tc); };
+
+        // Feed in 3-byte slices to stress partial tag boundaries
+        for (size_t i = 0; i < stream.size(); i += 3) {
+            p.feed(stream.substr(i, 3), on_txt, on_tc);
+        }
+        p.finish(on_txt, on_tc);
+
+        check(emitted.size() == 1, "streaming parser emits exactly 1 call for 2 nested <tool_call> snippets");
+        if (emitted.size() == 1) {
+            auto a = json::parse(emitted[0]["function"]["arguments"].get<std::string>());
+            check(a["path"] == "/tmp/nested.md" && a["content"] == inner,
+                  "streaming parser preserves nested <tool_call> snippets verbatim across 3-byte chunks");
+        }
+        check(content == "Prose before.  Prose after.", "streaming parser preserves prose before and after call");
+    }
+
+    // 2. Truncated stream (max_tokens cutoff mid-parameter) MUST NOT emit broken partial tool call
+    {
+        ToolCallStreamParser p(sample_tools(), "call_");
+        std::string content;
+        json emitted = json::array();
+        p.feed("<tool_call>\n<function=read_file>\n<parameter=path>\n/etc/hosts",
+               [&](const std::string& s) { content += s; },
+               [&](const json& tc) { emitted.push_back(tc); });
+        p.finish([&](const std::string& s) { content += s; },
+                 [&](const json& tc) { emitted.push_back(tc); });
+        check(emitted.empty() && !p.emitted_any_tool(),
+              "streaming finish() does NOT emit truncated mid-parameter tool call");
+        check(content.find("<tool_call>") != std::string::npos,
+              "streaming finish() flushes truncated block as raw content so finish_reason=length survives");
+    }
+
+    // 3. Complete </function> at EOF missing only </tool_call> DOES recover in finish()
+    {
+        ToolCallStreamParser p(sample_tools(), "call_");
+        std::string content;
+        json emitted = json::array();
+        p.feed("<tool_call>\n<function=read_file>\n<parameter=path>\n/etc/hosts\n</parameter>\n</function>",
+               [&](const std::string& s) { content += s; },
+               [&](const json& tc) { emitted.push_back(tc); });
+        p.finish([&](const std::string& s) { content += s; },
+                 [&](const json& tc) { emitted.push_back(tc); });
+        check(emitted.size() == 1 && p.emitted_any_tool(),
+              "streaming finish() recovers complete </function> missing only trailing </tool_call>");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -410,6 +476,7 @@ int main() {
     test_p2_1_default_max_tokens_cli();
     test_p2_3_anthropic_parity();
     test_p2_4_sse_keep_alive();
+    test_stream_parser_hardening();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

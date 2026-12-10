@@ -36,6 +36,10 @@ json tools() {
          "overwrite":{"type":"boolean"},
          "recursive":{"type":"boolean"},
          "limit":{"type":"integer"},
+         "score":{"type":"number"},
+         "tags":{"type":"array","items":{"type":"string"}},
+         "opt_int":{"anyOf":[{"type":"integer"},{"type":"null"}]},
+         "nullable_bool":{"type":["boolean","null"]},
          "label":{"type":"string"},
          "meta":{"type":"object"}}}}},
       {"type":"function","function":{"name":"no_schema",
@@ -232,6 +236,97 @@ int main() {
         for (const auto& sg : segs2) rendered2 += sg.text;
         check(rendered2.find("RES_UNK") < rendered2.find("RES_A"),
               "P2-2 leaves tool result run untouched when any tool_call_id is unresolved");
+    }
+
+    // Hardened XML / nesting / truncation / schema coercion / JSON fallback tests
+    {
+        // 1. Multiple nested <tool_call>...</tool_call> snippets inside a single parameter
+        const std::string nested_two =
+            "Example 1:\n<tool_call>\n<function=demo>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\n"
+            "Example 2:\n<tool_call>\n<function=demo2>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call>\nDone.";
+        const json r = args_of(call("write_file", {{"path", "/tmp/docs.md"}, {"content", nested_two}}));
+        check(r.is_object() && r["path"] == "/tmp/docs.md" && r["content"] == nested_two,
+              "two nested <tool_call>...</tool_call> examples inside parameter are preserved verbatim");
+    }
+    {
+        // 2. Truncated tool call (e.g. max_tokens cut off mid-parameter, no </function> or </tool_call>)
+        const std::string truncated =
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/a.py\n</parameter>\n"
+            "<parameter=content>\ndef big_fn():\n    return 1";
+        std::string clean;
+        json calls;
+        Qwen4ChatEncoder::parse_tool_calls(truncated, clean, calls, tools(), "call_");
+        check(calls.empty() && clean.find("<tool_call>") != std::string::npos,
+              "truncated mid-parameter tool call does NOT emit partial corrupted tool call");
+    }
+    {
+        // 3. Complete </function> present at EOF, only trailing </tool_call> omitted -> recover cleanly
+        const std::string missing_outer =
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/a.py\n</parameter>\n"
+            "<parameter=content>\nprint(1)\n</parameter>\n</function>";
+        const json r = args_of(missing_outer);
+        check(r.is_object() && r["path"] == "/tmp/a.py" && r["content"] == "print(1)",
+              "complete </function> missing only final </tool_call> at EOF recovers cleanly");
+    }
+    {
+        // 4. Complete </function> present, final parameter omitted </parameter> -> recover value
+        const std::string missing_pclose =
+            "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/b.py\n</parameter>\n"
+            "<parameter=content>\nhello\n</function>\n</tool_call>";
+        const json r = args_of(missing_pclose);
+        check(r.is_object() && r["path"] == "/tmp/b.py" && r["content"] == "hello",
+              "missing </parameter> right before </function> recovers final parameter");
+    }
+    {
+        // 5. Schema coercion: +42 integer, +3.5 float, anyOf Optional[int], type:[bool,null],
+        // double-encoded JSON object, markdown-fenced JSON array, empty string parameter
+        const json r = args_of(call("write_file", {
+            {"path", ""},
+            {"limit", "+42"},
+            {"score", "+3.5"},
+            {"opt_int", "\"99\""},
+            {"nullable_bool", "True"},
+            {"meta", "\"{\\\"k\\\": 7, \\\"v\\\": true}\""},
+            {"tags", "```json\n[\"alpha\", \"beta\"]\n```"}
+        }));
+        check(r["path"].is_string() && r["path"] == "", "empty string parameter preserved");
+        check(r["limit"].is_number_integer() && r["limit"] == 42, "+42 decodes to integer 42");
+        check(r["score"].is_number_float() && r["score"].get<double>() == 3.5, "+3.5 decodes to float 3.5");
+        check(r["opt_int"].is_number_integer() && r["opt_int"] == 99, "anyOf[integer,null] unquotes \"99\" -> 99");
+        check(r["nullable_bool"].is_boolean() && r["nullable_bool"] == true, "type:[boolean,null] decodes True -> true");
+        check(r["meta"].is_object() && r["meta"]["k"] == 7 && r["meta"]["v"] == true,
+              "double-encoded JSON object string unwraps to object");
+        check(r["tags"].is_array() && r["tags"].size() == 2 && r["tags"][0] == "alpha",
+              "markdown-fenced JSON array unwraps to array");
+    }
+    {
+        // 6. Zero-parameter tool call
+        const std::string zero_arg = "<tool_call>\n<function=no_schema>\n</function>\n</tool_call>";
+        const json r = args_of(zero_arg);
+        check(r.is_object() && r.empty(), "zero-parameter tool call decodes to empty object {}");
+    }
+    {
+        // 7. JSON fallback with "parameters" alias + stringified schema coercion + key order preservation
+        const std::string jfb =
+            "<tool_call>{\"name\":\"write_file\",\"parameters\":{\"path\":\"/tmp/j.py\",\"limit\":\"25\",\"overwrite\":\"True\"}}</tool_call>";
+        std::string clean;
+        json calls;
+        Qwen4ChatEncoder::parse_tool_calls(jfb, clean, calls, tools(), "call_");
+        check(calls.size() == 1, "JSON fallback with 'parameters' key parses cleanly");
+        if (calls.size() == 1) {
+            const std::string as = calls[0]["function"]["arguments"].get<std::string>();
+            auto a = json::parse(as);
+            check(a["path"] == "/tmp/j.py" && a["limit"] == 25 && a["overwrite"] == true,
+                  "JSON fallback applies schema coercion for int and bool");
+            check(as.find("\"path\"") < as.find("\"limit\"") && as.find("\"limit\"") < as.find("\"overwrite\""),
+                  "JSON fallback preserves key order");
+        }
+    }
+    {
+        // 8. Multi-line blank lines inside parameter preserved (only single XML wrapper \n stripped)
+        const std::string multi_nl = "\nline1\n\nline2\n";
+        const json r = args_of(call("write_file", {{"content", multi_nl}}));
+        check(r["content"] == multi_nl, "leading/trailing intentional blank lines inside parameter preserved");
     }
 
     std::printf("== tool call params: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
