@@ -497,23 +497,36 @@ void test_parallel_tool_cap_and_helpers() {
     }
 
     // 4. ThinkBudget short max_tokens headroom
-    check(compute_think_budget_limit(true, 0, 192) == 96, "ThinkBudget max_tokens=192 -> limit=96 (not disabled!)");
-    check(compute_think_budget_limit(true, 0, 256) == 128, "ThinkBudget max_tokens=256 -> limit=128");
+    check(compute_think_budget_limit(true, 1024, 128) == 43, "ThinkBudget max_tokens=128 cfg=1024 -> limit=43 (2/3 reserved for answer/tool)");
+    check(compute_think_budget_limit(true, 0, 192) == 64, "ThinkBudget max_tokens=192 -> limit=64");
+    check(compute_think_budget_limit(true, 0, 256) == 86, "ThinkBudget max_tokens=256 -> limit=86");
     check(compute_think_budget_limit(true, 0, 1024) == 512, "ThinkBudget max_tokens=1024 auto -> limit=512");
     check(compute_think_budget_limit(true, 900, 1024) == 768, "ThinkBudget max_tokens=1024 cfg=900 -> capped at 768");
     check(compute_think_budget_limit(true, -1, 1024) == 0, "ThinkBudget cfg=-1 disabled");
     check(compute_think_budget_limit(false, 0, 1024) == 0, "ThinkBudget start_in_think=false disabled");
 
-    // 5. StreamingStopWindow bounded memory & safe prefix preservation
+    // 5. StreamingStopWindow exact prefix hold-back & zero partial-stop leakage
     {
-        StreamingStopWindow sw({"<END>", "STOP"});
+        StreamingStopWindow sw({"<END>", "STOP_HERE"});
         std::string safe;
-        check(!sw.feed("hello world ", safe) && safe == "hello world ", "StopWindow passes non-stop chunk");
-        check(!sw.feed("part <EN", safe) && safe == "part <EN", "StopWindow passes partial prefix");
-        check(sw.feed("D> trailing", safe) && safe.empty(), "StopWindow catches cross-chunk <END>");
-        StreamingStopWindow sw2({"STOP"});
-        check(sw2.feed("prefixSTOPsuffix", safe) && safe == "prefix",
-              "StopWindow preserves prefix before in-chunk stop sequence");
+        check(!sw.feed("hello world ", safe) && safe == "hello world ", "StopWindow passes non-stop chunk immediately");
+        check(!sw.feed("part <EN", safe) && safe == "part ", "StopWindow holds back partial '<EN' prefix");
+        check(sw.feed("D> trailing", safe) && safe.empty(), "StopWindow catches cross-chunk <END> with zero leaked prefix");
+
+        StreamingStopWindow sw2({"STOP_HERE"});
+        std::string out2;
+        check(!sw2.feed("ALPHA_ONE STOP", safe), "StopWindow holds back 'STOP' prefix");
+        out2 += safe;
+        check(sw2.feed("_HERE ALPHA_TWO", safe), "StopWindow triggers on '_HERE'");
+        out2 += safe;
+        check(out2 == "ALPHA_ONE ", "StopWindow emits exact 'ALPHA_ONE ' with zero leaked 'STOP'");
+
+        StreamingStopWindow sw3({"STOP_HERE"});
+        std::string out3;
+        check(!sw3.feed("hello STOP", safe), "StopWindow holds back trailing 'STOP'");
+        out3 += safe;
+        out3 += sw3.flush();
+        check(out3 == "hello STOP", "StopWindow flush() restores non-matching partial prefix at EOS");
     }
 
     // 6. preserve_anthropic_tool_input_order keeps exact key order

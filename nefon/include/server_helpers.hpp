@@ -182,7 +182,9 @@ inline void enforce_tool_call_cap(nlohmann::json& tool_calls, bool allow_paralle
 // still force </think> cleanly with enough headroom for an answer or tool call.
 inline int compute_think_budget_limit(bool start_in_think, int cfg_budget, int max_tokens) {
     if (!start_in_think || cfg_budget < 0 || max_tokens <= 32) return 0;
-    const int answer_reserve = std::min(256, std::max(32, max_tokens / 2));
+    const int answer_reserve = (max_tokens <= 256)
+        ? std::max(64, (max_tokens * 2) / 3)
+        : std::min(256, std::max(64, max_tokens / 2));
     const int cap = max_tokens - answer_reserve;
     const int raw_limit = (cfg_budget > 0) ? cfg_budget : (max_tokens / 2);
     return std::max(0, std::min(raw_limit, cap));
@@ -617,11 +619,12 @@ private:
     int tool_idx_ = 0;
 };
 
-// Bounded rolling window for streaming stop-sequence detection (O(1) memory & time per token).
+// Bounded rolling window for streaming stop-sequence detection with exact prefix hold-back
+// so multi-token stop sequences (e.g. "STOP" + "_HERE") never leak partial prefixes to SSE clients.
 struct StreamingStopWindow {
     std::vector<std::string> stops;
     size_t max_len = 0;
-    std::string tail;
+    std::string pending;
 
     explicit StreamingStopWindow(const std::vector<std::string>& stop_list) : stops(stop_list) {
         for (const auto& s : stops) max_len = std::max(max_len, s.size());
@@ -629,32 +632,48 @@ struct StreamingStopWindow {
 
     bool active() const { return max_len > 0; }
 
-    // Feeds `delta`. Returns true if a stop sequence matched, trimming `out_safe_prefix` to the
-    // part of `delta` preceding the stop sequence (when the match begins within `delta`).
+    // Feeds `delta`. Returns true if a stop sequence matched, setting `out_safe_prefix` to all
+    // buffered text strictly before the earliest stop match. Otherwise emits all text guaranteed
+    // not to begin a stop sequence and holds back only the longest matching suffix prefix.
     bool feed(const std::string& delta, std::string& out_safe_prefix) {
-        if (!active() || delta.empty()) {
+        if (!active()) {
             out_safe_prefix = delta;
             return false;
         }
-        const size_t prev_len = tail.size();
-        tail += delta;
+        pending += delta;
         size_t best = std::string::npos;
         for (const auto& s : stops) {
             if (s.empty()) continue;
-            size_t p = tail.find(s);
+            size_t p = pending.find(s);
             if (p != std::string::npos && (best == std::string::npos || p < best)) best = p;
         }
         if (best != std::string::npos) {
-            if (best > prev_len) out_safe_prefix = delta.substr(0, best - prev_len);
-            else out_safe_prefix.clear();
-            tail.clear();
+            out_safe_prefix = pending.substr(0, best);
+            pending.clear();
             return true;
         }
-        out_safe_prefix = delta;
-        if (tail.size() > max_len) {
-            tail.erase(0, tail.size() - max_len);
+        size_t hold = 0;
+        for (const auto& s : stops) {
+            if (s.size() <= 1) continue;
+            const size_t max_k = std::min(pending.size(), s.size() - 1);
+            for (size_t k = max_k; k > hold; --k) {
+                if (pending.compare(pending.size() - k, k, s, 0, k) == 0) {
+                    hold = k;
+                    break;
+                }
+            }
         }
+        const size_t emit_len = pending.size() - hold;
+        out_safe_prefix = pending.substr(0, emit_len);
+        pending.erase(0, emit_len);
         return false;
+    }
+
+    // Flush any remaining held-back partial prefix when the stream finishes without hitting a stop.
+    std::string flush() {
+        std::string rem = std::move(pending);
+        pending.clear();
+        return rem;
     }
 };
 

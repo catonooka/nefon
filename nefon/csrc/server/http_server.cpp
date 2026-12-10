@@ -105,8 +105,10 @@ struct ThinkBudget {
         b.in_think = true;
         b.limit = limit;
         b.close_id = tok.think_close_id();
-        b.forced = tok.tokenize_segment(
-            "\n\nI have reached my thinking budget, so I will stop reasoning here and act on what I have.\n</think>\n\n", true);
+        const char* close_phrase = (max_tokens <= 256)
+            ? "\n</think>\n"
+            : "\n\nI have reached my thinking budget, so I will stop reasoning here and act on what I have.\n</think>\n\n";
+        b.forced = tok.tokenize_segment(close_phrase, true);
         return b;
     }
     void observe(int64_t t) {
@@ -862,7 +864,15 @@ void OpenAiHttpServer::run() {
                             {"choices", {{{"index", 0}, {"delta", {{"reasoning_content", fr}}}, {"finish_reason", nullptr}}}}
                         });
                     }
-                    if (!fc.empty()) tc_parser.feed(fc, emit_content_delta, emit_tool_delta);
+                    if (!fc.empty()) {
+                        std::string safe_fc = fc;
+                        if (stop_win.active()) stop_win.feed(fc, safe_fc);
+                        if (!safe_fc.empty()) tc_parser.feed(safe_fc, emit_content_delta, emit_tool_delta);
+                    }
+                    if (stop_win.active()) {
+                        std::string tail_stop = stop_win.flush();
+                        if (!tail_stop.empty()) tc_parser.feed(tail_stop, emit_content_delta, emit_tool_delta);
+                    }
                     tc_parser.finish(emit_content_delta, emit_tool_delta);
                     flush_sse();
                     if (tc_parser.emitted_any_tool()) finish_reason = "tool_calls";
@@ -1476,7 +1486,15 @@ void OpenAiHttpServer::run() {
                     }
                     auto [fr, fc] = splitter.finish();
                     if (!fr.empty()) emit_think_delta(fr);
-                    if (!fc.empty()) tc_parser.feed(fc, emit_text_delta, emit_tool_block);
+                    if (!fc.empty()) {
+                        std::string safe_fc = fc;
+                        if (stop_win.active()) stop_win.feed(fc, safe_fc);
+                        if (!safe_fc.empty()) tc_parser.feed(safe_fc, emit_text_delta, emit_tool_block);
+                    }
+                    if (stop_win.active()) {
+                        std::string tail_stop = stop_win.flush();
+                        if (!tail_stop.empty()) tc_parser.feed(tail_stop, emit_text_delta, emit_tool_block);
+                    }
                     tc_parser.finish(emit_text_delta, emit_tool_block);
                     close_open_blk();
                     if (tc_parser.emitted_any_tool()) stop_reason = "tool_use";
