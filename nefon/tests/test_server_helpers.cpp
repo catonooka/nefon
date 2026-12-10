@@ -1,6 +1,7 @@
 // Unit tests for HTTP server helpers (tool-call gating, tool_choice, usage, Anthropic mapping, SSE keep-alive). CPU only.
 
 #include "server_helpers.hpp"
+#include "serve_cli.hpp"
 #include "json.hpp"
 
 #include <cstdio>
@@ -226,6 +227,35 @@ void test_p1_2_openai_usage_cached() {
           "usage clamps cached_tokens to prompt_tokens");
 }
 
+void test_p1_3_photon_threshold_cli() {
+    // Default threshold stays 8192
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt = parse_serve_cli(3, argv);
+        check(opt.ecfg.photon_threshold == 8192 && opt.scfg.photon_threshold == 8192 && opt.unknown_flags.empty(),
+              "CLI default photon_threshold is 8192");
+    }
+    // Custom --photon-threshold 65536
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--photon", "/tmp/p.hfp", "--photon-threshold", "65536"};
+        auto opt = parse_serve_cli(7, argv);
+        check(opt.ecfg.load_photon && opt.ecfg.photon_threshold == 65536 &&
+              opt.scfg.photon_threshold == 65536 && opt.unknown_flags.empty(),
+              "CLI --photon-threshold 65536 sets engine and server config");
+    }
+    // Invalid --photon-threshold 0 throws
+    {
+        bool threw = false;
+        try {
+            const char* argv[] = {"nefon-serve", "--photon-threshold", "0"};
+            (void)parse_serve_cli(3, argv);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "CLI --photon-threshold 0 throws invalid_argument");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -233,6 +263,7 @@ int main() {
     test_p0_2_empty_tools_gating();
     test_p0_1_tool_choice();
     test_p1_2_openai_usage_cached();
+    test_p1_3_photon_threshold_cli();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

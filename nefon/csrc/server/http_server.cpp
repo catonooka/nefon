@@ -630,6 +630,7 @@ void OpenAiHttpServer::run() {
             {"dfly2_vram_mib", engine_.vram_dfly2_mib()},
             {"mtp_enabled", engine_.has_mtp()},
             {"photon_enabled", engine_.has_photon()},
+            {"photon_threshold", cfg_.photon_threshold},
             {"photon_vram_mib", engine_.vram_photon_mib()},
             {"tier2_kv_enabled", engine_.has_tier2_kv()},
             {"total_context_capacity", engine_.total_context_capacity()},

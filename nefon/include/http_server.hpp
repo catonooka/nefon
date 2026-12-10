@@ -21,6 +21,7 @@ struct ServerConfig {
     // >0 fixed budget, 0 = half of the request's max_tokens, <0 off (the default: forcing
     // </think> changes what the model writes, so an operator has to ask for it).
     int think_budget = -1;
+    int photon_threshold = 8192;
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).
