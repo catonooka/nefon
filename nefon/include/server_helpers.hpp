@@ -156,6 +156,29 @@ inline void apply_tool_choice_to_tools(const ToolChoiceSpec& spec, nlohmann::jso
     }
 }
 
+inline nlohmann::json make_models_response(
+    const std::string& model_id,
+    int engine_context_cap,
+    int max_context_override,
+    int64_t created_ts)
+{
+    int ctx_len = engine_context_cap;
+    if (max_context_override > 0) {
+        ctx_len = (ctx_len > 0) ? std::min(ctx_len, max_context_override) : max_context_override;
+    }
+    return {
+        {"object", "list"},
+        {"data", {{
+            {"id", model_id},
+            {"object", "model"},
+            {"created", created_ts},
+            {"owned_by", "hyperfold-3090"},
+            {"context_length", ctx_len},
+            {"max_model_len", ctx_len}
+        }}}
+    };
+}
+
 // OpenAI Chat Completions usage object including standard prompt_tokens_details.cached_tokens
 // so Hermes Agent and OpenAI SDK clients report accurate prefix cache hit rates.
 inline nlohmann::json make_openai_usage(size_t prompt_tokens, int completion_tokens, int cached_tokens) {

@@ -640,15 +640,11 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
-        nlohmann::json j = {
-            {"object", "list"},
-            {"data", {{
-                {"id", cfg_.model_id},
-                {"object", "model"},
-                {"created", static_cast<int64_t>(std::time(nullptr))},
-                {"owned_by", "hyperfold-3090"}
-            }}}
-        };
+        nlohmann::json j = make_models_response(
+            cfg_.model_id,
+            engine_.total_context_capacity(),
+            cfg_.max_context_override,
+            static_cast<int64_t>(std::time(nullptr)));
         res.set_content(j.dump(), "application/json");
     });
 

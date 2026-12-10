@@ -256,6 +256,31 @@ void test_p1_3_photon_threshold_cli() {
     }
 }
 
+void test_p1_5_models_context_length() {
+    // Without override: uses engine capacity
+    {
+        const json r = make_models_response("qwen4-35b", 131072, 0, 1700000000);
+        check(r["object"] == "list" && r["data"].size() == 1, "/v1/models returns list with 1 model");
+        const auto& m = r["data"][0];
+        check(m["id"] == "qwen4-35b" && m["context_length"] == 131072 && m["max_model_len"] == 131072,
+              "/v1/models exposes engine context_length and max_model_len");
+    }
+    // With smaller --max-context override: clamps down
+    {
+        const json r = make_models_response("qwen4-35b", 262144, 65536, 1700000000);
+        const auto& m = r["data"][0];
+        check(m["context_length"] == 65536 && m["max_model_len"] == 65536,
+              "/v1/models respects smaller --max-context override");
+    }
+    // With larger --max-context override: never advertises more than engine capacity
+    {
+        const json r = make_models_response("qwen4-35b", 65536, 262144, 1700000000);
+        const auto& m = r["data"][0];
+        check(m["context_length"] == 65536 && m["max_model_len"] == 65536,
+              "/v1/models does not exceed engine capacity when override is larger");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -264,6 +289,7 @@ int main() {
     test_p0_1_tool_choice();
     test_p1_2_openai_usage_cached();
     test_p1_3_photon_threshold_cli();
+    test_p1_5_models_context_length();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }
