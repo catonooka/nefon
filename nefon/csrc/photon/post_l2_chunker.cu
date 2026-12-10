@@ -566,7 +566,11 @@ void photon_skip_kv_fuse_quant_store_kernel(
     int t2_cap,
     int base_token_pos,
     int tile_token_offset,
-    int T_tile
+    int T_tile,
+    int8_t* __restrict__ t2_ring_k = nullptr,
+    int8_t* __restrict__ t2_ring_v = nullptr,
+    half* __restrict__ t2_ring_ks = nullptr,
+    half* __restrict__ t2_ring_vs = nullptr
 ) {
     constexpr int D = 256;
     constexpr int R = 64;
@@ -650,6 +654,17 @@ void photon_skip_kv_fuse_quant_store_kernel(
             const size_t sc = (static_cast<size_t>(cpos) * 2 + h) * 8 + grp;
             t2_ks[sc] = __float2half(ks);
             t2_vs[sc] = __float2half(vs);
+        }
+        if (t2_ring_k != nullptr) {
+            const int rpos = pos & Tier2ColdKvPool::LOCAL_RING_MASK;
+            const size_t rdst = (static_cast<size_t>(rpos) * 2 + h) * D + d;
+            t2_ring_k[rdst] = kq;
+            t2_ring_v[rdst] = vq;
+            if (lane == 0) {
+                const size_t rsc = (static_cast<size_t>(rpos) * 2 + h) * 8 + grp;
+                t2_ring_ks[rsc] = __float2half(ks);
+                t2_ring_vs[rsc] = __float2half(vs);
+            }
         }
     }
 }
@@ -932,6 +947,10 @@ void launch_photon_skip_kv_write_mode_a(
     half*   t2_ks  = nullptr;
     half*   t2_vs  = nullptr;
     half*   t2_idx = nullptr;
+    int8_t* t2_rk  = nullptr;
+    int8_t* t2_rv  = nullptr;
+    half*   t2_rks = nullptr;
+    half*   t2_rvs = nullptr;
     int t2_cap = 0, t2_blocks = 0;
     if (tier2 && tier2->enabled) {
         t2_cap    = tier2->cold_max_tokens;
@@ -941,6 +960,12 @@ void launch_photon_skip_kv_write_mode_a(
         t2_ks  = tier2->d_k_scale  + static_cast<size_t>(qsa_ord) * t2_cap * 2 * 8;
         t2_vs  = tier2->d_v_scale  + static_cast<size_t>(qsa_ord) * t2_cap * 2 * 8;
         t2_idx = tier2->d_idx_pool + static_cast<size_t>(qsa_ord) * t2_blocks * 128;
+        if (tier2->d_ring_k != nullptr) {
+            t2_rk  = tier2->d_ring_k  + static_cast<size_t>(qsa_ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 256;
+            t2_rv  = tier2->d_ring_v  + static_cast<size_t>(qsa_ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 256;
+            t2_rks = tier2->d_ring_ks + static_cast<size_t>(qsa_ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 8;
+            t2_rvs = tier2->d_ring_vs + static_cast<size_t>(qsa_ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 8;
+        }
     }
 
     cublasSetStream(cublas, stream);
@@ -978,7 +1003,8 @@ void launch_photon_skip_kv_write_mode_a(
             k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
             vram_k, vram_v, vram_ks, vram_vs, kv.max_tokens,
             t2_k, t2_v, t2_ks, t2_vs, t2_cap,
-            base_token_pos, off, cur);
+            base_token_pos, off, cur,
+            t2_rk, t2_rv, t2_rks, t2_rvs);
 
         photon_skip_idx_pool_store_kernel<<<cur / 4, 128, 0, stream>>>(
             idx_qk_coarse, d_skip_out, qsa.idx_k_norm_p1, c_alpha,

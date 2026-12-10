@@ -115,6 +115,97 @@ void Tier2ColdKvPool::init(int vram_cap_tokens, size_t max_host_bytes, bool stri
                  cold_max_tokens, vram_token_cap + cold_max_tokens);
 }
 
+void Tier2ColdKvPool::init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_per_layer, bool vram_idx) {
+    if (!enabled || cold_max_tokens <= 0) return;
+
+    const size_t cold_blks = static_cast<size_t>(cold_max_tokens) >> 2;
+    size_t vram_idx_bytes = 0;
+    if (vram_idx) {
+        // 10 layers * cold_blks * 128 * sizeof(half) = 0.625 KiB/token
+        vram_idx_bytes = align_up(10ULL * cold_blks * 128ULL * sizeof(half), 256);
+        // Ensure we leave at least ~1.2 GiB in arena for KV + hot cache
+        const size_t avail = arena.remaining();
+        if (avail > vram_idx_bytes + (768ULL << 20)) {
+            d_idx_pool = static_cast<half*>(arena.alloc(vram_idx_bytes, "t2_vram_idx_pool", 256));
+            has_vram_idx = true;
+        } else {
+            // Cap cold_max_tokens so VRAM idx_pool fits comfortably (e.g. 1M cold tokens = 640 MiB)
+            const size_t max_idx_budget = (avail > (1024ULL << 20)) ? (avail - (1024ULL << 20)) : 0;
+            const size_t max_pages = max_idx_budget / (10ULL * QsaPagedKvCache::BLOCKS_PAGE * 128ULL * sizeof(half));
+            if (max_pages >= 256) {
+                cold_max_tokens = static_cast<int>(max_pages * QsaPagedKvCache::PAGE_SIZE);
+                const size_t adj_blks = static_cast<size_t>(cold_max_tokens) >> 2;
+                vram_idx_bytes = align_up(10ULL * adj_blks * 128ULL * sizeof(half), 256);
+                d_idx_pool = static_cast<half*>(arena.alloc(vram_idx_bytes, "t2_vram_idx_pool", 256));
+                has_vram_idx = true;
+            }
+        }
+    }
+
+    size_t vram_cache_bytes = 0;
+    if (cache_blks_per_layer > 0) {
+        const size_t cblks = static_cast<size_t>(cache_blks_per_layer);
+        const size_t ctoks = cblks * 4ULL;
+        const size_t cur_cold_blks = static_cast<size_t>(cold_max_tokens) >> 2;
+        const size_t kv_b  = align_up(10ULL * ctoks * 2ULL * 256ULL * sizeof(int8_t), 256);
+        const size_t sc_b  = align_up(10ULL * ctoks * 2ULL * 8ULL   * sizeof(half),   256);
+        const size_t b2s_b = align_up(10ULL * cur_cold_blks * sizeof(int32_t), 256);
+        const size_t s2b_b = align_up(10ULL * cblks * sizeof(int32_t), 256);
+        const size_t ref_b = align_up(10ULL * cblks * sizeof(uint8_t), 256);
+        const size_t gen_b = align_up(10ULL * cblks * sizeof(uint32_t), 256);
+        const size_t ctl_b = align_up(10ULL * sizeof(int32_t), 256)
+                           + align_up(10ULL * sizeof(uint32_t), 256)
+                           + align_up(MAX_MISS_PER_CALL * sizeof(int32_t), 256) * 2
+                           + 256;
+        const size_t r_kv_b = align_up(10ULL * LOCAL_RING_TOKENS * 2ULL * 256ULL * sizeof(int8_t), 256);
+        const size_t r_sc_b = align_up(10ULL * LOCAL_RING_TOKENS * 2ULL * 8ULL   * sizeof(half),   256);
+        const size_t need  = kv_b * 2 + sc_b * 2 + r_kv_b * 2 + r_sc_b * 2 + b2s_b + s2b_b + ref_b + gen_b + ctl_b;
+        if (arena.remaining() > need + (256ULL << 20)) {
+            d_ring_k      = static_cast<int8_t*>(arena.alloc(r_kv_b, "t2_ring_k", 256));
+            d_ring_v      = static_cast<int8_t*>(arena.alloc(r_kv_b, "t2_ring_v", 256));
+            d_ring_ks     = static_cast<half*>(arena.alloc(r_sc_b, "t2_ring_ks", 256));
+            d_ring_vs     = static_cast<half*>(arena.alloc(r_sc_b, "t2_ring_vs", 256));
+            d_cache_k     = static_cast<int8_t*>(arena.alloc(kv_b, "t2_cache_k", 256));
+            d_cache_v     = static_cast<int8_t*>(arena.alloc(kv_b, "t2_cache_v", 256));
+            d_cache_ks    = static_cast<half*>(arena.alloc(sc_b, "t2_cache_ks", 256));
+            d_cache_vs    = static_cast<half*>(arena.alloc(sc_b, "t2_cache_vs", 256));
+            d_blk_to_slot = static_cast<int32_t*>(arena.alloc(b2s_b, "t2_blk_to_slot", 256));
+            d_slot_to_blk = static_cast<int32_t*>(arena.alloc(s2b_b, "t2_slot_to_blk", 256));
+            d_slot_ref    = static_cast<uint8_t*>(arena.alloc(ref_b, "t2_slot_ref", 256));
+            d_slot_gen    = static_cast<uint32_t*>(arena.alloc(gen_b, "t2_slot_gen", 256));
+            d_clock_hand  = static_cast<int32_t*>(arena.alloc(align_up(10ULL * sizeof(int32_t), 256), "t2_clock_hand", 256));
+            d_gen_counter = static_cast<uint32_t*>(arena.alloc(align_up(10ULL * sizeof(uint32_t), 256), "t2_gen_counter", 256));
+            d_miss_cb     = static_cast<int32_t*>(arena.alloc(align_up(MAX_MISS_PER_CALL * sizeof(int32_t), 256), "t2_miss_cb", 256));
+            d_miss_slot   = static_cast<int32_t*>(arena.alloc(align_up(MAX_MISS_PER_CALL * sizeof(int32_t), 256), "t2_miss_slot", 256));
+            d_miss_cnt    = static_cast<int32_t*>(arena.alloc(256, "t2_miss_cnt", 256));
+            cache_blocks_per_layer = cache_blks_per_layer;
+            vram_cache_bytes = need;
+            reset_cache(nullptr);
+        }
+    }
+
+    std::fprintf(stderr,
+                 "[Tier2 VRAM Hot Tier] vram_idx=%s (%.1f MiB for %d cold tok) | CLOCK-1 cache=%d blks/L (%d tok/L, %.1f MiB VRAM)\n",
+                 has_vram_idx ? "ON" : "OFF",
+                 double(vram_idx_bytes) / (1024.0 * 1024.0),
+                 cold_max_tokens,
+                 cache_blocks_per_layer,
+                 cache_blocks_per_layer * 4,
+                 double(vram_cache_bytes) / (1024.0 * 1024.0));
+}
+
+void Tier2ColdKvPool::reset_cache(cudaStream_t stream) {
+    if (!enabled || cache_blocks_per_layer <= 0 || !d_blk_to_slot) return;
+    const size_t cold_blks = static_cast<size_t>(cold_max_tokens) >> 2;
+    const size_t cblks     = static_cast<size_t>(cache_blocks_per_layer);
+    HF_CUDA_CHECK(cudaMemsetAsync(d_blk_to_slot, 0xFF, 10ULL * cold_blks * sizeof(int32_t), stream));
+    HF_CUDA_CHECK(cudaMemsetAsync(d_slot_to_blk, 0xFF, 10ULL * cblks * sizeof(int32_t), stream));
+    HF_CUDA_CHECK(cudaMemsetAsync(d_slot_ref,    0,    10ULL * cblks * sizeof(uint8_t), stream));
+    HF_CUDA_CHECK(cudaMemsetAsync(d_slot_gen,    0,    10ULL * cblks * sizeof(uint32_t), stream));
+    HF_CUDA_CHECK(cudaMemsetAsync(d_clock_hand,  0,    10ULL * sizeof(int32_t), stream));
+    HF_CUDA_CHECK(cudaMemsetAsync(d_gen_counter, 0,    10ULL * sizeof(uint32_t), stream));
+}
+
 void Tier2ColdKvPool::destroy() {
     if (host_base && owns_mapping) {
         cudaHostUnregister(host_base);
@@ -127,6 +218,25 @@ void Tier2ColdKvPool::destroy() {
     d_k_scale = nullptr;
     d_v_scale = nullptr;
     d_idx_pool = nullptr;
+    has_vram_idx = false;
+    cache_blocks_per_layer = 0;
+    d_ring_k = nullptr;
+    d_ring_v = nullptr;
+    d_ring_ks = nullptr;
+    d_ring_vs = nullptr;
+    d_cache_k = nullptr;
+    d_cache_v = nullptr;
+    d_cache_ks = nullptr;
+    d_cache_vs = nullptr;
+    d_blk_to_slot = nullptr;
+    d_slot_to_blk = nullptr;
+    d_slot_ref = nullptr;
+    d_slot_gen = nullptr;
+    d_clock_hand = nullptr;
+    d_gen_counter = nullptr;
+    d_miss_cb = nullptr;
+    d_miss_slot = nullptr;
+    d_miss_cnt = nullptr;
     host_bytes = 0;
     vram_token_cap = 0;
     cold_max_tokens = 0;

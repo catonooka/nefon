@@ -134,16 +134,45 @@ struct Tier2ColdKvPool {
     //   v_int8  [10, cold_max_tokens, 2, 256]
     //   k_scale [10, cold_max_tokens, 2, 8]
     //   v_scale [10, cold_max_tokens, 2, 8]
-    //   idx_pool[10, cold_max_tokens / 4, 128]
+    //   idx_pool[10, cold_max_tokens / 4, 128] (in VRAM when has_vram_idx == true!)
     int8_t* d_k_int8   = nullptr;
     int8_t* d_v_int8   = nullptr;
     half*   d_k_scale  = nullptr;
     half*   d_v_scale  = nullptr;
     half*   d_idx_pool = nullptr;
 
+    // Optional Tier-1 VRAM Hot Structures (MFlashKV-style DRAM-tier acceleration):
+    //   1) VRAM-resident idx_pool (0.625 KiB/tok across 10 QSA layers -> eliminates PCIe indexer GEMM!)
+    //   2) GPU-native CLOCK-1 VRAM Hot Block Cache (32K-64K tok/layer -> 95-98% VRAM hit, CUDA-Graph safe!)
+    //   3) 4,096-token VRAM Local-Tail Ring Buffer (42.5 MiB -> 100% VRAM hit for DFly2 + local tail!)
+    static constexpr int MAX_MISS_PER_CALL = 16384;
+    static constexpr int LOCAL_RING_TOKENS = 4096;
+    static constexpr int LOCAL_RING_MASK   = LOCAL_RING_TOKENS - 1;
+    bool      has_vram_idx            = false;
+    int       cache_blocks_per_layer  = 0;     // e.g., 8192 blocks = 32,768 tok/layer (~325 MiB total)
+    int8_t*   d_ring_k                = nullptr; // [10, 4096, 2, 256] (20 MiB VRAM)
+    int8_t*   d_ring_v                = nullptr; // [10, 4096, 2, 256] (20 MiB VRAM)
+    half*     d_ring_ks               = nullptr; // [10, 4096, 2, 8]   (1.25 MiB VRAM)
+    half*     d_ring_vs               = nullptr; // [10, 4096, 2, 8]   (1.25 MiB VRAM)
+    int8_t*   d_cache_k               = nullptr; // [10, cache_blks * 4, 2, 256]
+    int8_t*   d_cache_v               = nullptr; // [10, cache_blks * 4, 2, 256]
+    half*     d_cache_ks              = nullptr; // [10, cache_blks * 4, 2, 8]
+    half*     d_cache_vs              = nullptr; // [10, cache_blks * 4, 2, 8]
+    int32_t*  d_blk_to_slot           = nullptr; // [10, cold_max_tokens / 4] (-1 = cold in DRAM)
+    int32_t*  d_slot_to_blk           = nullptr; // [10, cache_blks] (-1 = empty)
+    uint8_t*  d_slot_ref              = nullptr; // [10, cache_blks] (CLOCK 1-bit ref)
+    uint32_t* d_slot_gen              = nullptr; // [10, cache_blks] (intra-call pin generation)
+    int32_t*  d_clock_hand            = nullptr; // [10]
+    uint32_t* d_gen_counter           = nullptr; // [10]
+    int32_t*  d_miss_cb               = nullptr; // [MAX_MISS_PER_CALL]
+    int32_t*  d_miss_slot             = nullptr; // [MAX_MISS_PER_CALL]
+    int32_t*  d_miss_cnt              = nullptr; // [1]
+
     bool owns_mapping = false;
     void init_from_mapped_region(void* mapped_host_ptr, size_t bytes, int vram_cap_tokens);
     void init(int vram_cap_tokens, size_t max_host_bytes, bool strict_hugepages = false);
+    void init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_per_layer, bool vram_idx);
+    void reset_cache(cudaStream_t stream);
     void destroy();
     ~Tier2ColdKvPool() { destroy(); }
 };

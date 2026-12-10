@@ -598,7 +598,11 @@ void dfly2_cross_qsa_splitkv_gqa8_kernel(
     const int8_t* __restrict__ t2_k,
     const int8_t* __restrict__ t2_v,
     const half* __restrict__ t2_ks,
-    const half* __restrict__ t2_vs
+    const half* __restrict__ t2_vs,
+    const int8_t* __restrict__ t2_ring_k = nullptr,
+    const int8_t* __restrict__ t2_ring_v = nullptr,
+    const half* __restrict__ t2_ring_ks = nullptr,
+    const half* __restrict__ t2_ring_vs = nullptr
 ) {
     constexpr int D = 256;
     constexpr int S_SPLITS = 32;
@@ -647,12 +651,16 @@ void dfly2_cross_qsa_splitkv_gqa8_kernel(
             const int tok = map_idx(base_idx + lt);
             if (tok >= 0) {
                 const bool in_t2 = (t2_k != nullptr && tok >= vram_cap);
-                const int eff = in_t2 ? (tok - vram_cap) : tok;
+                const bool use_ring = (in_t2 && t2_ring_k != nullptr && tok >= (target_kv_len - 2048));
+                const int eff = use_ring ? (tok & Tier2ColdKvPool::LOCAL_RING_MASK)
+                              : (in_t2 ? (tok - vram_cap) : tok);
+                const int8_t* kp = use_ring ? t2_ring_k : (in_t2 ? t2_k : k_cache);
+                const half*  ksp = use_ring ? t2_ring_ks : (in_t2 ? t2_ks : k_scales);
                 const size_t kv_off = (static_cast<size_t>(eff) * 2 + kvh) * D + ll * 8;
-                s_K[lt][ll] = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_k : k_cache) + kv_off));
+                s_K[lt][ll] = __ldg(reinterpret_cast<const uint2*>(kp + kv_off));
                 if (ll < 8) {
                     const size_t sc_off = (static_cast<size_t>(eff) * 2 + kvh) * 8 + ll;
-                    s_ks[lt][ll] = __half2float(__ldg((in_t2 ? t2_ks : k_scales) + sc_off));
+                    s_ks[lt][ll] = __half2float(__ldg(ksp + sc_off));
                 }
                 if (ll == 0) s_valid[lt] = 1;
             } else if (ll == 0) {
@@ -664,12 +672,16 @@ void dfly2_cross_qsa_splitkv_gqa8_kernel(
             const int tok = map_idx(base_idx + lt);
             if (tok >= 0) {
                 const bool in_t2 = (t2_v != nullptr && tok >= vram_cap);
-                const int eff = in_t2 ? (tok - vram_cap) : tok;
+                const bool use_ring = (in_t2 && t2_ring_v != nullptr && tok >= (target_kv_len - 2048));
+                const int eff = use_ring ? (tok & Tier2ColdKvPool::LOCAL_RING_MASK)
+                              : (in_t2 ? (tok - vram_cap) : tok);
+                const int8_t* vp = use_ring ? t2_ring_v : (in_t2 ? t2_v : v_cache);
+                const half*  vsp = use_ring ? t2_ring_vs : (in_t2 ? t2_vs : v_scales);
                 const size_t kv_off = (static_cast<size_t>(eff) * 2 + kvh) * D + ll * 8;
-                s_V[lt][ll] = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + kv_off));
+                s_V[lt][ll] = __ldg(reinterpret_cast<const uint2*>(vp + kv_off));
                 if (ll < 8) {
                     const size_t sc_off = (static_cast<size_t>(eff) * 2 + kvh) * 8 + ll;
-                    s_vs[lt][ll] = __half2float(__ldg((in_t2 ? t2_vs : v_scales) + sc_off));
+                    s_vs[lt][ll] = __half2float(__ldg(vsp + sc_off));
                 }
             }
         }
@@ -1195,7 +1207,11 @@ void launch_dfly2_draft_k_gpu(
                 (tier2 && tier2->enabled) ? (tier2->d_k_int8  + ord * t2_kv_stride) : nullptr,
                 (tier2 && tier2->enabled) ? (tier2->d_v_int8  + ord * t2_kv_stride) : nullptr,
                 (tier2 && tier2->enabled) ? (tier2->d_k_scale + ord * t2_sc_stride) : nullptr,
-                (tier2 && tier2->enabled) ? (tier2->d_v_scale + ord * t2_sc_stride) : nullptr);
+                (tier2 && tier2->enabled) ? (tier2->d_v_scale + ord * t2_sc_stride) : nullptr,
+                (tier2 && tier2->d_ring_k) ? (tier2->d_ring_k  + static_cast<size_t>(ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 256) : nullptr,
+                (tier2 && tier2->d_ring_v) ? (tier2->d_ring_v  + static_cast<size_t>(ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 256) : nullptr,
+                (tier2 && tier2->d_ring_ks) ? (tier2->d_ring_ks + static_cast<size_t>(ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 8) : nullptr,
+                (tier2 && tier2->d_ring_vs) ? (tier2->d_ring_vs + static_cast<size_t>(ord) * Tier2ColdKvPool::LOCAL_RING_TOKENS * 2 * 8) : nullptr);
             dfly2_cross_qsa_merge_quant_m1_kernel<<<16, 256, 0, stream>>>(
                 d_p_max, d_p_sum, d_p_acc, d_xq_buf, d_xs_buf, d_xsum_buf);
             dfly2_q4_gemv_m1_kernel<4096, true><<<2048 / 8, 128, 0, stream>>>(

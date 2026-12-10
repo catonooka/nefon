@@ -665,7 +665,8 @@ void OpenAiHttpServer::run() {
             {"prefix_spill_bytes", engine_.prefix_ring().disk_spill().total_bytes()},
             {"prefix_l3_kv_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
             {"prefix_l3_state_hits", engine_.prefix_ring().disk_spill().l3_state_hits()},
-            {"prefix_l3_spills", engine_.prefix_ring().disk_spill().l3_spills()}
+            {"prefix_l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
+            {"prefix_ring_dram_hits", engine_.prefix_ring().dram_chunk_hits()}
         };
         res.set_content(j.dump(), "application/json");
     });

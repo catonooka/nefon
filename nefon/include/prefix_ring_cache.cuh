@@ -11,6 +11,7 @@
 #include "kernel_contract.cuh"
 #include "prefix_hash.hpp"
 #include "prefix_disk_spill.hpp"
+#include "photon_adapter.cuh" // Tier2ColdKvPool (Tier-2 aware capture/restore)
 
 namespace hf {
 
@@ -112,7 +113,8 @@ public:
         const QsaPagedKvCache& kv,
         const uint8_t* chunk_exact_blk_mask_512,
         void* gpu_scratch,
-        cudaStream_t stream_compute
+        cudaStream_t stream_compute,
+        const Tier2ColdKvPool* tier2 = nullptr
     );
 
     // Hash of the first `n_blocks` 2,048-token blocks of `tokens`: the key of that boundary.
@@ -121,7 +123,8 @@ public:
     int lookup_longest_prefix(const int64_t* tokens, int total_len, Hash128& out_hash,
                               int pinned_prefix = 0, Hash128 tenant_salt = {}) const;
 
-    // Restore matched prefix (`out_hash`) from Host HugePages (or L3 NVMe spillover) -> GPU VRAM.
+    // Restore matched prefix (`out_hash`) from Host HugePages (or L3 NVMe spillover) -> GPU VRAM
+    // (+ Tier-2 Cold KV DRAM when `tier2` is given and the prefix is longer than the VRAM pool).
     // Returns restored prefix length in tokens (0 if entry was invalidated).
     // `out_info` receives the leaf's compressed range when the restore succeeds.
     // `out_exact_blk_mask` (if non-null) receives the stitched 1-byte-per-4-tok-block mask [0..restored/4).
@@ -133,8 +136,12 @@ public:
         cudaStream_t stream_dma,
         cudaStream_t stream_compute,
         LeafInfo* out_info = nullptr,
-        std::vector<uint8_t>* out_exact_blk_mask = nullptr
+        std::vector<uint8_t>* out_exact_blk_mask = nullptr,
+        Tier2ColdKvPool* tier2 = nullptr
     ) const;
+
+    // KV chunks (L2 DRAM or L3) served by the last restore_prefix() call.
+    uint64_t dram_chunk_hits() const { return dram_chunk_hits_; }
 
     // Read a leaf's compressed range and tile list without restoring. False for an
     // unknown leaf; `out` is untouched then.
@@ -145,7 +152,8 @@ public:
     bool copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cudaStream_t stream) const;
 
     // Capture a newly completed 2,048-token boundary `[prefix_len - 2048 .. prefix_len - 1]`
-    // into the HugePage ring (packs the 22.5 MiB KV chunk + 61.56 MiB recurrent state via async D2H).
+    // into the HugePage ring (packs the 22.5 MiB KV chunk + 61.56 MiB recurrent state via async D2H;
+    // a chunk that lives in Tier-2 Cold KV is packed host-side from DRAM when `tier2` is given).
     void capture_boundary(
         const Hash128& parent_hash,
         const Hash128& boundary_hash,
@@ -158,11 +166,13 @@ public:
         int comp_end = 0,
         bool pin = false,
         bool supersede_parent_state = false,
-        const uint8_t* chunk_exact_blk_mask_512 = nullptr
+        const uint8_t* chunk_exact_blk_mask_512 = nullptr,
+        const Tier2ColdKvPool* tier2 = nullptr
     );
 
     // Capture ONLY the 22.5 MiB QSA KV chunk at `[prefix_len - 2048 .. prefix_len - 1]`
     // (no state_slot consumed; used for intermediate PHOTON chunks before a full boundary leaf).
+    // A chunk beyond the VRAM pool is packed from Tier-2 Cold KV when `tier2` is given.
     void capture_kv_only_boundary(
         const Hash128& parent_hash,
         const Hash128& boundary_hash,
@@ -171,7 +181,8 @@ public:
         void* gpu_scratch,
         cudaStream_t stream_compute,
         bool pin = false,
-        const uint8_t* chunk_exact_blk_mask_512 = nullptr
+        const uint8_t* chunk_exact_blk_mask_512 = nullptr,
+        const Tier2ColdKvPool* tier2 = nullptr
     );
 
 private:
@@ -226,6 +237,7 @@ private:
 
     mutable std::unordered_map<Hash128, ImprintEntry, Hash128Hasher> entries_;
     mutable PrefixDiskSpill spill_;
+    mutable uint64_t dram_chunk_hits_ = 0;
 };
 
 // Pack / unpack the 2,048-token QSA KV chunk starting at `tok_start` (multiple of BLOCK_TOKENS) to / from a

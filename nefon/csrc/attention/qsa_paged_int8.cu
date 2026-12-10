@@ -204,7 +204,11 @@ void qsa_kv_norm_rope_quant_store_kernel(
     const int32_t* __restrict__ d_span_starts = nullptr,
     int span_halo_tokens = 0,
     uint32_t span_reset_mask = 0xFFFFFFFFu,
-    const int32_t* __restrict__ d_branch_b_idx = nullptr
+    const int32_t* __restrict__ d_branch_b_idx = nullptr,
+    int8_t* __restrict__ t2_ring_k = nullptr,
+    int8_t* __restrict__ t2_ring_v = nullptr,
+    half* __restrict__ t2_ring_ks = nullptr,
+    half* __restrict__ t2_ring_vs = nullptr
 ) {
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
@@ -288,6 +292,17 @@ void qsa_kv_norm_rope_quant_store_kernel(
             const size_t sc_off = (static_cast<size_t>(cpos) * 2 + h) * 8 + grp;
             t2_ks[sc_off] = __float2half(ks);
             t2_vs[sc_off] = __float2half(vs);
+        }
+        if (t2_ring_k != nullptr && d_span_starts == nullptr) {
+            const int rpos = pos_tok & Tier2ColdKvPool::LOCAL_RING_MASK;
+            const size_t r_off = (static_cast<size_t>(rpos) * 2 + h) * D + d;
+            t2_ring_k[r_off] = kq;
+            t2_ring_v[r_off] = vq;
+            if (lane == 0) {
+                const size_t r_sc = (static_cast<size_t>(rpos) * 2 + h) * 8 + grp;
+                t2_ring_ks[r_sc] = __float2half(ks);
+                t2_ring_vs[r_sc] = __float2half(vs);
+            }
         }
     }
 }
@@ -548,7 +563,9 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
     int vram_cap, int vram_blocks,
     int8_t* __restrict__ t2_k, int8_t* __restrict__ t2_v,
     half* __restrict__ t2_ks, half* __restrict__ t2_vs,
-    half* __restrict__ t2_idx_pool
+    half* __restrict__ t2_idx_pool,
+    int8_t* __restrict__ t2_ring_k = nullptr, int8_t* __restrict__ t2_ring_v = nullptr,
+    half* __restrict__ t2_ring_ks = nullptr, half* __restrict__ t2_ring_vs = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM;     // 256
     constexpr int R = ModelConfig::QSA_ROPE_DIM;     // 64
@@ -656,6 +673,17 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
                 const size_t sc_off = (static_cast<size_t>(cpos) * 2 + h) * 8 + grp;
                 t2_ks[sc_off] = __float2half(ks);
                 t2_vs[sc_off] = __float2half(vs);
+            }
+            if (t2_ring_k != nullptr) {
+                const int rpos = past_len & Tier2ColdKvPool::LOCAL_RING_MASK;
+                const size_t r_off = (static_cast<size_t>(rpos) * 2 + h) * D + d;
+                t2_ring_k[r_off] = kq;
+                t2_ring_v[r_off] = vq;
+                if (lane == 0) {
+                    const size_t r_sc = (static_cast<size_t>(rpos) * 2 + h) * 8 + grp;
+                    t2_ring_ks[r_sc] = __float2half(ks);
+                    t2_ring_vs[r_sc] = __float2half(vs);
+                }
             }
         }
         return;
@@ -1504,12 +1532,18 @@ void qsa_gqa8_splitkv_attend_kernel(
     const uint8_t* __restrict__ exact_blk_mask = nullptr,
     const int32_t* __restrict__ d_lazy_max_blk = nullptr,
     float comp_logit_bias = 0.0f,
-    const int32_t* __restrict__ d_branch_b_idx = nullptr
+    const int32_t* __restrict__ d_branch_b_idx = nullptr,
+    const int32_t* __restrict__ t2_blk_to_slot = nullptr,
+    const int8_t* __restrict__ t2_cache_k = nullptr, const int8_t* __restrict__ t2_cache_v = nullptr,
+    const half* __restrict__ t2_cache_ks = nullptr, const half* __restrict__ t2_cache_vs = nullptr,
+    const int8_t* __restrict__ t2_ring_k = nullptr, const int8_t* __restrict__ t2_ring_v = nullptr,
+    const half* __restrict__ t2_ring_ks = nullptr, const half* __restrict__ t2_ring_vs = nullptr
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int past_len = d_past_len ? *d_past_len : past_len_arg;
     const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
     const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
+    const int ring_lo = past_len - 2048;
     const int split = blockIdx.x;
     const int kvh   = blockIdx.y; // 0..1
     const int m     = blockIdx.z; // 0..M-1
@@ -1549,12 +1583,30 @@ void qsa_gqa8_splitkv_attend_kernel(
             const int tok = toks[lt];
             if (tok >= 0) {
                 const bool in_t2 = (t2_k != nullptr && tok >= vram_cap);
-                const int eff = in_t2 ? (tok - vram_cap) : tok;
+                int eff = tok;
+                const int8_t* kp = k_cache;
+                const half* ksp = k_scales;
+                if (in_t2) {
+                    if (t2_ring_k != nullptr && tok >= ring_lo) {
+                        eff = tok & Tier2ColdKvPool::LOCAL_RING_MASK;
+                        kp = t2_ring_k; ksp = t2_ring_ks;
+                    } else {
+                        const int ctok = tok - vram_cap;
+                        const int slot = (t2_blk_to_slot != nullptr) ? __ldg(t2_blk_to_slot + (ctok >> 2)) : -1;
+                        if (slot >= 0) {
+                            eff = (slot << 2) | (ctok & 3);
+                            kp = t2_cache_k; ksp = t2_cache_ks;
+                        } else {
+                            eff = ctok;
+                            kp = t2_k; ksp = t2_ks;
+                        }
+                    }
+                }
                 const size_t kv_off = (static_cast<size_t>(eff) * 2 + kvh) * D + ll * 8;
-                s_K[lt][ll] = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_k : k_cache) + kv_off));
+                s_K[lt][ll] = __ldg(reinterpret_cast<const uint2*>(kp + kv_off));
                 if (ll < 8) {
                     const size_t sc_off = (static_cast<size_t>(eff) * 2 + kvh) * 8 + ll;
-                    s_ks[lt][ll] = __half2float(__ldg((in_t2 ? t2_ks : k_scales) + sc_off));
+                    s_ks[lt][ll] = __half2float(__ldg(ksp + sc_off));
                 }
                 if (ll == 0) {
                     s_valid[lt] = 1;
@@ -1575,12 +1627,30 @@ void qsa_gqa8_splitkv_attend_kernel(
             const int tok = toks[lt];
             if (tok >= 0) {
                 const bool in_t2 = (t2_v != nullptr && tok >= vram_cap);
-                const int eff = in_t2 ? (tok - vram_cap) : tok;
+                int eff = tok;
+                const int8_t* vp = v_cache;
+                const half* vsp = v_scales;
+                if (in_t2) {
+                    if (t2_ring_v != nullptr && tok >= ring_lo) {
+                        eff = tok & Tier2ColdKvPool::LOCAL_RING_MASK;
+                        vp = t2_ring_v; vsp = t2_ring_vs;
+                    } else {
+                        const int ctok = tok - vram_cap;
+                        const int slot = (t2_blk_to_slot != nullptr) ? __ldg(t2_blk_to_slot + (ctok >> 2)) : -1;
+                        if (slot >= 0) {
+                            eff = (slot << 2) | (ctok & 3);
+                            vp = t2_cache_v; vsp = t2_cache_vs;
+                        } else {
+                            eff = ctok;
+                            vp = t2_v; vsp = t2_vs;
+                        }
+                    }
+                }
                 const size_t kv_off = (static_cast<size_t>(eff) * 2 + kvh) * D + ll * 8;
-                s_V[lt][ll] = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + kv_off));
+                s_V[lt][ll] = __ldg(reinterpret_cast<const uint2*>(vp + kv_off));
                 if (ll < 8) {
                     const size_t sc_off = (static_cast<size_t>(eff) * 2 + kvh) * 8 + ll;
-                    s_vs[lt][ll] = __half2float(__ldg((in_t2 ? t2_vs : v_scales) + sc_off));
+                    s_vs[lt][ll] = __half2float(__ldg(vsp + sc_off));
                 }
             }
         }
@@ -2487,7 +2557,13 @@ void qsa_gqa8_int8_attend_prefill_kernel(
     float vskip_eps = 0.0f,
     const uint8_t* __restrict__ exact_blk_mask = nullptr,
     const int32_t* __restrict__ d_lazy_max_blk = nullptr,
-    float comp_logit_bias = 0.0f
+    float comp_logit_bias = 0.0f,
+    const int32_t* __restrict__ t2_blk_to_slot = nullptr,
+    const int8_t* __restrict__ t2_cache_k = nullptr, const int8_t* __restrict__ t2_cache_v = nullptr,
+    const half* __restrict__ t2_cache_ks = nullptr, const half* __restrict__ t2_cache_vs = nullptr,
+    const int8_t* __restrict__ t2_ring_k = nullptr, const int8_t* __restrict__ t2_ring_v = nullptr,
+    const half* __restrict__ t2_ring_ks = nullptr, const half* __restrict__ t2_ring_vs = nullptr,
+    int ring_lo = 0x7fffffff
 ) {
     constexpr int D = ModelConfig::QSA_HEAD_DIM; // 256
     const int lazy_max_blk = (exact_blk_mask && d_lazy_max_blk && comp_logit_bias > 0.0f) ? *d_lazy_max_blk : 0;
@@ -2591,11 +2667,29 @@ void qsa_gqa8_int8_attend_prefill_kernel(
             if (ti < n_valid) {
                 const int tok = my_tok_base + pass;
                 const bool in_t2 = (t2_k != nullptr && tok >= vram_cap);
-                const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
+                int eff_tok = tok;
+                const int8_t* kp = k_cache;
+                const half* ksp = k_scales;
+                if (in_t2) {
+                    if (t2_ring_k != nullptr && tok >= ring_lo) {
+                        eff_tok = tok & Tier2ColdKvPool::LOCAL_RING_MASK;
+                        kp = t2_ring_k; ksp = t2_ring_ks;
+                    } else {
+                        const int ctok = tok - vram_cap;
+                        const int slot = (t2_blk_to_slot != nullptr) ? __ldg(t2_blk_to_slot + (ctok >> 2)) : -1;
+                        if (slot >= 0) {
+                            eff_tok = (slot << 2) | (ctok & 3);
+                            kp = t2_cache_k; ksp = t2_cache_ks;
+                        } else {
+                            eff_tok = ctok;
+                            kp = t2_k; ksp = t2_ks;
+                        }
+                    }
+                }
                 const size_t kv_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0;
                 const size_t sc_off = (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp;
-                const uint2 kw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_k : k_cache) + kv_off));
-                const half  ks = __ldg((in_t2 ? t2_ks : k_scales) + sc_off);
+                const uint2 kw = __ldg(reinterpret_cast<const uint2*>(kp + kv_off));
+                const half  ks = __ldg(ksp + sc_off);
                 *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = dequant_i8x8_to_f16x8(kw, ks);
             } else {
                 *reinterpret_cast<uint4*>(&s_kv.K[ti][d0]) = make_uint4(0u, 0u, 0u, 0u);
@@ -2684,17 +2778,53 @@ void qsa_gqa8_int8_attend_prefill_kernel(
             if (ti0 < n_valid) {
                 const int tok = my_tok_base + pass * 2;
                 const bool in_t2 = (t2_v != nullptr && tok >= vram_cap);
-                const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
-                const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
-                const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
+                int eff_tok = tok;
+                const int8_t* vp = v_cache;
+                const half* vsp = v_scales;
+                if (in_t2) {
+                    if (t2_ring_v != nullptr && tok >= ring_lo) {
+                        eff_tok = tok & Tier2ColdKvPool::LOCAL_RING_MASK;
+                        vp = t2_ring_v; vsp = t2_ring_vs;
+                    } else {
+                        const int ctok = tok - vram_cap;
+                        const int slot = (t2_blk_to_slot != nullptr) ? __ldg(t2_blk_to_slot + (ctok >> 2)) : -1;
+                        if (slot >= 0) {
+                            eff_tok = (slot << 2) | (ctok & 3);
+                            vp = t2_cache_v; vsp = t2_cache_vs;
+                        } else {
+                            eff_tok = ctok;
+                            vp = t2_v; vsp = t2_vs;
+                        }
+                    }
+                }
+                const uint2 vw = __ldg(reinterpret_cast<const uint2*>(vp + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
+                const half  vs = __ldg(vsp + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
                 vh0 = dequant_i8x8_to_f16x8(vw, vs);
             }
             if (ti1 < n_valid) {
                 const int tok = my_tok_base + pass * 2 + 1;
                 const bool in_t2 = (t2_v != nullptr && tok >= vram_cap);
-                const int eff_tok = in_t2 ? (tok - vram_cap) : tok;
-                const uint2 vw = __ldg(reinterpret_cast<const uint2*>((in_t2 ? t2_v : v_cache) + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
-                const half  vs = __ldg((in_t2 ? t2_vs : v_scales) + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
+                int eff_tok = tok;
+                const int8_t* vp = v_cache;
+                const half* vsp = v_scales;
+                if (in_t2) {
+                    if (t2_ring_v != nullptr && tok >= ring_lo) {
+                        eff_tok = tok & Tier2ColdKvPool::LOCAL_RING_MASK;
+                        vp = t2_ring_v; vsp = t2_ring_vs;
+                    } else {
+                        const int ctok = tok - vram_cap;
+                        const int slot = (t2_blk_to_slot != nullptr) ? __ldg(t2_blk_to_slot + (ctok >> 2)) : -1;
+                        if (slot >= 0) {
+                            eff_tok = (slot << 2) | (ctok & 3);
+                            vp = t2_cache_v; vsp = t2_cache_vs;
+                        } else {
+                            eff_tok = ctok;
+                            vp = t2_v; vsp = t2_vs;
+                        }
+                    }
+                }
+                const uint2 vw = __ldg(reinterpret_cast<const uint2*>(vp + (static_cast<size_t>(eff_tok) * 2 + kvh) * D + d0));
+                const half  vs = __ldg(vsp + (static_cast<size_t>(eff_tok) * 2 + kvh) * 8 + grp);
                 vh1 = dequant_i8x8_to_f16x8(vw, vs);
             }
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
@@ -3210,6 +3340,170 @@ void launch_compact_qsa_branch_b(
         has_t2 ? tier2->cold_max_tokens : 0,
         has_t2 ? (tier2->cold_max_tokens / 4) : 0);
     HF_CUDA_CHECK(cudaPeekAtLastError());
+
+// ============================================================================
+// GPU-Native CLOCK-1 VRAM Hot Block Cache for Tier-2 Cold KV (100% CUDA-Graph safe!)
+//   Phase 1 (1 CTA, 256 threads):
+//     - Parallel HIT path (95-98%): marks slot_ref=1 & slot_gen=cur_gen in ~0.5 us.
+//     - Deduplicated MISS path (2-5%, thread 0): CLOCK-1 eviction (skipping cur_gen
+//       slots -> zero intra-call eviction!) and emits (cb, slot) fetch pairs.
+//   Phase 2 (64 CTAs, 128 threads):
+//     - Vectorized int4 (128-bit) coalesced copy of K_int8 (2 KiB) + V_int8 (2 KiB)
+//       + K_scale (128 B) + V_scale (128 B) from pinned Host DRAM -> VRAM cache!
+// ============================================================================
+__global__ __launch_bounds__(256)
+void qsa_tier2_clock_resolve_kernel(
+    const int32_t* __restrict__ sel_blks,   // [M, 512]
+    const int32_t* __restrict__ sel_cnts,   // [M]
+    int M,
+    int past_len_arg,
+    const int32_t* __restrict__ d_past_len,
+    int vram_cap,
+    int cold_max_blocks,
+    int cache_slots,
+    int32_t* __restrict__ d_blk_to_slot,    // [cold_max_blocks]
+    int32_t* __restrict__ d_slot_to_blk,    // [cache_slots]
+    uint8_t* __restrict__ d_slot_ref,       // [cache_slots]
+    uint32_t* __restrict__ d_slot_gen,      // [cache_slots]
+    int32_t* __restrict__ d_clock_hand,     // [1]
+    uint32_t* __restrict__ d_gen_counter,   // [1]
+    int32_t* __restrict__ d_miss_cb,        // [MAX_MISS]
+    int32_t* __restrict__ d_miss_slot,      // [MAX_MISS]
+    int32_t* __restrict__ d_miss_cnt,       // [1]
+    bool has_local_ring = false
+) {
+    __shared__ int32_t  s_raw_miss[8192];
+    __shared__ int32_t  s_raw_cnt;
+    __shared__ uint32_t s_cur_gen;
+
+    const int tid = threadIdx.x;
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int vram_blocks = vram_cap >> 2;
+    // Only cache fully committed cold blocks below the 2,048-token VRAM Local-Tail Ring (so speculative rollback & local tail never pollute CLOCK-1!).
+    const int limit_pos = has_local_ring ? (past_len - 2044) : past_len;
+    const int max_commit_cb = (limit_pos > vram_cap) ? ((limit_pos - vram_cap) >> 2) : 0;
+
+    if (tid == 0) {
+        s_raw_cnt = 0;
+        *d_miss_cnt = 0;
+        if (max_commit_cb > 0) {
+            uint32_t g = *d_gen_counter + 1u;
+            if (g == 0u) g = 1u;
+            *d_gen_counter = g;
+            s_cur_gen = g;
+        } else {
+            s_cur_gen = 0u;
+        }
+    }
+    __syncthreads();
+
+    if (max_commit_cb <= 0) return;
+    const uint32_t cur_gen = s_cur_gen;
+    const int limit_cb = (max_commit_cb < cold_max_blocks) ? max_commit_cb : cold_max_blocks;
+
+    // 1. Parallel HIT fast-path across all 256 threads
+    for (int m = 0; m < M; ++m) {
+        const int n_sel = sel_cnts[m];
+        const int32_t* row = sel_blks + static_cast<size_t>(m) * 512;
+        for (int i = tid; i < n_sel; i += 256) {
+            const int blk = row[i];
+            if (blk >= vram_blocks) {
+                const int cb = blk - vram_blocks;
+                if (cb < limit_cb) {
+                    const int slot = d_blk_to_slot[cb];
+                    if (slot >= 0) {
+                        d_slot_ref[slot] = 1u;
+                        d_slot_gen[slot] = cur_gen;
+                    } else {
+                        const int pos = atomicAdd(&s_raw_cnt, 1);
+                        if (pos < 8192) s_raw_miss[pos] = cb;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Thread-0 deduplicated CLOCK-1 eviction & miss-list emission
+    if (tid == 0) {
+        const int raw_n = (s_raw_cnt < 8192) ? s_raw_cnt : 8192;
+        int hand = *d_clock_hand;
+        if (hand < 0 || hand >= cache_slots) hand = 0;
+        int mc = 0;
+
+        for (int i = 0; i < raw_n; ++i) {
+            const int cb = s_raw_miss[i];
+            const int existing = d_blk_to_slot[cb];
+            if (existing >= 0) {
+                d_slot_ref[existing] = 1u;
+                d_slot_gen[existing] = cur_gen;
+                continue;
+            }
+            if (mc >= Tier2ColdKvPool::MAX_MISS_PER_CALL) break;
+
+            int victim = -1;
+            const int max_probes = cache_slots * 2;
+            for (int p = 0; p < max_probes; ++p) {
+                if (d_slot_gen[hand] != cur_gen) {
+                    if (d_slot_ref[hand] == 0u) {
+                        victim = hand;
+                        hand = (hand + 1 < cache_slots) ? (hand + 1) : 0;
+                        break;
+                    }
+                    d_slot_ref[hand] = 0u;
+                }
+                hand = (hand + 1 < cache_slots) ? (hand + 1) : 0;
+            }
+            if (victim < 0) break; // cache saturated with cur_gen -> remaining blocks fall back safely to DRAM
+
+            const int old_cb = d_slot_to_blk[victim];
+            if (old_cb >= 0 && old_cb < cold_max_blocks) {
+                d_blk_to_slot[old_cb] = -1;
+            }
+            d_slot_to_blk[victim] = cb;
+            d_blk_to_slot[cb]     = victim;
+            d_slot_ref[victim]    = 1u;
+            d_slot_gen[victim]    = cur_gen;
+            d_miss_cb[mc]         = cb;
+            d_miss_slot[mc]       = victim;
+            ++mc;
+        }
+        *d_clock_hand = hand;
+        *d_miss_cnt   = mc;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void qsa_tier2_cache_fetch_kernel(
+    const int32_t* __restrict__ d_miss_cb,
+    const int32_t* __restrict__ d_miss_slot,
+    const int32_t* __restrict__ d_miss_cnt,
+    const int8_t* __restrict__ t2_k,
+    const int8_t* __restrict__ t2_v,
+    const half* __restrict__ t2_ks,
+    const half* __restrict__ t2_vs,
+    int8_t* __restrict__ cache_k,
+    int8_t* __restrict__ cache_v,
+    half* __restrict__ cache_ks,
+    half* __restrict__ cache_vs
+) {
+    const int n_miss = *d_miss_cnt;
+    if (n_miss <= 0) return;
+    const int tid = threadIdx.x; // 0..127 -> 128 x 16B = 2,048 B per block!
+    for (int idx = blockIdx.x; idx < n_miss; idx += gridDim.x) {
+        const int cb   = d_miss_cb[idx];
+        const int slot = d_miss_slot[idx];
+        const size_t src_kv = static_cast<size_t>(cb)   * 2048ULL;
+        const size_t dst_kv = static_cast<size_t>(slot) * 2048ULL;
+        reinterpret_cast<int4*>(cache_k + dst_kv)[tid] = reinterpret_cast<const int4*>(t2_k + src_kv)[tid];
+        reinterpret_cast<int4*>(cache_v + dst_kv)[tid] = reinterpret_cast<const int4*>(t2_v + src_kv)[tid];
+        if (tid < 32) {
+            const size_t src_sc = static_cast<size_t>(cb)   * 64ULL;
+            const size_t dst_sc = static_cast<size_t>(slot) * 64ULL;
+            reinterpret_cast<uint32_t*>(cache_ks + dst_sc)[tid] = reinterpret_cast<const uint32_t*>(t2_ks + src_sc)[tid];
+            reinterpret_cast<uint32_t*>(cache_vs + dst_sc)[tid] = reinterpret_cast<const uint32_t*>(t2_vs + src_sc)[tid];
+        }
+    }
 }
 
 void launch_qsa_forward(
@@ -3306,6 +3600,22 @@ void launch_qsa_forward(
     half*   t2_ks_l  = nullptr;
     half*   t2_vs_l  = nullptr;
     half*   t2_idx_l = nullptr;
+    int32_t* t2_b2s_l = nullptr;
+    int8_t*  t2_ck_l  = nullptr;
+    int8_t*  t2_cv_l  = nullptr;
+    half*    t2_cks_l = nullptr;
+    half*    t2_cvs_l = nullptr;
+    int32_t* t2_s2b_l = nullptr;
+    uint8_t* t2_ref_l = nullptr;
+    uint32_t* t2_gen_l = nullptr;
+    int32_t* t2_hand_l = nullptr;
+    uint32_t* t2_gcnt_l = nullptr;
+    int8_t*  t2_rk_l  = nullptr;
+    int8_t*  t2_rv_l  = nullptr;
+    half*    t2_rks_l = nullptr;
+    half*    t2_rvs_l = nullptr;
+    int t2_cold_blks = 0;
+    int t2_cache_blks = 0;
     if (tier2 && tier2->enabled) {
         const size_t t2_kv_stride  = static_cast<size_t>(tier2->cold_max_tokens) * 2 * 256;
         const size_t t2_sc_stride  = static_cast<size_t>(tier2->cold_max_tokens) * 2 * 8;
@@ -3315,6 +3625,30 @@ void launch_qsa_forward(
         t2_ks_l  = tier2->d_k_scale  + qsa_ord * t2_sc_stride;
         t2_vs_l  = tier2->d_v_scale  + qsa_ord * t2_sc_stride;
         t2_idx_l = tier2->d_idx_pool + qsa_ord * t2_idx_stride;
+        t2_cold_blks = tier2->cold_max_tokens >> 2;
+        if (tier2->d_ring_k != nullptr) {
+            const size_t r_kv_stride = static_cast<size_t>(Tier2ColdKvPool::LOCAL_RING_TOKENS) * 2 * 256;
+            const size_t r_sc_stride = static_cast<size_t>(Tier2ColdKvPool::LOCAL_RING_TOKENS) * 2 * 8;
+            t2_rk_l  = tier2->d_ring_k  + static_cast<size_t>(qsa_ord) * r_kv_stride;
+            t2_rv_l  = tier2->d_ring_v  + static_cast<size_t>(qsa_ord) * r_kv_stride;
+            t2_rks_l = tier2->d_ring_ks + static_cast<size_t>(qsa_ord) * r_sc_stride;
+            t2_rvs_l = tier2->d_ring_vs + static_cast<size_t>(qsa_ord) * r_sc_stride;
+        }
+        if (tier2->cache_blocks_per_layer > 0 && tier2->d_blk_to_slot != nullptr) {
+            t2_cache_blks = tier2->cache_blocks_per_layer;
+            const size_t c_kv_stride = static_cast<size_t>(t2_cache_blks) * 4 * 2 * 256;
+            const size_t c_sc_stride = static_cast<size_t>(t2_cache_blks) * 4 * 2 * 8;
+            t2_b2s_l  = tier2->d_blk_to_slot + static_cast<size_t>(qsa_ord) * t2_cold_blks;
+            t2_ck_l   = tier2->d_cache_k     + static_cast<size_t>(qsa_ord) * c_kv_stride;
+            t2_cv_l   = tier2->d_cache_v     + static_cast<size_t>(qsa_ord) * c_kv_stride;
+            t2_cks_l  = tier2->d_cache_ks    + static_cast<size_t>(qsa_ord) * c_sc_stride;
+            t2_cvs_l  = tier2->d_cache_vs    + static_cast<size_t>(qsa_ord) * c_sc_stride;
+            t2_s2b_l  = tier2->d_slot_to_blk + static_cast<size_t>(qsa_ord) * t2_cache_blks;
+            t2_ref_l  = tier2->d_slot_ref    + static_cast<size_t>(qsa_ord) * t2_cache_blks;
+            t2_gen_l  = tier2->d_slot_gen    + static_cast<size_t>(qsa_ord) * t2_cache_blks;
+            t2_hand_l = tier2->d_clock_hand  + qsa_ord;
+            t2_gcnt_l = tier2->d_gen_counter + qsa_ord;
+        }
     }
 
     // 2. Q norm+RoPE & KV norm+RoPE+INT8 quantize & Indexer pool update
@@ -3336,7 +3670,8 @@ void launch_qsa_forward(
             qsa.q_norm_p1, qsa.k_norm_p1, qsa.idx_k_norm_p1,
             q_f32, gate_f16, k_cache_l, v_cache_l, k_sc_l, v_sc_l,
             idx_raw_l, idx_pool_l, past_len, d_past_len,
-            kv.max_tokens, vram_blocks, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, t2_idx_l);
+            kv.max_tokens, vram_blocks, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, t2_idx_l,
+            t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l);
     } else {
         const int span_halo_toks = (photon != nullptr && d_span_starts != nullptr) ? photon->span_halo_tokens : 0;
         const uint32_t span_rmask = (photon != nullptr && d_span_starts != nullptr) ? photon->span_reset_mask : 0xFFFFFFFFu;
@@ -3344,7 +3679,8 @@ void launch_qsa_forward(
             qg_f32, qsa.q_norm_p1, q_f32, gate_f16, past_len, d_past_len, M, 1.0f, 0.0f, d_span_starts, d_branch_b_idx);
         qsa_kv_norm_rope_quant_store_kernel<<<dim3(M, 2), 256, 0, stream>>>(
             k_f32, v_f32, qsa.k_norm_p1, k_cache_l, v_cache_l, k_sc_l, v_sc_l, past_len, d_past_len, M,
-            kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_span_starts, span_halo_toks, span_rmask, d_branch_b_idx);
+            kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, d_span_starts, span_halo_toks, span_rmask, d_branch_b_idx,
+            t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l);
         if (d_span_starts != nullptr) {
             const int num_blks = M >> 2;
             if (num_blks > 0) {
@@ -3379,7 +3715,8 @@ void launch_qsa_forward(
     int32_t* sel_cnts = nullptr;
 
     if (use_sparse) {
-        const int score_stride = (d_past_len != nullptr) ? vram_blocks : (max_end_pos >> 2);
+        const int total_graph_blocks = vram_blocks + ((tier2 && tier2->enabled && tier2->has_vram_idx) ? t2_cold_blks : 0);
+        const int score_stride = (d_past_len != nullptr) ? total_graph_blocks : (max_end_pos >> 2);
         qsa_indexer_q_norm_rope_kernel<<<dim3(M, 4), 128, 0, stream>>>(
             idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, past_len, d_past_len, M, pos_scale, pos_bias, d_span_starts, d_branch_b_idx);
 
@@ -3577,6 +3914,28 @@ void launch_qsa_forward(
                              past_len, qsa_ord, h_cnt, n_front, n_comp, n_tail_old, n_tail_cur, min_sel, max_comp, max_cur);
             }
         }
+
+        // Optional research instrumentation: dump exact Top-512 block selections when NEFON_TRACE_TOPK_FILE is set
+        static const char* trace_topk_path = std::getenv("NEFON_TRACE_TOPK_FILE");
+        if (trace_topk_path && trace_topk_path[0] && d_past_len == nullptr && !coarse_8x && d_span_starts == nullptr) {
+            static FILE* trace_fp = std::fopen(trace_topk_path, "wb");
+            if (trace_fp && (M <= 8 || (past_len + M >= 40000))) {
+                // For prefill chunks, only log tail tokens (up to last 64 per chunk) to keep trace compact
+                const int m_take = (M <= 8) ? M : std::min(M, 64);
+                const int m_start = M - m_take;
+                std::vector<int32_t> h_cnts(m_take);
+                std::vector<int32_t> h_blks(static_cast<size_t>(m_take) * 512);
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_cnts.data(), sel_cnts + m_start, m_take * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                HF_CUDA_CHECK(cudaMemcpyAsync(h_blks.data(), sel_blks + static_cast<size_t>(m_start) * 512,
+                                              static_cast<size_t>(m_take) * 512 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+                int32_t hdr[4] = {qsa_ord, m_take, past_len + m_start, (M > 8) ? 1 : 0};
+                std::fwrite(hdr, sizeof(int32_t), 4, trace_fp);
+                std::fwrite(h_cnts.data(), sizeof(int32_t), m_take, trace_fp);
+                std::fwrite(h_blks.data(), sizeof(int32_t), static_cast<size_t>(m_take) * 512, trace_fp);
+                std::fflush(trace_fp);
+            }
+        }
     }
 
     // 4. FlashDecoding GQA INT8 attention + sigmoid gate -> o_proj
@@ -3595,6 +3954,18 @@ void launch_qsa_forward(
         : 0.0f;
     if (M <= 8 && !coarse_8x) {
         if (use_sparse) {
+            if (t2_cache_blks > 0 && (d_past_len != nullptr || max_end_pos > kv.max_tokens)) {
+                qsa_tier2_clock_resolve_kernel<<<1, 256, 0, stream>>>(
+                    sel_blks, sel_cnts, M, past_len, d_past_len,
+                    kv.max_tokens, t2_cold_blks, t2_cache_blks,
+                    t2_b2s_l, t2_s2b_l, t2_ref_l, t2_gen_l, t2_hand_l, t2_gcnt_l,
+                    tier2->d_miss_cb, tier2->d_miss_slot, tier2->d_miss_cnt,
+                    /*has_local_ring=*/(t2_rk_l != nullptr));
+                qsa_tier2_cache_fetch_kernel<<<64, 128, 0, stream>>>(
+                    tier2->d_miss_cb, tier2->d_miss_slot, tier2->d_miss_cnt,
+                    t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
+                    t2_ck_l, t2_cv_l, t2_cks_l, t2_cvs_l);
+            }
             // 64..128 CTA GQA-8 Shared-KV Split-KV FlashDecoding (8x less KV DRAM + 4x higher SM occupancy!)
             const int S_SPLITS = (M == 1) ? 32 : ((M <= 3) ? 16 : 8);
             const size_t n_slots = static_cast<size_t>(M) * 16 * S_SPLITS;
@@ -3606,7 +3977,9 @@ void launch_qsa_forward(
                 sel_blks, sel_cnts, p_max, p_sum, p_acc,
                 past_len, d_past_len, M, S_SPLITS, true,
                 kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
-                kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias, d_branch_b_idx);
+                kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias, d_branch_b_idx,
+                t2_b2s_l, t2_ck_l, t2_cv_l, t2_cks_l, t2_cvs_l,
+                t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l);
             qsa_gqa8_splitkv_merge_gate_wht_kernel<<<dim3(M, 16), 256, 0, stream>>>(
                 p_max, p_sum, p_acc, gate_f16, qsa.o_proj.suh, attn_f16, M, S_SPLITS);
         } else {
@@ -3675,7 +4048,37 @@ void launch_qsa_forward(
                 return s ? (std::atoi(s) != 0) : false;
 #endif
             }();
-            if (use_sp8q && use_sparse && d_past_len == nullptr && d_span_starts == nullptr) {
+            if (t2_cache_blks > 0 && use_sparse && d_span_starts == nullptr && max_end_pos > kv.max_tokens) {
+                // Tile sparse prefill through CLOCK-1 VRAM cache + 4K Local-Tail Ring -> 936 GB/s prefill attention + automatic Prefill Tail Warm-Up!
+                const int m_tile = (t2_cache_blks >= 16384) ? 64 : 32;
+                const int prefill_ring_lo = (t2_rk_l != nullptr) ? (max_end_pos - 2048) : 0x7fffffff;
+                for (int m0 = 0; m0 < M; m0 += m_tile) {
+                    const int m_cnt = std::min(m_tile, M - m0);
+                    const int tile_past = past_len + m0 * query_stride;
+                    qsa_tier2_clock_resolve_kernel<<<1, 256, 0, stream>>>(
+                        sel_blks + static_cast<size_t>(m0) * 512, sel_cnts + m0,
+                        m_cnt, (t2_rk_l != nullptr) ? prefill_ring_lo : (tile_past + m_cnt * query_stride), nullptr,
+                        kv.max_tokens, t2_cold_blks, t2_cache_blks,
+                        t2_b2s_l, t2_s2b_l, t2_ref_l, t2_gen_l, t2_hand_l, t2_gcnt_l,
+                        tier2->d_miss_cb, tier2->d_miss_slot, tier2->d_miss_cnt,
+                        /*has_local_ring=*/false);
+                    qsa_tier2_cache_fetch_kernel<<<64, 128, 0, stream>>>(
+                        tier2->d_miss_cb, tier2->d_miss_slot, tier2->d_miss_cnt,
+                        t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
+                        t2_ck_l, t2_cv_l, t2_cks_l, t2_cvs_l);
+                    qsa_gqa8_int8_attend_prefill_kernel<<<dim3(m_cnt, 2), 256, 0, stream>>>(
+                        q_f32 + static_cast<size_t>(m0) * ModelConfig::QSA_O_IN_DIM,
+                        gate_f16 + static_cast<size_t>(m0) * ModelConfig::QSA_O_IN_DIM,
+                        k_cache_l, v_cache_l, k_sc_l, v_sc_l,
+                        sel_blks + static_cast<size_t>(m0) * 512, sel_cnts + m0,
+                        attn_f16 + static_cast<size_t>(m0) * ModelConfig::QSA_O_IN_DIM,
+                        tile_past, m_cnt, true,
+                        query_stride, kv.max_tokens, t2_k_l, t2_v_l, t2_ks_l, t2_vs_l, nullptr,
+                        qsa_vskip_eps, kv.d_exact_blk_mask, kv.d_lazy_max_blk, eff_comp_bias,
+                        t2_b2s_l, t2_ck_l, t2_cv_l, t2_cks_l, t2_cvs_l,
+                        t2_rk_l, t2_rv_l, t2_rks_l, t2_rvs_l, prefill_ring_lo);
+                }
+            } else if (use_sp8q && use_sparse && d_past_len == nullptr && d_span_starts == nullptr) {
                 const int n_groups = (M + 7) / 8;
                 auto* u_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(n_groups) * QSA_UNION8_STRIDE);
                 auto* u_msks = sb.alloc_typed<uint8_t>(static_cast<size_t>(n_groups) * QSA_UNION8_STRIDE);
