@@ -226,16 +226,51 @@ Hash128 PrefixRingCache::chain_hash(const int64_t* tokens, int n_blocks) {
     return h;
 }
 
-void PrefixRingCache::init(void* hugepage_base, size_t total_bytes) {
-    clear();
+void PrefixRingCache::pack_exact_mask_512(const uint8_t* bytes_512, uint64_t out_mask[8]) {
+    if (!bytes_512) {
+        for (int w = 0; w < 8; ++w) out_mask[w] = ~0ULL;
+        return;
+    }
+    for (int w = 0; w < 8; ++w) {
+        uint64_t word = 0;
+        const uint8_t* p = bytes_512 + w * 64;
+        for (int b = 0; b < 64; ++b) {
+            if (p[b] != 0) word |= (1ULL << b);
+        }
+        out_mask[w] = word;
+    }
+}
+
+void PrefixRingCache::unpack_exact_mask_512(const uint64_t in_mask[8], uint8_t* out_bytes_512) {
+    for (int w = 0; w < 8; ++w) {
+        uint64_t word = in_mask[w];
+        uint8_t* p = out_bytes_512 + w * 64;
+        for (int b = 0; b < 64; ++b) {
+            p[b] = static_cast<uint8_t>((word >> b) & 1ULL);
+        }
+    }
+}
+
+bool PrefixRingCache::kv_slot_live(const ImprintEntry& e) const {
+    return e.kv_slot >= 0 && e.kv_slot < num_kv_slots_ && kv_slot_gen_[e.kv_slot] == e.kv_gen;
+}
+
+bool PrefixRingCache::state_slot_live(const ImprintEntry& e) const {
+    return e.state_slot >= 0 && e.state_slot < num_state_slots_ && state_slot_gen_[e.state_slot] == e.state_gen;
+}
+
+void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct) {
+    clear(/*clear_disk=*/false);
     if (!hugepage_base || total_bytes < KV_CHUNK_BYTES + STATE_TOTAL_BYTES) {
         enabled_ = false;
         return;
     }
 
-    // Partition 2/3 to deduplicated 22.5 MiB QSA KV chunks (~16 GiB -> 728 chunks = 1.49M tok),
-    // and 1/3 to 61.56 MiB recurrent state imprints (~8 GiB -> 133 full boundaries)!
-    const size_t kv_budget    = (total_bytes * 2) / 3;
+    // Default kv_pct == 67 preserves the exact 2/3 KV : 1/3 state split.
+    // Higher kv_pct (e.g. 85) dedicates more pinned DRAM to KV chunks for 200K+ multi-user workloads.
+    const size_t kv_budget = (kv_pct == 67)
+        ? ((total_bytes * 2) / 3)
+        : ((total_bytes * static_cast<size_t>(std::clamp(kv_pct, 50, 92))) / 100);
     const size_t state_budget = total_bytes - kv_budget;
 
     num_kv_slots_    = static_cast<int>(kv_budget / KV_CHUNK_BYTES);
@@ -244,25 +279,261 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes) {
     state_pool_base_ = kv_pool_base_ + static_cast<size_t>(num_kv_slots_) * KV_CHUNK_BYTES;
 
     kv_slot_gen_.assign(num_kv_slots_, 0);
+    kv_slot_owner_.assign(num_kv_slots_, Hash128{});
+    kv_slot_epoch_.assign(num_kv_slots_, 0);
+    kv_slot_hits_.assign(num_kv_slots_, 0);
+    kv_slot_pinned_.assign(num_kv_slots_, 0);
+    kv_slot_has_exact_mask_.assign(num_kv_slots_, 0);
+    kv_slot_exact_mask_.assign(static_cast<size_t>(num_kv_slots_) * 8, ~0ULL);
+
     state_slot_gen_.assign(num_state_slots_, 0);
-    next_kv_slot_ = 0;
-    next_state_slot_ = 0;
+    state_slot_owner_.assign(num_state_slots_, Hash128{});
+    state_slot_epoch_.assign(num_state_slots_, 0);
+    state_slot_hits_.assign(num_state_slots_, 0);
+    state_slot_pinned_.assign(num_state_slots_, 0);
+
     gen_counter_ = 1;
+    access_epoch_ = 1;
     enabled_ = (num_kv_slots_ > 0 && num_state_slots_ > 0);
 
     std::fprintf(stderr,
-                 "[PrefixRing] Initialized %.2f GiB HugePage ring: %d KV chunks (%.2fM tok) + %d recurrent imprints\n",
-                 double(total_bytes) / double(1ULL << 30),
+                 "[PrefixRing] Initialized %.2f GiB HugePage ring (kv_pct=%d%%): %d KV chunks (%.2fM tok) + %d recurrent imprints\n",
+                 double(total_bytes) / double(1ULL << 30), kv_pct,
                  num_kv_slots_, double(num_kv_slots_ * BLOCK_TOKENS) / 1e6, num_state_slots_);
 }
 
-void PrefixRingCache::clear() {
+bool PrefixRingCache::init_disk_spill(const std::string& spill_dir, size_t max_bytes) {
+    if (!enabled_ || spill_dir.empty()) return false;
+    return spill_.init(spill_dir, max_bytes, KV_CHUNK_BYTES, STATE_TOTAL_BYTES);
+}
+
+void PrefixRingCache::flush_disk_spill() {
+    spill_.flush();
+}
+
+void PrefixRingCache::clear(bool clear_disk) {
     entries_.clear();
     std::fill(kv_slot_gen_.begin(), kv_slot_gen_.end(), 0);
+    std::fill(kv_slot_owner_.begin(), kv_slot_owner_.end(), Hash128{});
+    std::fill(kv_slot_epoch_.begin(), kv_slot_epoch_.end(), 0);
+    std::fill(kv_slot_hits_.begin(), kv_slot_hits_.end(), 0);
+    std::fill(kv_slot_pinned_.begin(), kv_slot_pinned_.end(), 0);
+    std::fill(kv_slot_has_exact_mask_.begin(), kv_slot_has_exact_mask_.end(), 0);
+    std::fill(kv_slot_exact_mask_.begin(), kv_slot_exact_mask_.end(), ~0ULL);
+
     std::fill(state_slot_gen_.begin(), state_slot_gen_.end(), 0);
-    next_kv_slot_ = 0;
-    next_state_slot_ = 0;
+    std::fill(state_slot_owner_.begin(), state_slot_owner_.end(), Hash128{});
+    std::fill(state_slot_epoch_.begin(), state_slot_epoch_.end(), 0);
+    std::fill(state_slot_hits_.begin(), state_slot_hits_.end(), 0);
+    std::fill(state_slot_pinned_.begin(), state_slot_pinned_.end(), 0);
+
     gen_counter_ = 1;
+    access_epoch_ = 1;
+    if (clear_disk) spill_.clear();
+}
+
+int PrefixRingCache::live_kv_slots() const {
+    int n = 0;
+    for (uint64_t g : kv_slot_gen_) if (g != 0) ++n;
+    return n;
+}
+
+int PrefixRingCache::live_state_slots() const {
+    int n = 0;
+    for (uint64_t g : state_slot_gen_) if (g != 0) ++n;
+    return n;
+}
+
+int PrefixRingCache::pinned_kv_slots() const {
+    int n = 0;
+    for (int i = 0; i < num_kv_slots_; ++i) if (kv_slot_gen_[i] != 0 && kv_slot_pinned_[i]) ++n;
+    return n;
+}
+
+int PrefixRingCache::pinned_state_slots() const {
+    int n = 0;
+    for (int i = 0; i < num_state_slots_; ++i) if (state_slot_gen_[i] != 0 && state_slot_pinned_[i]) ++n;
+    return n;
+}
+
+void PrefixRingCache::pin_boundary(const Hash128& boundary_hash) {
+    if (!enabled_) return;
+    auto it = entries_.find(boundary_hash);
+    if (it == entries_.end()) return;
+    const ImprintEntry& e = it->second;
+    const int max_pin_kv = std::max(1, num_kv_slots_ / 5);       // <= 20% of KV pool
+    const int max_pin_st = std::max(1, num_state_slots_ / 4);    // <= 25% of state pool
+    if (kv_slot_live(e) && !kv_slot_pinned_[e.kv_slot] && pinned_kv_slots() < max_pin_kv) {
+        kv_slot_pinned_[e.kv_slot] = 1;
+    }
+    if (state_slot_live(e) && !state_slot_pinned_[e.state_slot] && pinned_state_slots() < max_pin_st) {
+        state_slot_pinned_[e.state_slot] = 1;
+    }
+}
+
+void PrefixRingCache::spill_kv_slot_if_protected(int slot) const {
+    if (!spill_.enabled() || slot < 0 || slot >= num_kv_slots_ || kv_slot_gen_[slot] == 0) return;
+    // Spill protected (re-used) or pinned chunks to L3 NVMe; drop one-shot probation scans
+    if (kv_slot_hits_[slot] == 0 && !kv_slot_pinned_[slot]) return;
+    const Hash128 owner = kv_slot_owner_[slot];
+    auto it = entries_.find(owner);
+    if (it == entries_.end()) return;
+    const ImprintEntry& e = it->second;
+    PrefixDiskSpill::KvDiskMeta meta{};
+    meta.parent_hash = e.parent_hash;
+    meta.prefix_tokens = e.prefix_len;
+    meta.has_exact_mask = (kv_slot_has_exact_mask_[slot] != 0);
+    std::memcpy(meta.exact_mask, &kv_slot_exact_mask_[static_cast<size_t>(slot) * 8], sizeof(meta.exact_mask));
+    const uint8_t* payload = kv_pool_base_ + static_cast<size_t>(slot) * KV_CHUNK_BYTES;
+    spill_.enqueue_kv(owner, meta, payload, KV_CHUNK_BYTES);
+}
+
+void PrefixRingCache::spill_state_slot_if_protected(int slot) const {
+    if (!spill_.enabled() || slot < 0 || slot >= num_state_slots_ || state_slot_gen_[slot] == 0) return;
+    // Always spill protected/pinned states, and also spill deep multi-turn leaves (>= 8K) so cold users survive eviction
+    const Hash128 owner = state_slot_owner_[slot];
+    auto it = entries_.find(owner);
+    if (it == entries_.end()) return;
+    const ImprintEntry& e = it->second;
+    if (state_slot_hits_[slot] == 0 && !state_slot_pinned_[slot] && e.prefix_len < 4 * BLOCK_TOKENS) return;
+    PrefixDiskSpill::StateDiskMeta meta{};
+    meta.parent_hash = e.parent_hash;
+    meta.prefix_tokens = e.prefix_len;
+    meta.comp_start = e.comp_start;
+    meta.comp_end = e.comp_end;
+    meta.n_tiles = std::min(e.n_tiles, PrefixDiskSpill::MAX_HDR_TILES);
+    std::memcpy(meta.tiles, e.tiles, static_cast<size_t>(meta.n_tiles) * sizeof(int));
+    meta.ple_last_ids[0] = e.ple_last_ids[0];
+    meta.ple_last_ids[1] = e.ple_last_ids[1];
+    meta.kv_has_exact_mask = e.kv_has_exact_mask;
+    const uint8_t* payload = state_pool_base_ + static_cast<size_t>(slot) * STATE_TOTAL_BYTES;
+    spill_.enqueue_state(owner, meta, payload, STATE_TOTAL_BYTES);
+}
+
+int PrefixRingCache::alloc_kv_slot_locked(const Hash128* skip_hashes, size_t skip_count) const {
+    // 1. First free slot
+    for (int i = 0; i < num_kv_slots_; ++i) {
+        if (kv_slot_gen_[i] == 0) return i;
+    }
+
+    auto is_skipped = [&](int i) -> bool {
+        if (!skip_hashes || skip_count == 0) return false;
+        const Hash128& o = kv_slot_owner_[i];
+        for (size_t k = 0; k < skip_count; ++k) {
+            if (skip_hashes[k] == o) return true;
+        }
+        return false;
+    };
+
+    // 2. Scan-resistant 2Q LRU: if >20% of pool is un-reused probation (hits == 0), evict oldest probation first.
+    int prob_count = 0;
+    int best_prob = -1;
+    uint64_t best_prob_ep = UINT64_MAX;
+    int best_unpinned = -1;
+    uint64_t best_unpinned_ep = UINT64_MAX;
+    int best_any = 0;
+    uint64_t best_any_ep = UINT64_MAX;
+
+    for (int i = 0; i < num_kv_slots_; ++i) {
+        if (is_skipped(i)) continue;
+        const uint64_t ep = kv_slot_epoch_[i];
+        if (ep < best_any_ep) {
+            best_any_ep = ep;
+            best_any = i;
+        }
+        if (!kv_slot_pinned_[i]) {
+            if (ep < best_unpinned_ep) {
+                best_unpinned_ep = ep;
+                best_unpinned = i;
+            }
+            if (kv_slot_hits_[i] == 0) {
+                ++prob_count;
+                if (ep < best_prob_ep) {
+                    best_prob_ep = ep;
+                    best_prob = i;
+                }
+            }
+        }
+    }
+
+    const int prob_threshold = std::max(1, num_kv_slots_ / 5);
+    int victim = -1;
+    if (best_prob >= 0 && prob_count > prob_threshold) {
+        victim = best_prob;
+    } else if (best_unpinned >= 0) {
+        victim = best_unpinned;
+    } else {
+        victim = best_any;
+    }
+
+    spill_kv_slot_if_protected(victim);
+    return victim;
+}
+
+int PrefixRingCache::alloc_state_slot_locked(const Hash128& preferred_parent, bool supersede_parent) const {
+    // Leaf supersede: when growing a single branch, reuse the parent's unpinned intermediate
+    // state slot (keeping its KV chunk alive as a KV-only link) unless parent is a 32K anchor.
+    if (supersede_parent && !preferred_parent.is_zero()) {
+        auto pit = entries_.find(preferred_parent);
+        if (pit != entries_.end()) {
+            const ImprintEntry& pe = pit->second;
+            constexpr int SPARSE_ANCHOR_TOKENS = 16 * BLOCK_TOKENS; // 32,768
+            if (state_slot_live(pe) &&
+                !state_slot_pinned_[pe.state_slot] &&
+                pe.prefix_len > 0 &&
+                (pe.prefix_len % SPARSE_ANCHOR_TOKENS) != 0) {
+                return pe.state_slot;
+            }
+        }
+    }
+
+    // 1. First free slot
+    for (int i = 0; i < num_state_slots_; ++i) {
+        if (state_slot_gen_[i] == 0) return i;
+    }
+
+    // 2. 2Q LRU over unpinned state slots
+    int prob_count = 0;
+    int best_prob = -1;
+    uint64_t best_prob_ep = UINT64_MAX;
+    int best_unpinned = -1;
+    uint64_t best_unpinned_ep = UINT64_MAX;
+    int best_any = 0;
+    uint64_t best_any_ep = UINT64_MAX;
+
+    for (int i = 0; i < num_state_slots_; ++i) {
+        const uint64_t ep = state_slot_epoch_[i];
+        if (ep < best_any_ep) {
+            best_any_ep = ep;
+            best_any = i;
+        }
+        if (!state_slot_pinned_[i]) {
+            if (ep < best_unpinned_ep) {
+                best_unpinned_ep = ep;
+                best_unpinned = i;
+            }
+            if (state_slot_hits_[i] == 0) {
+                ++prob_count;
+                if (ep < best_prob_ep) {
+                    best_prob_ep = ep;
+                    best_prob = i;
+                }
+            }
+        }
+    }
+
+    const int prob_threshold = std::max(1, num_state_slots_ / 5);
+    int victim = -1;
+    if (best_prob >= 0 && prob_count > prob_threshold) {
+        victim = best_prob;
+    } else if (best_unpinned >= 0) {
+        victim = best_unpinned;
+    } else {
+        victim = best_any;
+    }
+
+    spill_state_slot_if_protected(victim);
+    return victim;
 }
 
 int PrefixRingCache::lookup_longest_prefix(const int64_t* tokens, int total_len, Hash128& out_hash) const {
@@ -271,25 +542,68 @@ int PrefixRingCache::lookup_longest_prefix(const int64_t* tokens, int total_len,
     Hash128 h{};
     int best_len = 0;
     Hash128 best_hash{};
+    std::vector<int> touched_kv_slots;
+    int best_touched_count = 0;
+    int best_state_slot = -1;
 
     // Leave at least 1 token un-restored so forward_tokens computes exact final logits!
     const int max_prefix = ((total_len - 1) / BLOCK_TOKENS) * BLOCK_TOKENS;
+    touched_kv_slots.reserve(static_cast<size_t>(max_prefix / BLOCK_TOKENS));
+
     for (int off = 0; off < max_prefix; off += BLOCK_TOKENS) {
         h = blake3_128_chain(h, tokens + off, BLOCK_TOKENS);
+        const int cur_prefix = off + BLOCK_TOKENS;
+
+        bool kv_ok = false;
+        bool st_ok = false;
+        int cur_kv_slot = -1;
+        int cur_st_slot = -1;
+
         auto it = entries_.find(h);
-        if (it == entries_.end()) break; // chain broken; longer prefixes cannot exist cleanly
+        if (it != entries_.end()) {
+            const auto& e = it->second;
+            if (kv_slot_live(e)) {
+                kv_ok = true;
+                cur_kv_slot = e.kv_slot;
+            }
+            if (state_slot_live(e)) {
+                st_ok = true;
+                cur_st_slot = e.state_slot;
+            }
+        }
 
-        const auto& e = it->second;
-        if (e.kv_slot < 0 || kv_slot_gen_[e.kv_slot] != e.kv_gen) break; // KV chunk evicted
+        if (!kv_ok && spill_.enabled() && spill_.has_kv(h)) {
+            kv_ok = true;
+        }
+        if (!kv_ok) break; // chain broken in both L2 and L3
 
-        // Valid if this boundary ALSO still owns its recurrent state snapshot!
-        if (e.state_slot >= 0 && state_slot_gen_[e.state_slot] == e.state_gen) {
-            best_len = e.prefix_len;
+        touched_kv_slots.push_back(cur_kv_slot);
+
+        if (!st_ok && spill_.enabled() && spill_.has_state(h)) {
+            st_ok = true;
+        }
+        if (st_ok) {
+            best_len = cur_prefix;
             best_hash = h;
+            best_touched_count = static_cast<int>(touched_kv_slots.size());
+            best_state_slot = cur_st_slot;
         }
     }
 
-    if (best_len > 0) out_hash = best_hash;
+    if (best_len > 0) {
+        out_hash = best_hash;
+        for (int i = 0; i < best_touched_count; ++i) {
+            const int ks = touched_kv_slots[static_cast<size_t>(i)];
+            if (ks >= 0) {
+                kv_slot_epoch_[ks] = ++access_epoch_;
+                if (kv_slot_hits_[ks] < UINT32_MAX) ++kv_slot_hits_[ks];
+            }
+        }
+        if (best_state_slot >= 0) {
+            state_slot_epoch_[best_state_slot] = ++access_epoch_;
+            if (state_slot_hits_[best_state_slot] < UINT32_MAX) ++state_slot_hits_[best_state_slot];
+        }
+    }
     return best_len;
 }
 
@@ -300,30 +614,107 @@ int PrefixRingCache::restore_prefix(
     void* gpu_scratch,
     cudaStream_t stream_dma,
     cudaStream_t stream_compute,
-    LeafInfo* out_info
+    LeafInfo* out_info,
+    std::vector<uint8_t>* out_exact_blk_mask
 ) const {
     if (!enabled_) return 0;
-    auto it = entries_.find(target_hash);
-    if (it == entries_.end()) return 0;
-    const ImprintEntry& leaf = it->second;
-    if (leaf.state_slot < 0 || state_slot_gen_[leaf.state_slot] != leaf.state_gen) return 0;
-    if (leaf.prefix_len > kv.max_tokens) return 0;
 
-    // Collect full KV chunk chain from leaf back to block 0
-    const int num_chunks = leaf.prefix_len / BLOCK_TOKENS;
-    std::vector<int> kv_slots(num_chunks, -1);
-    Hash128 cur = target_hash;
-    for (int c = num_chunks - 1; c >= 0; --c) {
-        auto cit = entries_.find(cur);
-        if (cit == entries_.end()) return 0;
-        const auto& ce = cit->second;
-        if (ce.kv_slot < 0 || kv_slot_gen_[ce.kv_slot] != ce.kv_gen) return 0;
-        kv_slots[c] = ce.kv_slot;
-        cur = ce.parent_hash;
+    // 1. Resolve leaf state (L2 live, or promote from L3 disk spill)
+    int leaf_state_slot = -1;
+    ImprintEntry leaf_meta{};
+    {
+        auto it = entries_.find(target_hash);
+        if (it != entries_.end() && state_slot_live(it->second)) {
+            leaf_meta = it->second;
+            leaf_state_slot = leaf_meta.state_slot;
+            state_slot_epoch_[leaf_state_slot] = ++access_epoch_;
+            if (state_slot_hits_[leaf_state_slot] < UINT32_MAX) ++state_slot_hits_[leaf_state_slot];
+        } else if (spill_.enabled() && spill_.has_state(target_hash)) {
+            PrefixDiskSpill::StateDiskMeta sm{};
+            const int st_slot = alloc_state_slot_locked(Hash128{}, /*supersede_parent=*/false);
+            uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
+            if (!spill_.read_state(target_hash, h_st, STATE_TOTAL_BYTES, &sm)) return 0;
+            const uint64_t st_gen = ++gen_counter_;
+            state_slot_gen_[st_slot] = st_gen;
+            state_slot_owner_[st_slot] = target_hash;
+            state_slot_epoch_[st_slot] = ++access_epoch_;
+            state_slot_hits_[st_slot] = 1;
+            state_slot_pinned_[st_slot] = 0;
+
+            ImprintEntry& e = entries_[target_hash];
+            e.hash = target_hash;
+            e.parent_hash = sm.parent_hash;
+            e.prefix_len = sm.prefix_tokens;
+            e.state_slot = st_slot;
+            e.state_gen = st_gen;
+            e.comp_start = sm.comp_start;
+            e.comp_end = sm.comp_end;
+            e.n_tiles = std::min(sm.n_tiles, MAX_LEAF_TILES);
+            std::memcpy(e.tiles, sm.tiles, static_cast<size_t>(e.n_tiles) * sizeof(int));
+            e.ple_last_ids[0] = sm.ple_last_ids[0];
+            e.ple_last_ids[1] = sm.ple_last_ids[1];
+            e.kv_has_exact_mask = sm.kv_has_exact_mask;
+            leaf_meta = e;
+            leaf_state_slot = st_slot;
+        } else {
+            return 0;
+        }
     }
 
-    // 1. Blast 61.56 MiB recurrent state directly into GPU committed slot on stream_dma!
-    const uint8_t* st_src = state_pool_base_ + static_cast<size_t>(leaf.state_slot) * STATE_TOTAL_BYTES;
+    if (leaf_meta.prefix_len <= 0 || (leaf_meta.prefix_len % BLOCK_TOKENS) != 0 || leaf_meta.prefix_len > kv.max_tokens) {
+        return 0;
+    }
+
+    // 2. Walk ancestor chain from leaf back to block 0 (checking both L2 and L3 metadata first)
+    const int num_chunks = leaf_meta.prefix_len / BLOCK_TOKENS;
+    std::vector<Hash128> chain_hashes(static_cast<size_t>(num_chunks));
+    std::vector<int> kv_slots(static_cast<size_t>(num_chunks), -1);
+    Hash128 cur = target_hash;
+    for (int c = num_chunks - 1; c >= 0; --c) {
+        chain_hashes[static_cast<size_t>(c)] = cur;
+        auto cit = entries_.find(cur);
+        if (cit != entries_.end() && kv_slot_live(cit->second)) {
+            kv_slots[static_cast<size_t>(c)] = cit->second.kv_slot;
+            kv_slot_epoch_[cit->second.kv_slot] = ++access_epoch_;
+            if (kv_slot_hits_[cit->second.kv_slot] < UINT32_MAX) ++kv_slot_hits_[cit->second.kv_slot];
+            cur = cit->second.parent_hash;
+        } else if (spill_.enabled()) {
+            PrefixDiskSpill::KvDiskMeta km{};
+            if (!spill_.has_kv(cur, &km)) return 0;
+            cur = km.parent_hash;
+        } else {
+            return 0;
+        }
+    }
+
+    // 3. Promote any L3-only chunks into L2 pinned slots (protecting the active chain from self-eviction)
+    for (int c = 0; c < num_chunks; ++c) {
+        if (kv_slots[static_cast<size_t>(c)] >= 0) continue;
+        const Hash128 ch = chain_hashes[static_cast<size_t>(c)];
+        const int ks = alloc_kv_slot_locked(chain_hashes.data(), chain_hashes.size());
+        uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(ks) * KV_CHUNK_BYTES;
+        PrefixDiskSpill::KvDiskMeta km{};
+        if (!spill_.read_kv(ch, h_kv, KV_CHUNK_BYTES, &km)) return 0;
+        const uint64_t kg = ++gen_counter_;
+        kv_slot_gen_[ks] = kg;
+        kv_slot_owner_[ks] = ch;
+        kv_slot_epoch_[ks] = ++access_epoch_;
+        kv_slot_hits_[ks] = 1;
+        kv_slot_pinned_[ks] = 0;
+        kv_slot_has_exact_mask_[ks] = km.has_exact_mask ? 1 : 0;
+        std::memcpy(&kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], km.exact_mask, 8 * sizeof(uint64_t));
+
+        ImprintEntry& ce = entries_[ch];
+        ce.hash = ch;
+        ce.parent_hash = km.parent_hash;
+        ce.prefix_len = km.prefix_tokens;
+        ce.kv_slot = ks;
+        ce.kv_gen = kg;
+        kv_slots[static_cast<size_t>(c)] = ks;
+    }
+
+    // 4. Blast 61.56 MiB recurrent state directly into GPU committed slot on stream_dma!
+    const uint8_t* st_src = state_pool_base_ + static_cast<size_t>(leaf_state_slot) * STATE_TOTAL_BYTES;
     const size_t off_gdn_conv = STATE_GDN_BYTES;
     const size_t off_ple_conv = off_gdn_conv + STATE_GDN_CONV_BYTES;
     const size_t off_idx_raw  = off_ple_conv + STATE_PLE_CONV_BYTES;
@@ -333,7 +724,7 @@ int PrefixRingCache::restore_prefix(
     HF_CUDA_CHECK(cudaMemcpyAsync(state.ple_conv[state.committed],  st_src + off_ple_conv, STATE_PLE_CONV_BYTES, cudaMemcpyHostToDevice, stream_dma));
     HF_CUDA_CHECK(cudaMemcpyAsync(kv.idx_raw,                       st_src + off_idx_raw,  STATE_IDX_RAW_BYTES,  cudaMemcpyHostToDevice, stream_dma));
 
-    // 2. Double-buffered 22.5 MiB contiguous DMA + GPU unpack for all KV chunks (100% PCIe wire speed!)
+    // 5. Double-buffered 22.5 MiB contiguous DMA + GPU unpack for all KV chunks (100% PCIe wire speed!)
     ScratchBumpAllocator sb(gpu_scratch, 64ULL << 20);
     uint8_t* stage[2] = {
         static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256)),
@@ -346,15 +737,26 @@ int PrefixRingCache::restore_prefix(
         HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_gpu_done[i], cudaEventDisableTiming));
     }
 
+    if (out_exact_blk_mask) {
+        out_exact_blk_mask->assign(static_cast<size_t>(num_chunks) * BLOCK_IDX_BLKS, 1u);
+    }
+
     const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
     for (int c = 0; c < num_chunks; ++c) {
         const int buf = c & 1;
         if (c >= 2) {
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream_dma, ev_gpu_done[buf], 0));
         }
-        const uint8_t* h_chunk = kv_pool_base_ + static_cast<size_t>(kv_slots[c]) * KV_CHUNK_BYTES;
+        const int ks = kv_slots[static_cast<size_t>(c)];
+        const uint8_t* h_chunk = kv_pool_base_ + static_cast<size_t>(ks) * KV_CHUNK_BYTES;
         HF_CUDA_CHECK(cudaMemcpyAsync(stage[buf], h_chunk, KV_CHUNK_BYTES, cudaMemcpyHostToDevice, stream_dma));
         HF_CUDA_CHECK(cudaEventRecord(ev_dma_done[buf], stream_dma));
+
+        if (out_exact_blk_mask) {
+            unpack_exact_mask_512(
+                &kv_slot_exact_mask_[static_cast<size_t>(ks) * 8],
+                out_exact_blk_mask->data() + static_cast<size_t>(c) * BLOCK_IDX_BLKS);
+        }
 
         HF_CUDA_CHECK(cudaStreamWaitEvent(stream_compute, ev_dma_done[buf], 0));
         prefix_unpack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
@@ -375,16 +777,17 @@ int PrefixRingCache::restore_prefix(
         HF_CUDA_CHECK(cudaEventDestroy(ev_gpu_done[i]));
     }
 
-    kv.seq_len = leaf.prefix_len;
-    state.ple_last_ids[0] = leaf.ple_last_ids[0];
-    state.ple_last_ids[1] = leaf.ple_last_ids[1];
+    kv.seq_len = leaf_meta.prefix_len;
+    state.ple_last_ids[0] = leaf_meta.ple_last_ids[0];
+    state.ple_last_ids[1] = leaf_meta.ple_last_ids[1];
     if (out_info) {
-        out_info->comp_start = leaf.comp_start;
-        out_info->comp_end   = leaf.comp_end;
-        out_info->n_tiles    = std::min(leaf.n_tiles, MAX_LEAF_TILES);
-        for (int i = 0; i < out_info->n_tiles; ++i) out_info->tiles[i] = leaf.tiles[i];
+        out_info->comp_start = leaf_meta.comp_start;
+        out_info->comp_end   = leaf_meta.comp_end;
+        out_info->n_tiles    = std::min(leaf_meta.n_tiles, MAX_LEAF_TILES);
+        for (int i = 0; i < out_info->n_tiles; ++i) out_info->tiles[i] = leaf_meta.tiles[i];
+        out_info->kv_has_exact_mask = leaf_meta.kv_has_exact_mask;
     }
-    return leaf.prefix_len;
+    return leaf_meta.prefix_len;
 }
 
 void PrefixRingCache::attach_tiles(const Hash128& leaf_hash, const std::vector<int>& sorted_tiles) {
@@ -396,30 +799,133 @@ void PrefixRingCache::attach_tiles(const Hash128& leaf_hash, const std::vector<i
     for (int i = 0; i < e.n_tiles; ++i) e.tiles[i] = sorted_tiles[static_cast<size_t>(i)];
 }
 
+void PrefixRingCache::mark_leaf_exact_mask_live(const Hash128& leaf_hash) {
+    if (!enabled_) return;
+    auto it = entries_.find(leaf_hash);
+    if (it == entries_.end()) return;
+    it->second.kv_has_exact_mask = true;
+}
+
+bool PrefixRingCache::update_kv_chunk_exact(
+    const Hash128& chunk_hash,
+    int prefix_len,
+    const QsaPagedKvCache& kv,
+    const uint8_t* chunk_exact_blk_mask_512,
+    void* gpu_scratch,
+    cudaStream_t stream_compute
+) {
+    if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return false;
+    if (prefix_len > kv.max_tokens) return false;
+    auto it = entries_.find(chunk_hash);
+    if (it == entries_.end() || !kv_slot_live(it->second)) return false;
+
+    const int kv_slot = it->second.kv_slot;
+    ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
+    uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
+    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
+        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
+        stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS);
+
+    uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
+
+    uint64_t new_mask[8];
+    pack_exact_mask_512(chunk_exact_blk_mask_512, new_mask);
+    uint64_t* dst_mask = &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8];
+    if (kv_slot_has_exact_mask_[kv_slot]) {
+        for (int w = 0; w < 8; ++w) dst_mask[w] |= new_mask[w];
+    } else {
+        std::memcpy(dst_mask, new_mask, sizeof(new_mask));
+        kv_slot_has_exact_mask_[kv_slot] = 1;
+    }
+    kv_slot_epoch_[kv_slot] = ++access_epoch_;
+
+    // Keep L3 copy in sync if this chunk was already spilled to disk
+    if (spill_.enabled() && spill_.has_kv(chunk_hash)) {
+        PrefixDiskSpill::KvDiskMeta meta{};
+        meta.parent_hash = it->second.parent_hash;
+        meta.prefix_tokens = it->second.prefix_len;
+        meta.has_exact_mask = true;
+        std::memcpy(meta.exact_mask, dst_mask, sizeof(meta.exact_mask));
+        spill_.enqueue_kv(chunk_hash, meta, h_kv, KV_CHUNK_BYTES);
+    }
+    return true;
+}
+
 bool PrefixRingCache::leaf_info(const Hash128& leaf_hash, LeafInfo& out) const {
     if (!enabled_) return false;
     auto it = entries_.find(leaf_hash);
-    if (it == entries_.end()) return false;
-    const ImprintEntry& e = it->second;
-    LeafInfo info;
-    info.comp_start = e.comp_start;
-    info.comp_end   = e.comp_end;
-    info.n_tiles    = std::min(e.n_tiles, MAX_LEAF_TILES);
-    for (int i = 0; i < info.n_tiles; ++i) info.tiles[i] = e.tiles[i];
-    out = info;
-    return true;
+    if (it != entries_.end()) {
+        const ImprintEntry& e = it->second;
+        LeafInfo info;
+        info.comp_start = e.comp_start;
+        info.comp_end   = e.comp_end;
+        info.n_tiles    = std::min(e.n_tiles, MAX_LEAF_TILES);
+        for (int i = 0; i < info.n_tiles; ++i) info.tiles[i] = e.tiles[i];
+        info.kv_has_exact_mask = e.kv_has_exact_mask;
+        out = info;
+        return true;
+    }
+    if (spill_.enabled()) {
+        PrefixDiskSpill::StateDiskMeta sm{};
+        if (spill_.has_state(leaf_hash, &sm)) {
+            LeafInfo info;
+            info.comp_start = sm.comp_start;
+            info.comp_end   = sm.comp_end;
+            info.n_tiles    = std::min(sm.n_tiles, MAX_LEAF_TILES);
+            for (int i = 0; i < info.n_tiles; ++i) info.tiles[i] = sm.tiles[i];
+            info.kv_has_exact_mask = sm.kv_has_exact_mask;
+            out = info;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool PrefixRingCache::copy_gdn_state(const Hash128& leaf_hash, void* dst_gpu, cudaStream_t stream) const {
     if (!enabled_ || dst_gpu == nullptr) return false;
     auto it = entries_.find(leaf_hash);
-    if (it == entries_.end()) return false;
-    const ImprintEntry& e = it->second;
-    if (e.state_slot < 0 || e.state_slot >= num_state_slots_ || state_slot_gen_[e.state_slot] != e.state_gen) return false;
-    const uint8_t* st_src = state_pool_base_ + static_cast<size_t>(e.state_slot) * STATE_TOTAL_BYTES;
-    HF_CUDA_CHECK(cudaMemcpyAsync(dst_gpu, st_src, STATE_GDN_BYTES, cudaMemcpyHostToDevice, stream));
-    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
-    return true;
+    if (it != entries_.end() && state_slot_live(it->second)) {
+        const ImprintEntry& e = it->second;
+        state_slot_epoch_[e.state_slot] = ++access_epoch_;
+        const uint8_t* st_src = state_pool_base_ + static_cast<size_t>(e.state_slot) * STATE_TOTAL_BYTES;
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst_gpu, st_src, STATE_GDN_BYTES, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        return true;
+    }
+    if (spill_.enabled() && spill_.has_state(leaf_hash)) {
+        PrefixDiskSpill::StateDiskMeta sm{};
+        const int st_slot = alloc_state_slot_locked(Hash128{}, /*supersede_parent=*/false);
+        uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
+        if (!spill_.read_state(leaf_hash, h_st, STATE_TOTAL_BYTES, &sm)) return false;
+        const uint64_t st_gen = ++gen_counter_;
+        state_slot_gen_[st_slot] = st_gen;
+        state_slot_owner_[st_slot] = leaf_hash;
+        state_slot_epoch_[st_slot] = ++access_epoch_;
+        state_slot_hits_[st_slot] = 1;
+        state_slot_pinned_[st_slot] = 0;
+
+        ImprintEntry& e = entries_[leaf_hash];
+        e.hash = leaf_hash;
+        e.parent_hash = sm.parent_hash;
+        e.prefix_len = sm.prefix_tokens;
+        e.state_slot = st_slot;
+        e.state_gen = st_gen;
+        e.comp_start = sm.comp_start;
+        e.comp_end = sm.comp_end;
+        e.n_tiles = std::min(sm.n_tiles, MAX_LEAF_TILES);
+        std::memcpy(e.tiles, sm.tiles, static_cast<size_t>(e.n_tiles) * sizeof(int));
+        e.ple_last_ids[0] = sm.ple_last_ids[0];
+        e.ple_last_ids[1] = sm.ple_last_ids[1];
+        e.kv_has_exact_mask = sm.kv_has_exact_mask;
+
+        HF_CUDA_CHECK(cudaMemcpyAsync(dst_gpu, h_st, STATE_GDN_BYTES, cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        return true;
+    }
+    return false;
 }
 
 void PrefixRingCache::capture_boundary(
@@ -431,7 +937,10 @@ void PrefixRingCache::capture_boundary(
     void* gpu_scratch,
     cudaStream_t stream_compute,
     int comp_start,
-    int comp_end
+    int comp_end,
+    bool pin,
+    bool supersede_parent_state,
+    const uint8_t* chunk_exact_blk_mask_512
 ) {
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
     if (prefix_len > kv.max_tokens) return; // Tier-2 cold KV chunks stay outside VRAM ring
@@ -440,42 +949,57 @@ void PrefixRingCache::capture_boundary(
     if (entries_.size() > 4096) {
         for (auto it = entries_.begin(); it != entries_.end(); ) {
             const auto& e = it->second;
-            const bool kv_ok = (e.kv_slot >= 0 && kv_slot_gen_[e.kv_slot] == e.kv_gen);
-            if (!kv_ok) it = entries_.erase(it);
+            if (!kv_slot_live(e) && !state_slot_live(e)) it = entries_.erase(it);
             else ++it;
         }
     }
 
-    // Skip if already present and both slots are still live
+    // Skip if already present and both slots are still live (still honor pin request)
     auto existing = entries_.find(boundary_hash);
     if (existing != entries_.end()) {
         const auto& e = existing->second;
-        if (e.kv_slot >= 0 && kv_slot_gen_[e.kv_slot] == e.kv_gen &&
-            e.state_slot >= 0 && state_slot_gen_[e.state_slot] == e.state_gen) {
+        if (kv_slot_live(e) && state_slot_live(e)) {
+            if (pin) pin_boundary(boundary_hash);
             return;
         }
     }
 
-    const int kv_slot = next_kv_slot_;
-    next_kv_slot_ = (next_kv_slot_ + 1) % num_kv_slots_;
-    const uint64_t kv_gen = ++gen_counter_;
-    kv_slot_gen_[kv_slot] = kv_gen;
+    const int kv_slot = (existing != entries_.end() && kv_slot_live(existing->second))
+        ? existing->second.kv_slot
+        : alloc_kv_slot_locked();
+    const bool reuse_live_kv = (existing != entries_.end() && kv_slot_live(existing->second));
+    const uint64_t kv_gen = reuse_live_kv ? existing->second.kv_gen : ++gen_counter_;
+    if (!reuse_live_kv) {
+        kv_slot_gen_[kv_slot] = kv_gen;
+        kv_slot_owner_[kv_slot] = boundary_hash;
+        kv_slot_epoch_[kv_slot] = ++access_epoch_;
+        kv_slot_hits_[kv_slot] = 0;
+        kv_slot_pinned_[kv_slot] = 0;
+    }
 
-    const int st_slot = next_state_slot_;
-    next_state_slot_ = (next_state_slot_ + 1) % num_state_slots_;
+    const int st_slot = alloc_state_slot_locked(parent_hash, supersede_parent_state);
     const uint64_t st_gen = ++gen_counter_;
     state_slot_gen_[st_slot] = st_gen;
+    state_slot_owner_[st_slot] = boundary_hash;
+    state_slot_epoch_[st_slot] = ++access_epoch_;
+    state_slot_hits_[st_slot] = 0;
+    state_slot_pinned_[st_slot] = 0;
 
-    // Pack the newest 2,048-token QSA KV chunk into contiguous 22.5 MiB GPU staging -> D2H
-    ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
-    uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
-    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
-    prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
-        kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-        stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS);
+    if (!reuse_live_kv) {
+        // Pack the newest 2,048-token QSA KV chunk into contiguous 22.5 MiB GPU staging -> D2H
+        ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
+        uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
+        const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+        prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
+            kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
+            stage, kv.max_tokens, max_blocks, prefix_len - BLOCK_TOKENS);
 
-    uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
-    HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+        uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
+
+        pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);
+        kv_slot_has_exact_mask_[kv_slot] = (chunk_exact_blk_mask_512 != nullptr) ? 1 : 0;
+    }
 
     // Copy 61.56 MiB recurrent state -> HugePage state slot
     uint8_t* h_st = state_pool_base_ + static_cast<size_t>(st_slot) * STATE_TOTAL_BYTES;
@@ -502,6 +1026,8 @@ void PrefixRingCache::capture_boundary(
     e.comp_start = comp_start;
     e.comp_end   = comp_end;
     entries_[boundary_hash] = e;
+
+    if (pin) pin_boundary(boundary_hash);
 }
 
 void PrefixRingCache::capture_kv_only_boundary(
@@ -510,7 +1036,9 @@ void PrefixRingCache::capture_kv_only_boundary(
     int prefix_len,
     const QsaPagedKvCache& kv,
     void* gpu_scratch,
-    cudaStream_t stream_compute
+    cudaStream_t stream_compute,
+    bool pin,
+    const uint8_t* chunk_exact_blk_mask_512
 ) {
     if (!enabled_ || prefix_len < BLOCK_TOKENS || (prefix_len % BLOCK_TOKENS) != 0) return;
     if (prefix_len > kv.max_tokens) return;
@@ -518,15 +1046,19 @@ void PrefixRingCache::capture_kv_only_boundary(
     auto existing = entries_.find(boundary_hash);
     if (existing != entries_.end()) {
         const auto& e = existing->second;
-        if (e.kv_slot >= 0 && kv_slot_gen_[e.kv_slot] == e.kv_gen) {
+        if (kv_slot_live(e)) {
+            if (pin) pin_boundary(boundary_hash);
             return; // KV chunk already live (preserve any existing state_slot too!)
         }
     }
 
-    const int kv_slot = next_kv_slot_;
-    next_kv_slot_ = (next_kv_slot_ + 1) % num_kv_slots_;
+    const int kv_slot = alloc_kv_slot_locked();
     const uint64_t kv_gen = ++gen_counter_;
     kv_slot_gen_[kv_slot] = kv_gen;
+    kv_slot_owner_[kv_slot] = boundary_hash;
+    kv_slot_epoch_[kv_slot] = ++access_epoch_;
+    kv_slot_hits_[kv_slot] = 0;
+    kv_slot_pinned_[kv_slot] = 0;
 
     ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
     uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
@@ -538,6 +1070,9 @@ void PrefixRingCache::capture_kv_only_boundary(
     uint8_t* h_kv = kv_pool_base_ + static_cast<size_t>(kv_slot) * KV_CHUNK_BYTES;
     HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
+
+    pack_exact_mask_512(chunk_exact_blk_mask_512, &kv_slot_exact_mask_[static_cast<size_t>(kv_slot) * 8]);
+    kv_slot_has_exact_mask_[kv_slot] = (chunk_exact_blk_mask_512 != nullptr) ? 1 : 0;
 
     ImprintEntry e{};
     e.hash = boundary_hash;
@@ -551,6 +1086,7 @@ void PrefixRingCache::capture_kv_only_boundary(
         e.comp_start    = existing->second.comp_start;
         e.comp_end      = existing->second.comp_end;
         e.n_tiles       = existing->second.n_tiles;
+        e.kv_has_exact_mask = existing->second.kv_has_exact_mask;
         std::memcpy(e.tiles, existing->second.tiles, sizeof(e.tiles));
         e.ple_last_ids[0] = existing->second.ple_last_ids[0];
         e.ple_last_ids[1] = existing->second.ple_last_ids[1];
@@ -561,6 +1097,8 @@ void PrefixRingCache::capture_kv_only_boundary(
     e.kv_slot = kv_slot;
     e.kv_gen = kv_gen;
     entries_[boundary_hash] = e;
+
+    if (pin) pin_boundary(boundary_hash);
 }
 
 } // namespace hf
