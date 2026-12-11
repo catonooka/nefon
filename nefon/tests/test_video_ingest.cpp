@@ -400,6 +400,21 @@ int main() {
             f = load_image(jpg.p, o);
             check(f.width == 320 && f.height == 224 && f.rgb.size() == 320u * 224u * 3u && f.rgb[2] > 200 && f.rgb[0] < 40,
                   "load_image: JPEG fixture decodes (blue)");
+            {   // --vision-min-pixels: the floor can be raised so that small images get more tokens
+                VideoDecodeOptions up = o;
+                up.min_pixels = 230400;  // 480x480
+                f = load_image(png.p, up);
+                // transformers' own smart_resize(height=48, width=64, factor=32, min_pixels=230400) -> (416, 576)
+                const std::string got = std::to_string(f.width) + "x" + std::to_string(f.height);
+                check(f.width == 576 && f.height == 416,
+                      ("load_image: --vision-min-pixels 230400 upscales 64x48 to 576x416 (smart_resize, as the reference), got " + got).c_str());
+                const auto sr = smart_resize(448, 448, 230400, 589824, 32);
+                check(sr.first == 480 && sr.second == 480,
+                      "smart_resize: 448x448 with min_pixels 230400 -> 480x480 (265 tokens instead of 196)");
+                const auto sr_default = smart_resize(448, 448, 65536, 589824, 32);
+                check(sr_default.first == 448 && sr_default.second == 448,
+                      "smart_resize: 448x448 keeps its size at the default floor (196 tokens)");
+            }
 
             VideoClip clip = decode_video(mp4.p, o);
             check(clip.frames.size() == 16, "decode_video: 16 s clip sampled to 16 frames");

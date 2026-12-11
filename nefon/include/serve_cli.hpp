@@ -216,6 +216,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (n < 1024 || n > 16777216) throw std::invalid_argument("--vision-max-pixels must be in [1024, 16777216]");
             opt.scfg.vision_max_pixels = n;
         }
+        else if (a == "--vision-min-pixels") {
+            long long n = std::stoll(next());
+            if (n < 1024 || n > 16777216) throw std::invalid_argument("--vision-min-pixels must be in [1024, 16777216]");
+            opt.scfg.vision_min_pixels = n;
+        }
         else if (a == "--vision-video-side") {
             int n = std::stoi(next());
             if (n < 128 || n > 4096) throw std::invalid_argument("--vision-video-side must be in [128, 4096]");
@@ -238,6 +243,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
     }
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
+    if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
+        throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
     return opt;
 }
 
@@ -255,11 +262,14 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--think-budget <tok>] [--session-resume]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
-                "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824]\n"
+                "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
                 "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"
                 "       Images are resized with the checkpoint's smart_resize (sides are multiples of\n"
-                "       32, pixel count within [65536, --vision-max-pixels]); larger budgets read\n"
+                "       32, pixel count within [--vision-min-pixels, --vision-max-pixels]); larger budgets read\n"
                 "       smaller text but the CPU vision tower's cost grows with the pixel count.\n"
+                "       Small images are scaled up to --vision-min-pixels (the checkpoint's floor, 256x256):\n"
+                "       raise it (e.g. 230400 = 480x480, so a 448x448 scan gets 265 tokens instead of 196) when\n"
+                "       small sharp text must be read; the tower's cost grows with the pixel count.\n"
                 "       Videos are sampled at --vision-video-fps (0 = spread 16 frames over the clip),\n"
                 "       at most 16 frames per clip; the vision tower cost grows with the frame count.\n");
 }

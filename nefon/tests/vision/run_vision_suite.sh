@@ -2,7 +2,8 @@
 # Full vision verification of one nefon-serve build:
 #   1. ctest: the vision / multimodal unit tests of the build tree
 #   2. E2E suite in three modes, each against a freshly started server:
-#        secure (default policy) | optin (--vision-allow-http --vision-allow-local-files)
+#        secure (default policy) | optin (--vision-allow-http --vision-allow-local-files
+#        --vision-min-pixels 230400)
 #        | novision (--no-vision)
 #   3. prefill / decode / vision latency benchmark
 #   4. a markdown summary of all of it
@@ -114,7 +115,7 @@ if [ "$SKIP_E2E" = 0 ]; then
   for mode in $MODES; do
     case "$mode" in
       secure) MODE_FLAGS="";;
-      optin) MODE_FLAGS="--vision-allow-http --vision-allow-local-files";;
+      optin) MODE_FLAGS="--vision-allow-http --vision-allow-local-files --vision-min-pixels 230400";;
       novision) MODE_FLAGS="--no-vision";;
       *) say "unknown mode $mode"; FAIL=1; continue;;
     esac
@@ -123,7 +124,7 @@ if [ "$SKIP_E2E" = 0 ]; then
     line ""
     if serve "$OUT/server-$mode.log" $MODE_FLAGS; then
       H=$(health)
-      line "server: \`$(echo "$H" | python3 -c 'import sys,json; h=json.load(sys.stdin); print({k:h.get(k) for k in ("version","vision_enabled","vision_max_pixels","vision_video_side","vision_allow_http","vision_allow_local_files")})')\`"
+      line "server: \`$(echo "$H" | python3 -c 'import sys,json; h=json.load(sys.stdin); print({k:h.get(k) for k in ("version","vision_enabled","vision_max_pixels","vision_min_pixels","vision_video_side","vision_allow_http","vision_allow_local_files")})')\`"
       line ""
       python3 "$HERE/test_vision_e2e.py" --base-url "http://127.0.0.1:$PORT" --mode "$mode" \
           --media-dir "$OUT/media" --out "$OUT/e2e-$mode.json" --report-md "$OUT/e2e-$mode.md" \

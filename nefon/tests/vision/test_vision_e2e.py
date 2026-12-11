@@ -302,11 +302,17 @@ def rotated_text_image(path):
     im.rotate(90, expand=False).save(path)
 
 
-def video_blink(path, seconds=3, fps=30):
-    """A white ball on black that is visible three times, half a second each."""
+def video_blink(path, seconds=3, fps=30, on_s=0.5):
+    """A white ball on black that appears three times, `on_s` seconds each (off as long).
+
+    At the default 2 frames per second sample rate a 0.5 s blink leaves exactly one frame
+    per blink (the count is then a sampling limit of the model, see the soft probe), while
+    a 1 s blink leaves two per blink and is counted correctly."""
     def gen():
+        period = max(2, int(round(2 * on_s * fps)))
+        on_frames = max(1, int(round(on_s * fps)))
         for i in range(seconds * fps):
-            on = (i // (fps // 2)) % 2 == 0
+            on = (i % period) < on_frames
             im = Image.new("RGB", (448, 448), (0, 0, 0))
             if on:
                 ImageDraw.Draw(im).ellipse((184, 184, 264, 264), fill=(255, 255, 255))
@@ -423,6 +429,7 @@ def make_media(d):
         "thin_ok": os.path.join(d, "thin_20x3000.png"),
         "thin_bad": os.path.join(d, "thin_10x3000.png"),
         "v_blink": os.path.join(d, "blink3.mp4"),
+        "v_blink_slow": os.path.join(d, "blink3_1s.mp4"),
         "v_up": os.path.join(d, "ball_up.mp4"),
         "v_reverse": os.path.join(d, "reverse_switch.mp4"),
         "v_two": os.path.join(d, "two_objects.mp4"),
@@ -485,6 +492,7 @@ def make_media(d):
     if not os.path.exists(m["shapes_jpeg_hi"]):
         Image.open(m["text_wide"]).save(m["shapes_jpeg_hi"], "JPEG", quality=85)
     once(m["v_blink"], video_blink)
+    once(m["v_blink_slow"], video_blink, seconds=6, on_s=1.0)
     once(m["v_up"], video_ball_up)
     once(m["v_reverse"], video_reverse_switch)
     once(m["v_two"], video_two_objects)
@@ -668,9 +676,21 @@ def t_openai_image_sync(ctx):
         img_part(data_url(ctx.m["text"]))]}])
     txt, _, _ = ctx.text_of(j)
     n = norm(txt)
-    # 448x448 = 196 tokens (32 px per token): a limitation of the pixel budget, not a regression gate.
+    # 448x448 = 196 tokens (32 px per token). The model misreads sharp synthetic text at that
+    # density -- the same pixels mildly blurred, or the same text at 265 tokens, are read
+    # correctly -- so this is a known limitation, not a regression gate. Operators who need
+    # small text raise --vision-min-pixels; that path is checked below when it is active.
     record("openai_image_sync_ocr_448px", code == 200 and "nefon" in n and "2741" in n,
            f"http={code} {dt:.1f}s resp={txt[:200]!r}", soft=True)
+    min_pixels = int(ctx.s.get(ctx.base + "/health", timeout=10).json().get("vision_min_pixels") or 65536)
+    if min_pixels > 65536:
+        code, j, dt = ctx.chat([{"role": "user", "content": [
+            {"type": "text", "text": "What exact text is written in the image? Reply with only the text."},
+            img_part(data_url(ctx.m["text"]))]}])
+        txt, _, _ = ctx.text_of(j)
+        n = norm(txt)
+        record("openai_image_sync_ocr_448px_min_pixels", code == 200 and "nefon" in n and "2741" in n,
+               f"vision_min_pixels={min_pixels} http={code} {dt:.1f}s usage={j.get('usage')} resp={txt[:200]!r}")
     code, j, dt = ctx.chat([{"role": "user", "content": [
         {"type": "text", "text": "How many stars are in the image and what color are they? One short sentence."},
         img_part(data_url(ctx.m["stars"]))]}])
@@ -1134,6 +1154,10 @@ def t_image_errors(ctx):
 
 def t_video_more(ctx):
     m = ctx.m
+    # 1 s on / 1 s off: every blink covers two of the sampled frames, so it can be counted.
+    code, n = ask_video(ctx, m["v_blink_slow"], "How many times does the white ball appear in the video? Reply with just the number.")
+    record("video_count_three_blinks_1s", code == 200 and has_num(3, n), f"http={code} resp={n[:120]!r}")
+    # 0.5 s blinks at 2 fps leave one frame per blink: a sampling limit, reported but not a gate.
     code, n = ask_video(ctx, m["v_blink"], "How many times does the white ball appear in the video? Reply with just the number.")
     record("video_count_three_blinks", code == 200 and has_num(3, n), f"http={code} resp={n[:120]!r}", soft=True)
     code, n = ask_video(ctx, m["v_up"], "In which direction does the white ball move: up or down? Answer with one word.")

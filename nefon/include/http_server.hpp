@@ -31,6 +31,7 @@ struct ServerConfig {
     bool vision_allow_http = false;        // --vision-allow-http: ffmpeg fetches http(s) URLs (SSRF risk)
     bool vision_allow_local_files = false; // --vision-allow-local-files: ffmpeg opens host paths
     int64_t vision_max_pixels = 589824;     // --vision-max-pixels: image budget (Qwen-VL smart_resize), ~576 tokens
+    int64_t vision_min_pixels = 65536;      // --vision-min-pixels: floor for small images (256x256); raise it for small text
     int vision_video_side = 448;            // --vision-video-side: longest side for video frames
     double vision_video_fps = 2.0;          // --vision-video-fps: frame sampling rate (0 = spread the cap)
     // Cap on <think> tokens per request, so a turn still ends in an answer or tool call:

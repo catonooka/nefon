@@ -293,6 +293,7 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
 
     VideoDecodeOptions dopts; // defaults: 16 frames, 60 s decode timeout
     dopts.max_pixels = cfg_.vision_max_pixels;
+    dopts.min_pixels = cfg_.vision_min_pixels;
     dopts.video_target_side = cfg_.vision_video_side;
     dopts.sample_fps = cfg_.vision_video_fps;
     dopts.sources.allow_http = cfg_.vision_allow_http;
@@ -554,6 +555,7 @@ void OpenAiHttpServer::run() {
             {"vision_enabled", vision_ && vision_->loaded()},
             {"vision_max_attachments", cfg_.vision_max_attachments},
             {"vision_max_pixels", cfg_.vision_max_pixels},
+            {"vision_min_pixels", cfg_.vision_min_pixels},
             {"vision_video_side", cfg_.vision_video_side},
             {"vision_video_fps", cfg_.vision_video_fps},
             {"vision_allow_http", cfg_.vision_allow_http},

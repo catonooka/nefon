@@ -52,8 +52,15 @@ python3 nefon/tests/vision/test_vision_e2e.py --base-url http://127.0.0.1:8370 -
 Videos are sampled at 2 fps (`--vision-video-fps`), at most 16 frames per clip; the vision
 tower's cost grows with the frame count, so a 1 s clip costs 2 frames and a 30 s clip 16.
 
-Checks marked `soft` are known-limitation probes (for example OCR of a 448x448 image under
-the default pixel budget): they are reported, never counted as failures.
+Checks marked `soft` are known-limitation probes: they are reported, never counted as
+failures. The ones in this suite, with the evidence behind them:
+
+| probe | what happens | why | what to do |
+|---|---|---|---|
+| `openai_image_sync_ocr_448px` | a 448x448 page of sharp text (196 tokens) is misread | the model, not the pipeline: the same pixels mildly blurred, or the same text at 265 tokens, are read correctly | start with `--vision-min-pixels 230400` (480x480 floor); that path is checked by `openai_image_sync_ocr_448px_min_pixels` in the `optin` run |
+| `ocr_rotated_90deg` | text rotated by 90 degrees is not read | the model | crop / rotate client-side |
+| `scene_table_cell_row2_col1_is_33` | which cell of a small table a number sits in is answered unreliably | the model at 196 tokens | larger budget: reliable at 1024x576 |
+| `video_count_three_blinks` | 0.5 s blinks are not counted | sampling: one frame per blink at 2 fps; 1 s blinks are counted (`video_count_three_blinks_1s`, a hard check) | raise `--vision-video-fps` for fast events |
 
 ### Unit tests (ctest)
 
