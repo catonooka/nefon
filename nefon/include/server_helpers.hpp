@@ -384,8 +384,10 @@ inline void convert_anthropic_to_openai(
                 if (!tcalls.empty())    omsg["tool_calls"] = tcalls;
                 out_messages.push_back(std::move(omsg));
             } else {
-                // User message: may contain tool_result blocks and/or text blocks
+                // User message: may contain tool_result blocks, visual blocks, and/or text blocks
                 std::string user_text;
+                nlohmann::json user_parts = nlohmann::json::array();
+                bool has_visual_block = false;
                 bool emitted_tool = false;
                 for (const auto& blk : content) {
                     if (!blk.is_object()) continue;
@@ -418,11 +420,19 @@ inline void convert_anthropic_to_openai(
                         });
                         emitted_tool = true;
                     } else if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
+                        const std::string t = blk["text"].get<std::string>();
                         if (!user_text.empty()) user_text += "\n";
-                        user_text += blk["text"].get<std::string>();
+                        user_text += t;
+                        user_parts.push_back({{"type", "text"}, {"text", t}});
+                    } else if (btype == "image" || btype == "image_url" ||
+                               btype == "video" || btype == "video_url") {
+                        has_visual_block = true;
+                        user_parts.push_back(blk);
                     }
                 }
-                if (!user_text.empty() || !emitted_tool) {
+                if (has_visual_block) {
+                    out_messages.push_back({{"role", "user"}, {"content", std::move(user_parts)}});
+                } else if (!user_text.empty() || !emitted_tool) {
                     out_messages.push_back({{"role", "user"}, {"content", user_text}});
                 }
             }

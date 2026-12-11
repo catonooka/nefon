@@ -208,6 +208,20 @@ struct ToolChoiceForce {
     }
 };
 
+struct VisualOverrideGuard {
+    HyperFoldEngine& eng;
+    bool active = false;
+    explicit VisualOverrideGuard(HyperFoldEngine& e) : eng(e) {}
+    void arm() { active = true; }
+    void clear() {
+        if (active) {
+            eng.clear_visual_embedding_override();
+            active = false;
+        }
+    }
+    ~VisualOverrideGuard() { clear(); }
+};
+
 } // namespace
 
 OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
@@ -237,7 +251,7 @@ OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
 bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
                                        nlohmann::json& out_messages,
                                        std::vector<float>& out_rows) const {
-    if (!messages.is_array()) return false;
+    if (!messages.is_array() || !vision_ || !vision_->loaded()) return false;
 
     // Resolve a visual block's fetchable source (mirrors extract_visual_attachments).
     auto resolve_source = [](const nlohmann::json& part, VisualKind kind) -> std::string {
@@ -283,6 +297,11 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
         for (auto& part : content) {
             if (!part.is_object()) continue;
             const std::string t = part.value("type", "");
+            if (t == "nefon_visual_placeholder") {
+                // Sanitize any client-supplied internal marker back to plain text.
+                part["type"] = "text";
+                continue;
+            }
             VisualKind kind;
             if (t == "image" || t == "image_url") kind = VisualKind::Image;
             else if (t == "video" || t == "video_url") kind = VisualKind::Video;
@@ -317,8 +336,10 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
             }
             out_rows.insert(out_rows.end(), rows.begin(), rows.end());
 
-            // Replace the block with a text block holding the full placeholder.
-            part = {{"type", "text"}, {"text", build_visual_placeholder(att, plan)}};
+            // Replace the block with an explicit visual placeholder marker so
+            // the chat encoder tokenizes ONLY vision control tokens as special
+            // while keeping adjacent user text safe (allow_special=false).
+            part = {{"type", "nefon_visual_placeholder"}, {"text", build_visual_placeholder(att, plan)}};
         }
     }
     return any;
@@ -326,6 +347,9 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
 
 void OpenAiHttpServer::apply_visual_override(const std::vector<int64_t>& prompt_ids,
                                              const std::vector<float>& visual_rows) const {
+    if (!vision_ || !vision_->loaded()) {
+        throw std::runtime_error("apply_visual_override called without loaded vision tower");
+    }
     const int64_t image_pad = tok_.special_token_id("<|image_pad|>");
     const int64_t video_pad = tok_.special_token_id("<|video_pad|>");
     const size_t H = vision_->config().out_hidden_size;
@@ -464,8 +488,12 @@ void OpenAiHttpServer::run() {
                 if (engine_.has_photon() && dsa_e && std::atoi(dsa_e) != 0) {
                     f.push_back("photon_dsa_v2");
                 }
+                if (vision_ && vision_->loaded()) {
+                    f.push_back("vision_tower");
+                }
                 return f;
             }()},
+            {"vision_enabled", vision_ && vision_->loaded()},
             {"think_budget", cfg_.think_budget},
             {"model_id", cfg_.model_id},
             {"busy", busy_.load()},
@@ -646,7 +674,11 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
-                if (has_visuals && !visual_rows.empty()) apply_visual_override(prompt_ids, visual_rows);
+                VisualOverrideGuard vguard(engine_);
+                if (has_visuals && !visual_rows.empty()) {
+                    apply_visual_override(prompt_ids, visual_rows);
+                    vguard.arm();
+                }
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16);
@@ -655,7 +687,7 @@ void OpenAiHttpServer::run() {
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
                     /*use_prefix_cache=*/!has_visuals,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
-                if (has_visuals) engine_.clear_visual_embedding_override();
+                vguard.clear();
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
@@ -870,16 +902,21 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
-                if (has_visuals_stream && !sp_visual_rows->empty()) apply_visual_override(pids, *sp_visual_rows);
-                CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
-                GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
-                                 static_cast<int>(pids.size()) + max_tokens + 16);
-                const int restored = engine_.prefill_with_prefix_cache(
-                    pids.data(), static_cast<int>(pids.size()),
-                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
-                    /*use_prefix_cache=*/!has_visuals_stream,
-                    static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
-                if (has_visuals_stream) engine_.clear_visual_embedding_override();
+                    VisualOverrideGuard vguard(engine_);
+                    if (has_visuals_stream && !sp_visual_rows->empty()) {
+                        apply_visual_override(pids, *sp_visual_rows);
+                        vguard.arm();
+                    }
+                    CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
+                    GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
+                                     static_cast<int>(pids.size()) + max_tokens + 16);
+                    const int restored = engine_.prefill_with_prefix_cache(
+                        pids.data(), static_cast<int>(pids.size()),
+                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
+                        /*use_prefix_cache=*/!has_visuals_stream,
+                        static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
+                    vguard.clear();
+                    t_prefill = std::chrono::steady_clock::now();
                     int out_tokens = 0;
 
                     // Initial role delta
@@ -1234,7 +1271,11 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
-                if (has_visuals && !visual_rows.empty()) apply_visual_override(prompt_ids, visual_rows);
+                VisualOverrideGuard vguard(engine_);
+                if (has_visuals && !visual_rows.empty()) {
+                    apply_visual_override(prompt_ids, visual_rows);
+                    vguard.arm();
+                }
                 CancelScope cancel(engine_, [&req] { return req.is_connection_closed(); });
                 GuestScope guest(engine_, prompt_ids.data(), static_cast<int>(prompt_ids.size()),
                                  static_cast<int>(prompt_ids.size()) + max_tokens + 16);
@@ -1243,9 +1284,9 @@ void OpenAiHttpServer::run() {
                     /*compute_logits=*/true, /*save_imprints=*/!has_visuals,
                     /*use_prefix_cache=*/!has_visuals,
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())));
-                if (has_visuals) engine_.clear_visual_embedding_override();
+                vguard.clear();
 
-                auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
@@ -1425,23 +1466,10 @@ void OpenAiHttpServer::run() {
                     const auto& tdefs = *sp_tools;
                     const auto& stop_list = *sp_stops;
 
-                    // (tc_parser already declared above)
-                    // Multimodal: extract visual attachments and get ViT embedding rows.
-                    nlohmann::json render_msgs = body["messages"];
-                    std::vector<float> visual_rows;
-                    bool has_visuals = false;
-                    try {
-                        has_visuals = prepare_visuals(render_msgs, render_msgs, visual_rows);
-                    } catch (const std::exception& e) {
-                        std::fprintf(stderr, "[Vision] prepare_visuals failed, falling back to text-only: %s\n", e.what());
-                        has_visuals = false;
-                        visual_rows.clear();
-                    }
-                    auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, max_tokens, tok_);
+                    auto think = ThinkBudget::make(start_in_think, anthropic_think_budget, max_tokens, tok_);
                     auto force_tool = ToolChoiceForce::make(start_in_think, *sp_forced_ids, tok_);
                     ThinkSplit splitter(start_in_think);
                     Utf8StreamDecoder utf8;
-                    std::string finish_reason = "length";
                     std::string stop_reason = "max_tokens";
                     int out_tokens = 0;
                     StreamingStopWindow stop_win(stop_list);
@@ -1476,16 +1504,20 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
-                if (has_visuals_stream && !sp_visual_rows->empty()) apply_visual_override(pids, *sp_visual_rows);
-                CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
-                GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
-                                 static_cast<int>(pids.size()) + max_tokens + 16);
-                const int restored = engine_.prefill_with_prefix_cache(
-                    pids.data(), static_cast<int>(pids.size()),
-                    /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
-                    /*use_prefix_cache=*/!has_visuals_stream,
-                    static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
-                if (has_visuals_stream) engine_.clear_visual_embedding_override();
+                    VisualOverrideGuard vguard(engine_);
+                    if (has_visuals_stream && !sp_visual_rows->empty()) {
+                        apply_visual_override(pids, *sp_visual_rows);
+                        vguard.arm();
+                    }
+                    CancelScope cancel(engine_, [&sink] { return !sink.is_writable(); });
+                    GuestScope guest(engine_, pids.data(), static_cast<int>(pids.size()),
+                                     static_cast<int>(pids.size()) + max_tokens + 16);
+                    const int restored = engine_.prefill_with_prefix_cache(
+                        pids.data(), static_cast<int>(pids.size()),
+                        /*compute_logits=*/true, /*save_imprints=*/!has_visuals_stream,
+                        /*use_prefix_cache=*/!has_visuals_stream,
+                        static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())));
+                    vguard.clear();
                     auto t_prefill = std::chrono::steady_clock::now();
 
                     const size_t uncached_in = (pids.size() > static_cast<size_t>(restored))
@@ -1589,6 +1621,9 @@ void OpenAiHttpServer::run() {
                         queue_ev("content_block_stop", {{"type", "content_block_stop"}, {"index", tidx}});
                     };
 
+                    if (prefill_forced_tool) {
+                        tc_parser.feed(forced_tool_text, emit_text_delta, emit_tool_block);
+                    }
 
                     SamplingParams sp{};
                     sp.temperature = temperature;
