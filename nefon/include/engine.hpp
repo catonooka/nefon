@@ -45,6 +45,20 @@ public:
     // Reset KV cache + recurrent GDN/PLE states for a fresh conversation
     void reset_state();
 
+    // --- Multimodal (visual) support ----------------------------------------
+    // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE], e.g.
+    // from VisionTower::embed) for the <|image_pad|>/<|video_pad|> tokens of a
+    // multimodal request. The override replaces the embed_tokens table lookup
+    // during the next embedding gather. Because prefill runs in chunks, pads are
+    // matched by TOKEN ID (not absolute position) and rows are consumed in order
+    // via a cursor that persists across chunks. `image_pad_id`/`video_pad_id`
+    // identify the pad tokens. Clear with clear_visual_embedding_override() once
+    // the request is done.
+    void set_visual_embedding_override(int64_t image_pad_id,
+                                       int64_t video_pad_id,
+                                       std::vector<float> rows);
+    void clear_visual_embedding_override();
+
     // Exact forward pass for `tokens` (length M >= 1), updating committed state/KV.
     // Computes full 248,320-vocab FP32 logits for the LAST token.
     // Returns pointer to GPU FP32 logits buffer `[1, 248320]` (valid until next forward call).
@@ -64,11 +78,16 @@ public:
     // `pinned_prefix` tokens (system + tools) are always prefilled at exact 1x and checkpointed, so PHOTON
     // compression never blurs tool schemas. Post-L2 PHOTON routing applies to the remaining suffix when
     // >= photon_threshold. Returns the number of prompt tokens reused (not prefilled).
+    //
+    // `use_prefix_cache=false` skips the ring lookup/restore (exact cold prefill) —
+    // use it for multimodal requests, where identical token IDs can carry different
+    // visual embeddings and a restored prefix would hold stale visual KV.
     int prefill_with_prefix_cache(
         const int64_t* tokens,
         int M,
         bool compute_logits = true,
         bool save_imprints = true,
+        bool use_prefix_cache = true,
         int pinned_prefix = 0
     );
 

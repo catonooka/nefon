@@ -17,6 +17,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
+find_package(OpenMP REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PCRE2 REQUIRED libpcre2-8)
 
@@ -73,6 +74,8 @@ set(NEFON_HOST_SOURCES
     csrc/runtime/safetensors_loader.cpp
     csrc/tokenizer/qwen4_tokenizer.cpp
     csrc/tokenizer/qwen4_chat_encoder.cpp
+      csrc/multimodal/video_ingest.cpp
+      csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
 )
 
@@ -107,6 +110,7 @@ if(NEFON_USE_HIP)
         roc::hipblas
         ${PCRE2_LIBRARIES}
         Threads::Threads
+      OpenMP::OpenMP_CXX
     )
 else()
     target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
@@ -116,6 +120,7 @@ else()
         CUDA::cublas
         ${PCRE2_LIBRARIES}
         Threads::Threads
+      OpenMP::OpenMP_CXX
     )
 endif()
 
@@ -147,10 +152,19 @@ if(BUILD_TESTING)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
 
-    # HTTP server helper contracts (CPU).
-    add_executable(test_server_helpers tests/test_server_helpers.cpp)
-    target_link_libraries(test_server_helpers PRIVATE nefon_core)
-    add_test(NAME server_helpers COMMAND test_server_helpers)
+      # Video/image ingestion: base64, data URIs, token planning, placeholders (CPU).
+      add_executable(test_video_ingest tests/test_video_ingest.cpp)
+      target_link_libraries(test_video_ingest PRIVATE nefon_core)
+      add_test(NAME video_ingest COMMAND test_video_ingest)
+  
+      add_executable(test_vision_tower_weights tests/test_vision_tower_weights.cpp)
+      target_link_libraries(test_vision_tower_weights PRIVATE nefon_core)
+      add_test(NAME vision_tower_weights COMMAND test_vision_tower_weights)
+  
+      # HTTP server helper contracts (CPU).
+      add_executable(test_server_helpers tests/test_server_helpers.cpp)
+      target_link_libraries(test_server_helpers PRIVATE nefon_core)
+      add_test(NAME server_helpers COMMAND test_server_helpers)
 
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)

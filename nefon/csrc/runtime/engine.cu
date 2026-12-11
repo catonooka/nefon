@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "photon_prefix_layout.hpp"
+#include "prefix_ring_cache.cuh"
 #include "session_policy.hpp"
 #if defined(NEFON_USE_HIP)
 #include "hip_uma_guard.hpp"
@@ -1538,6 +1539,16 @@ void HyperFoldEngine::reset_state() {
     ple_dma_in_flight_ = false;
 }
 
+void HyperFoldEngine::set_visual_embedding_override(int64_t image_pad_id,
+                                                    int64_t video_pad_id,
+                                                    std::vector<float> rows) {
+    host_dma_.set_visual_embedding_override(image_pad_id, video_pad_id, std::move(rows));
+}
+
+void HyperFoldEngine::clear_visual_embedding_override() {
+    host_dma_.clear_visual_embedding_override();
+}
+
 void HyperFoldEngine::append_recent_tokens(const int64_t* toks, int n) {
     if (toks == nullptr || n <= 0) return;
     constexpr size_t MAX_KEEP = 65536;
@@ -1936,6 +1947,7 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
     kv_.seq_len += M;
     state_.ple_last_ids[0] = hist[M];
     state_.ple_last_ids[1] = hist[M + 1];
+    append_recent_tokens(tokens, M);
 }
 
 void HyperFoldEngine::save_checkpoint(RecurrentCheckpoint& c, int len) {
@@ -2165,25 +2177,27 @@ void HyperFoldEngine::remember_session_refinement(bool resumed) {
 }
 
 bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
-    constexpr int B = PrefixRingCache::BLOCK_TOKENS;
-    if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || !cfg_.session_resume || session_prompt_.empty() ||
-        ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
+      constexpr int GUEST_MAX_TOKENS = 8192; // <= 4 KV chunks = ~90 MiB of host RAM
+      constexpr int B = PrefixRingCache::BLOCK_TOKENS;
+      if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || !cfg_.session_resume || session_prompt_.empty() ||
+          ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
+      if (footprint > GUEST_MAX_TOKENS || M >= cfg_.photon_threshold) return false;
 
-    const int sess_len = static_cast<int>(session_prompt_.size());
-    const int n = std::min<int>(M, sess_len);
-    const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
-                                     session_prompt_.begin());
-    if (lcp >= ckpt_sys_.len) {
-        consecutive_guests_ = 0;
-        return false; // same agent: this request continues the session
-    }
+      const int sess_len = static_cast<int>(session_prompt_.size());
+      const int n = std::min<int>(M, sess_len);
+      const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
+                                       session_prompt_.begin());
+      if (lcp >= ckpt_sys_.len) {
+          consecutive_guests_ = 0;
+          return false; // same agent: this request continues the session
+      }
 
-    if (!should_run_as_guest(sess_len, M, footprint, cfg_.photon_threshold, consecutive_guests_)) {
-        consecutive_guests_ = 0;
-        return false; // incoming request takes over the session slot
-    }
+      if (!should_run_as_guest(sess_len, M, footprint, cfg_.photon_threshold, consecutive_guests_)) {
+          consecutive_guests_ = 0;
+          return false; // incoming request takes over the session slot
+      }
 
-    const int protect = std::min(footprint, sess_len);
+      const int protect = std::min(footprint, static_cast<int>(session_prompt_.size()));
     const int chunks = (protect + B - 1) / B;
     if (chunks * B > kv_.max_tokens) return false;
 
@@ -2246,6 +2260,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     int M,
     bool compute_logits,
     bool save_imprints,
+    bool use_prefix_cache,
     int pinned_prefix
 ) {
     if (!initialized_ || M <= 0) return 0;
@@ -2271,19 +2286,21 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     int restored = 0;
     Hash128 cur_hash{};
     PrefixRingCache::LeafInfo leaf{};
-    if (use_ring) {
+    if (use_prefix_cache && use_ring) {
         reset_state();
-        // The leaf's compressed middle needs the front anchor for its span refreshes,
-        // and resolving it has to precede the restore (see resolve_photon_anchor).
-        if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
-            leaf.comp_end > leaf.comp_start) {
-            resolve_photon_anchor(tokens, leaf.comp_start);
-        }
-        restored = prefix_ring_.restore_prefix(
-            hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
-        if (restored > 0) {
-            cur_hash = hit_hash;
-            append_recent_tokens(tokens, restored);
+        if (ring_len > 0) {
+            // The leaf's compressed middle needs the front anchor for its span refreshes,
+            // and resolving it has to precede the restore (see resolve_photon_anchor).
+            if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
+                leaf.comp_end > leaf.comp_start) {
+                resolve_photon_anchor(tokens, leaf.comp_start);
+            }
+            restored = prefix_ring_.restore_prefix(
+                hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
+            if (restored > 0) {
+                cur_hash = hit_hash;
+                append_recent_tokens(tokens, restored);
+            }
         }
     } else if (resume_len > 0) {
         restored = resume_session(tokens, M);
@@ -2481,11 +2498,20 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     if (resumable) {
         remember_session_refinement(resumed);
         session_prompt_.assign(tokens, tokens + M);
-        // Save end-of-prompt recurrent checkpoint for both exact and PHOTON sessions.
-        // For PHOTON sessions, resume_session() re-arms LazyPHOTON over the live KV (preserving
-        // every previously exacted span with 0 DMA and 0 span replay) and exact_range() runs
-        // probe_refresh_for_question() on the new turn's suffix before decoding.
-        save_checkpoint(ckpt_last_, M);
+          // The end of a prompt that left a compressed middle behind is not a safe point to
+          // resume from. The live KV is the cold prefill's compressed middle plus whatever
+          // the decode-time bursts got to, and a short follow-up gives LazyPHOTON too few
+          // queries to find what the new question needs: at 134K tokens the agent test's
+          // last turn kept missing all three passkeys. Only the pinned exact prefix stays a
+          // resume point for such a session; a longer one comes from the ring, whose restore
+          // replays the cold span refresh, or from a PHOTON run over the rest.
+          // Save end-of-prompt recurrent checkpoint for both exact and PHOTON sessions.
+          // For PHOTON sessions, resume_session() re-arms LazyPHOTON over the live KV (preserving
+          // every previously exacted span with 0 DMA and 0 span replay) and exact_range() runs
+          // probe_refresh_for_question() on the new turn's suffix before decoding.
+          if (sess_comp_end_ == sess_comp_start_) {
+              save_checkpoint(ckpt_last_, M);
+          }
     }
     return restored;
 }

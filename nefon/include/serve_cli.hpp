@@ -198,6 +198,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.scfg.default_max_tokens = dmt;
             if (opt.scfg.cap_max_tokens < dmt) opt.scfg.cap_max_tokens = dmt;
         }
+        else if (a == "--cap-max-tokens") {
+            int cap = std::stoi(next());
+            if (cap < 1) throw std::invalid_argument("--cap-max-tokens must be >= 1");
+            opt.scfg.cap_max_tokens = cap;
+        }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
         else if (a == "--help" || a == "-h") {

@@ -25,15 +25,33 @@ static std::string strip_ws(std::string s) {
     return rstrip_ws(lstrip_ws(std::move(s)));
 }
 
+// Convert a message content value (string OR array of blocks) to plain text.
+// Array blocks: text parts contribute their text; image/video/audio parts
+// contribute a vision/audio placeholder scaffold (the server expands the pad
+// count once the visual is decoded — mirrors encoding_qwen4.py _render_content).
 static std::string json_to_text(const nlohmann::json& v) {
     if (v.is_null()) return "";
     if (v.is_string()) return v.get<std::string>();
     if (v.is_array()) {
         std::string acc;
+        auto add = [&](const std::string& s) {
+            if (!acc.empty() && acc.back() != '\n') acc += "\n";
+            acc += s;
+        };
         for (const auto& part : v) {
-            if (part.is_string()) acc += part.get<std::string>();
-            else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
-                acc += part["text"].get<std::string>();
+            if (part.is_string()) {
+                add(part.get<std::string>());
+            } else if (part.is_object()) {
+                const std::string t = part.value("type", "");
+                if (t == "text" && part.contains("text") && part["text"].is_string()) {
+                    add(part["text"].get<std::string>());
+                } else if (t == "image" || t == "image_url") {
+                    add("<|vision_start|><|image_pad|><|vision_end|>");
+                } else if (t == "video" || t == "video_url") {
+                    add("<|vision_start|><|video_pad|><|vision_end|>");
+                } else if (t == "audio" || t == "audio_url") {
+                    add("<|audio_start|><|audio_pad|><|audio_end|>");
+                }
             }
         }
         return acc;
@@ -215,7 +233,10 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
             sp("<|im_end|>\n");
         } else if (role == "user") {
             sp("<|im_start|>user\n");
-            dt(content);
+            // allow_special=true so vision/audio placeholders (<|vision_start|>,
+            // <|image_pad|>, <|video_pad|>, ...) in multimodal content become
+            // single special tokens. Ordinary text tokenizes identically.
+            sp(content);
             sp("<|im_end|>\n");
         } else if (role == "tool") {
             sp("<|im_start|>tool\n");
