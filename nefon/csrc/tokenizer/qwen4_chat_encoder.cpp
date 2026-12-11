@@ -26,31 +26,29 @@ static std::string strip_ws(std::string s) {
 }
 
 // Convert a message content value (string OR array of blocks) to plain text.
-// Array blocks: text parts contribute their text; image/video/audio parts
-// contribute a vision/audio placeholder scaffold (the server expands the pad
-// count once the visual is decoded — mirrors encoding_qwen4.py _render_content).
+// Array blocks: parts are concatenated in order with no separator, exactly as
+// v0.2.5 rendered text-only arrays, so text-only prompts stay token-identical
+// (prefix-ring / session-resume hits, golden tests). image/video/audio parts
+// contribute a one-pad placeholder scaffold; the server replaces a visual
+// block with a {type: nefon_visual_placeholder} part carrying the real pad
+// count once the media is decoded.
 static std::string json_to_text(const nlohmann::json& v) {
     if (v.is_null()) return "";
     if (v.is_string()) return v.get<std::string>();
     if (v.is_array()) {
         std::string acc;
-        auto add = [&](const std::string& s) {
-            if (!acc.empty() && acc.back() != '\n') acc += "\n";
-            acc += s;
-        };
         for (const auto& part : v) {
-            if (part.is_string()) {
-                add(part.get<std::string>());
+            if (part.is_string()) acc += part.get<std::string>();
+            else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
+                acc += part["text"].get<std::string>();
             } else if (part.is_object()) {
                 const std::string t = part.value("type", "");
-                if (t == "text" && part.contains("text") && part["text"].is_string()) {
-                    add(part["text"].get<std::string>());
-                } else if (t == "image" || t == "image_url") {
-                    add("<|vision_start|><|image_pad|><|vision_end|>");
+                if (t == "image" || t == "image_url") {
+                    acc += "<|vision_start|><|image_pad|><|vision_end|>";
                 } else if (t == "video" || t == "video_url") {
-                    add("<|vision_start|><|video_pad|><|vision_end|>");
+                    acc += "<|vision_start|><|video_pad|><|vision_end|>";
                 } else if (t == "audio" || t == "audio_url") {
-                    add("<|audio_start|><|audio_pad|><|audio_end|>");
+                    acc += "<|audio_start|><|audio_pad|><|audio_end|>";
                 }
             }
         }
@@ -268,42 +266,44 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
         } else if (role == "user") {
             sp("<|im_start|>user\n");
             if (m.contains("content") && m["content"].is_array()) {
-                bool need_nl = false;
+                // Consecutive ordinary text parts share ONE segment: BPE is not
+                // compositional across segment boundaries, so emitting each part on
+                // its own would change the tokens of a text-only prompt. With this,
+                // a text-only array renders token-identically to v0.2.5 and to the
+                // same text as a plain string.
+                std::string text;
+                auto flush = [&]() {
+                    if (!text.empty()) {
+                        dt(text);
+                        text.clear();
+                    }
+                };
                 for (const auto& part : m["content"]) {
-                    auto emit_sep = [&]() {
-                        if (need_nl) dt("\n");
-                        need_nl = true;
-                    };
                     if (part.is_string()) {
-                        const std::string s = part.get<std::string>();
-                        emit_sep();
-                        dt(s);
-                        if (!s.empty() && s.back() == '\n') need_nl = false;
+                        text += part.get<std::string>();
                     } else if (part.is_object()) {
                         const std::string t = part.value("type", "");
                         if (t == "nefon_visual_placeholder" && part.contains("text") && part["text"].is_string()) {
-                            emit_sep();
+                            flush();
                             emit_multimodal_placeholder(part["text"].get<std::string>(), sp, dt);
-                        } else if (t == "text" && part.contains("text") && part["text"].is_string()) {
-                            const std::string s = part["text"].get<std::string>();
-                            emit_sep();
-                            dt(s);
-                            if (!s.empty() && s.back() == '\n') need_nl = false;
+                        } else if (part.contains("text") && part["text"].is_string()) {
+                            // Plain user text stays ordinary (allow_special=false) so user
+                            // input cannot inject <|im_end|>, <|im_start|> or <tool_call>.
+                            text += part["text"].get<std::string>();
                         } else if (t == "image" || t == "image_url") {
-                            emit_sep();
+                            flush();
                             sp("<|vision_start|><|image_pad|><|vision_end|>");
                         } else if (t == "video" || t == "video_url") {
-                            emit_sep();
+                            flush();
                             sp("<|vision_start|><|video_pad|><|vision_end|>");
                         } else if (t == "audio" || t == "audio_url") {
-                            emit_sep();
+                            flush();
                             sp("<|audio_start|><|audio_pad|><|audio_end|>");
                         }
                     }
                 }
+                flush();
             } else {
-                // Keep plain user text ordinary (allow_special=false) so user input
-                // cannot inject <|im_end|>, <|im_start|>, or <tool_call> tokens.
                 dt(content);
             }
             sp("<|im_end|>\n");

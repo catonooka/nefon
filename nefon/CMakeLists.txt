@@ -152,19 +152,35 @@ if(BUILD_TESTING)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
 
-      # Video/image ingestion: base64, data URIs, token planning, placeholders (CPU).
-      add_executable(test_video_ingest tests/test_video_ingest.cpp)
-      target_link_libraries(test_video_ingest PRIVATE nefon_core)
-      add_test(NAME video_ingest COMMAND test_video_ingest)
-  
-      add_executable(test_vision_tower_weights tests/test_vision_tower_weights.cpp)
-      target_link_libraries(test_vision_tower_weights PRIVATE nefon_core)
-      add_test(NAME vision_tower_weights COMMAND test_vision_tower_weights)
-  
-      # HTTP server helper contracts (CPU).
-      add_executable(test_server_helpers tests/test_server_helpers.cpp)
-      target_link_libraries(test_server_helpers PRIVATE nefon_core)
-      add_test(NAME server_helpers COMMAND test_server_helpers)
+    # Video/image ingestion: source policy, sniffing, base64, token planning, placeholders (CPU).
+    add_executable(test_video_ingest tests/test_video_ingest.cpp)
+    target_link_libraries(test_video_ingest PRIVATE nefon_core)
+    add_test(NAME video_ingest COMMAND test_video_ingest)
+
+    # Vision tower: real weights, embed shape + finiteness (CPU ViT; needs a CUDA
+    # context for the safetensors pinned staging buffer). Skips without a model.
+    add_executable(test_vision_tower_weights tests/test_vision_tower_weights.cpp)
+    target_link_libraries(test_vision_tower_weights PRIVATE nefon_core)
+    add_test(NAME vision_tower_weights COMMAND test_vision_tower_weights)
+
+    # Chat encoder: text-only parity + multimodal placeholder / injection contracts (CPU).
+    add_executable(test_multimodal_encoder tests/test_multimodal_encoder.cpp)
+    target_link_libraries(test_multimodal_encoder PRIVATE nefon_core)
+    add_test(NAME multimodal_encoder COMMAND test_multimodal_encoder)
+
+    # HTTP server helper contracts (CPU).
+    add_executable(test_server_helpers tests/test_server_helpers.cpp)
+    target_link_libraries(test_server_helpers PRIVATE nefon_core)
+    add_test(NAME server_helpers COMMAND test_server_helpers)
+
+    # Source guard: no popen()/system()/fork() in server code (shell injection /
+    # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(NAME no_fork_or_shell
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_no_fork_or_shell.py
+                         ${CMAKE_CURRENT_SOURCE_DIR}/csrc ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    endif()
 
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)
