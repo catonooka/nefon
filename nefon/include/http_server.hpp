@@ -29,6 +29,8 @@ struct ServerConfig {
     int vision_max_attachments = 16;       // --vision-max-attachments (per request)
     bool vision_allow_http = false;        // --vision-allow-http: ffmpeg fetches http(s) URLs (SSRF risk)
     bool vision_allow_local_files = false; // --vision-allow-local-files: ffmpeg opens host paths
+    int64_t vision_max_pixels = 589824;     // --vision-max-pixels: image budget (Qwen-VL smart_resize), ~576 tokens
+    int vision_video_side = 448;            // --vision-video-side: longest side for video frames
     // Cap on <think> tokens per request, so a turn still ends in an answer or tool call:
     // >0 fixed budget, 0 = half of the request's max_tokens, <0 off (the default: forcing
     // </think> changes what the model writes, so an operator has to ask for it).
@@ -65,16 +67,21 @@ private:
     // a text block holding the full vision placeholder
     // (<|vision_start|> + N pad tokens + <|vision_end|>), and `out_rows`: the
     // concatenated ViT embedding rows [N_total, 2048] FP32 in attachment
-    // order. Returns false when the request carries no visual attachments.
+    // order, and `out_grids`: the merged token grid of each attachment (for the
+    // MRoPE positions). Returns false when the request carries no visual attachments.
     bool prepare_visuals(const nlohmann::json& messages,
                          nlohmann::json& out_messages,
-                         std::vector<float>& out_rows) const;
+                         std::vector<float>& out_rows,
+                         std::vector<VisualGrid>& out_grids) const;
 
     // Scan rendered prompt IDs for <|image_pad|>/<|video_pad|> and register the
-    // ViT embedding rows at those absolute positions via the engine override.
+    // ViT embedding rows at those absolute positions via the engine override,
+    // and installs the Interleaved-MRoPE (t, h, w) positions of the visual tokens
+    // (`grids`, attachment order) via the engine's position override.
     // Must be called under gen_mtx_, right before the prefill that consumes it.
     void apply_visual_override(const std::vector<int64_t>& prompt_ids,
-                               const std::vector<float>& visual_rows) const;
+                               const std::vector<float>& visual_rows,
+                               const std::vector<VisualGrid>& grids) const;
 
     HyperFoldEngine& engine_;
     const Qwen4Tokenizer& tok_;

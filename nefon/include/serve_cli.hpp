@@ -210,6 +210,16 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (n < 1) throw std::invalid_argument("--vision-max-attachments must be >= 1");
             opt.scfg.vision_max_attachments = n;
         }
+        else if (a == "--vision-max-pixels") {
+            long long n = std::stoll(next());
+            if (n < 1024 || n > 16777216) throw std::invalid_argument("--vision-max-pixels must be in [1024, 16777216]");
+            opt.scfg.vision_max_pixels = n;
+        }
+        else if (a == "--vision-video-side") {
+            int n = std::stoi(next());
+            if (n < 128 || n > 4096) throw std::invalid_argument("--vision-video-side must be in [128, 4096]");
+            opt.scfg.vision_video_side = n;
+        }
         else if (a == "--vision-allow-http") opt.scfg.vision_allow_http = true;
         else if (a == "--vision-allow-local-files") opt.scfg.vision_allow_local_files = true;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
@@ -239,7 +249,11 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--think-budget <tok>] [--session-resume]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
-                "       [--no-vision] [--vision-max-attachments 16] [--vision-allow-http] [--vision-allow-local-files]\n");
+                "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824]\n"
+                "       [--vision-video-side 448] [--vision-allow-http] [--vision-allow-local-files]\n\n"
+                "       Images are resized with the checkpoint's smart_resize (sides are multiples of\n"
+                "       32, pixel count within [65536, --vision-max-pixels]); larger budgets read\n"
+                "       smaller text but the CPU vision tower's cost grows with the pixel count.\n");
 }
 
 } // namespace hf
