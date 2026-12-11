@@ -1,16 +1,96 @@
 #include "video_ingest.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <stdexcept>
-#include <array>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace hf {
 
 namespace {
+
+struct TempFileGuard {
+    std::string path;
+    ~TempFileGuard() {
+        if (!path.empty()) std::remove(path.c_str());
+    }
+};
+
+// Spawn an external binary directly via fork()+execvp() (NO shell invocation,
+// eliminating shell command injection on untrusted URLs/paths).
+class ExecStdoutPipe {
+public:
+    explicit ExecStdoutPipe(const std::vector<std::string>& argv) {
+        if (argv.empty()) throw std::runtime_error("ExecStdoutPipe: empty argv");
+        int pfd[2];
+        if (::pipe(pfd) != 0) throw std::runtime_error("pipe() failed");
+
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(pfd[0]);
+            ::close(pfd[1]);
+            throw std::runtime_error("fork() failed");
+        }
+        if (pid == 0) {
+            ::close(pfd[0]);
+            ::dup2(pfd[1], STDOUT_FILENO);
+            ::close(pfd[1]);
+            int devnull = ::open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                ::dup2(devnull, STDERR_FILENO);
+                ::close(devnull);
+            }
+            std::vector<char*> cargv;
+            cargv.reserve(argv.size() + 1);
+            for (const auto& s : argv) cargv.push_back(const_cast<char*>(s.c_str()));
+            cargv.push_back(nullptr);
+            ::execvp(cargv[0], cargv.data());
+            ::_exit(127);
+        }
+        ::close(pfd[1]);
+        pid_ = pid;
+        fp_ = ::fdopen(pfd[0], "rb");
+        if (!fp_) {
+            ::close(pfd[0]);
+            int st = 0;
+            ::waitpid(pid_, &st, 0);
+            pid_ = -1;
+            throw std::runtime_error("fdopen() failed");
+        }
+    }
+
+    ~ExecStdoutPipe() { close(); }
+    ExecStdoutPipe(const ExecStdoutPipe&) = delete;
+    ExecStdoutPipe& operator=(const ExecStdoutPipe&) = delete;
+
+    FILE* file() const { return fp_; }
+
+    int close() {
+        int rc = 0;
+        if (fp_) {
+            std::fclose(fp_);
+            fp_ = nullptr;
+        }
+        if (pid_ > 0) {
+            int status = 0;
+            while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {}
+            pid_ = -1;
+            if (WIFEXITED(status)) rc = WEXITSTATUS(status);
+            else rc = -1;
+        }
+        return rc;
+    }
+
+private:
+    pid_t pid_ = -1;
+    FILE* fp_ = nullptr;
+};
 
 // ---------------------------------------------------------------------------
 // Minimal base64 decoder (standard alphabet, whitespace tolerant).
@@ -83,17 +163,16 @@ std::string materialize_source(const std::string& source,
     return tmp_path_out;
 }
 
-// Run a command, capture stdout; throw on non-zero exit.
-std::string run_capture(const std::string& cmd) {
+// Run a command directly via execvp, capture stdout; throw on non-zero exit.
+std::string run_capture(const std::vector<std::string>& argv) {
+    ExecStdoutPipe proc(argv);
     std::string out;
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) throw std::runtime_error("popen failed: " + cmd);
     char buf[65536];
     size_t n;
-    while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0) out.append(buf, n);
-    int rc = pclose(pipe);
+    while ((n = std::fread(buf, 1, sizeof(buf), proc.file())) > 0) out.append(buf, n);
+    int rc = proc.close();
     if (rc != 0)
-        throw std::runtime_error("command failed (rc=" + std::to_string(rc) + "): " + cmd);
+        throw std::runtime_error("command failed (rc=" + std::to_string(rc) + "): " + argv[0]);
     return out;
 }
 
@@ -108,9 +187,10 @@ ProbeInfo probe_video(const std::string& path) {
     ProbeInfo info;
     std::string json_txt;
     try {
-        json_txt = run_capture(
-            "ffprobe -v error -print_format json -show_streams -show_format "
-            + std::string("'") + path + std::string("'"));
+        json_txt = run_capture({
+            "ffprobe", "-v", "error", "-print_format", "json",
+            "-show_streams", "-show_format", path
+        });
     } catch (...) {
         return info; // best effort: caller falls back to defaults
     }
@@ -130,12 +210,18 @@ ProbeInfo probe_video(const std::string& path) {
                             if (den > 0) info.fps = num / den;
                         }
                     }
+                    if (s.contains("duration")) {
+                        if (s["duration"].is_string()) info.duration = std::atof(s["duration"].get<std::string>().c_str());
+                        else if (s["duration"].is_number()) info.duration = s["duration"].get<double>();
+                    }
                     break;
                 }
             }
         }
-        if (info.duration <= 0.0 && j.contains("format")) {
-            info.duration = j["format"].value("duration", 0.0);
+        if (info.duration <= 0.0 && j.contains("format") && j["format"].contains("duration")) {
+            const auto& d = j["format"]["duration"];
+            if (d.is_string()) info.duration = std::atof(d.get<std::string>().c_str());
+            else if (d.is_number()) info.duration = d.get<double>();
         }
     } catch (...) {}
     return info;
@@ -148,11 +234,11 @@ std::pair<int, int> smart_resize(int h, int w, int factor,
     int h_bar = std::max(factor, (h + factor / 2) / factor * factor);
     int w_bar = std::max(factor, (w + factor / 2) / factor * factor);
     if (static_cast<int64_t>(h_bar) * w_bar > max_pixels) {
-        double beta = std::sqrt(static_cast<double>(h * w) / max_pixels);
-        h_bar = std::max(factor, static_cast<int>(h * beta) / factor * factor);
-        w_bar = std::max(factor, static_cast<int>(w * beta) / factor * factor);
+        double beta = std::sqrt(static_cast<double>(h) * w / max_pixels);
+        h_bar = std::max(factor, static_cast<int>(std::floor(h / beta)) / factor * factor);
+        w_bar = std::max(factor, static_cast<int>(std::floor(w / beta)) / factor * factor);
     } else if (static_cast<int64_t>(h_bar) * w_bar < min_pixels) {
-        double beta = std::sqrt(min_pixels / static_cast<double>(h * w));
+        double beta = std::sqrt(min_pixels / (static_cast<double>(h) * w));
         h_bar = std::max(factor, static_cast<int>(std::ceil(h * beta)) / factor * factor);
         w_bar = std::max(factor, static_cast<int>(std::ceil(w * beta)) / factor * factor);
     }
@@ -263,12 +349,12 @@ std::vector<VisualAttachment> extract_visual_attachments(const nlohmann::json& m
 VideoClip decode_video(const std::string& source,
                        const VideoDecodeOptions& opts,
                        const VisualPreprocessConfig& cfg) {
-    std::string tmp_path;
+    TempFileGuard tmp_guard;
     std::string media_type;
     std::string payload;
     bool is_b64 = false;
     parse_data_uri(source, media_type, payload, is_b64);
-    std::string path = materialize_source(source, payload, is_b64, tmp_path);
+    std::string path = materialize_source(source, payload, is_b64, tmp_guard.path);
 
     VideoClip clip;
     clip.source = source;
@@ -307,19 +393,16 @@ VideoClip decode_video(const std::string& source,
     char vf[256];
     std::snprintf(vf, sizeof(vf),
                   "fps=%.6f,scale=%d:%d", sample_fps, out_w, out_h);
-    std::string cmd = "ffmpeg -v error -i '" + path +
-                      "' -vf \"" + vf + "\" -f rawvideo -pix_fmt rgb24 -";
-    // Note: path is single-quoted; data URIs were materialized to a temp file.
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) {
-        if (!tmp_path.empty()) std::remove(tmp_path.c_str());
-        throw std::runtime_error("popen failed for ffmpeg video decode");
-    }
+    // Direct fork+execvp (no shell): path cannot inject shell commands.
+    ExecStdoutPipe proc({
+        "ffmpeg", "-v", "error", "-i", path,
+        "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"
+    });
     const size_t frame_bytes = static_cast<size_t>(out_w) * out_h * 3;
     int frame_idx = 0;
     std::string raw;
     while (frame_idx < opts.max_frames) {
-        if (!read_frame_exact(pipe, frame_bytes, raw)) {
+        if (!read_frame_exact(proc.file(), frame_bytes, raw)) {
             break; // clean EOF: no more frames in the video
         }
         VideoFrame f;
@@ -330,8 +413,7 @@ VideoClip decode_video(const std::string& source,
         clip.frames.push_back(std::move(f));
         ++frame_idx;
     }
-    pclose(pipe);
-    if (!tmp_path.empty()) std::remove(tmp_path.c_str());
+    proc.close();
     if (clip.frames.empty())
         throw std::runtime_error("video decode produced zero frames: " + source);
     return clip;
@@ -340,12 +422,12 @@ VideoClip decode_video(const std::string& source,
 VideoFrame load_image(const std::string& source,
                       const VideoDecodeOptions& opts,
                       const VisualPreprocessConfig& cfg) {
-    std::string tmp_path;
+    TempFileGuard tmp_guard;
     std::string media_type;
     std::string payload;
     bool is_b64 = false;
     parse_data_uri(source, media_type, payload, is_b64);
-    std::string path = materialize_source(source, payload, is_b64, tmp_path);
+    std::string path = materialize_source(source, payload, is_b64, tmp_guard.path);
 
     ProbeInfo info = probe_video(path); // works for images too
     int factor = cfg.patch_size * cfg.merge_size;
@@ -364,22 +446,18 @@ VideoFrame load_image(const std::string& source,
 
     char vf[256];
     std::snprintf(vf, sizeof(vf), "scale=%d:%d", out_w, out_h);
-    std::string cmd = "ffmpeg -v error -i '" + path +
-                      "' -vf \"" + vf + "\" -frames:v 1 -f rawvideo -pix_fmt rgb24 -";
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) {
-        if (!tmp_path.empty()) std::remove(tmp_path.c_str());
-        throw std::runtime_error("popen failed for ffmpeg image decode");
-    }
+    // Direct fork+execvp (no shell): path cannot inject shell commands.
+    ExecStdoutPipe proc({
+        "ffmpeg", "-v", "error", "-i", path,
+        "-vf", vf, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"
+    });
     const size_t frame_bytes = static_cast<size_t>(out_w) * out_h * 3;
     std::string raw;
-    if (!read_frame_exact(pipe, frame_bytes, raw)) {
-        pclose(pipe);
-        if (!tmp_path.empty()) std::remove(tmp_path.c_str());
+    if (!read_frame_exact(proc.file(), frame_bytes, raw)) {
+        proc.close();
         throw std::runtime_error("ffmpeg produced 0 bytes for image: " + source);
     }
-    pclose(pipe);
-    if (!tmp_path.empty()) std::remove(tmp_path.c_str());
+    proc.close();
 
     VideoFrame f;
     f.width = out_w;

@@ -59,6 +59,40 @@ static std::string json_to_text(const nlohmann::json& v) {
     return v.dump();
 }
 
+// Emit a multimodal placeholder string safely: ONLY the 7 exact vision/audio
+// control tokens are tokenized with allow_special=true; timestamps (e.g.
+// "<0.5 seconds>") and any other text stay ordinary text (dt) so chat control
+// tokens like <|im_end|> can never be injected through user content.
+template <typename SpFn, typename DtFn>
+static void emit_multimodal_placeholder(const std::string& ph, SpFn&& sp, DtFn&& dt) {
+    static constexpr const char* kVisionTokens[] = {
+        "<|vision_start|>", "<|vision_end|>",
+        "<|image_pad|>", "<|video_pad|>",
+        "<|audio_start|>", "<|audio_pad|>", "<|audio_end|>"
+    };
+    size_t pos = 0;
+    while (pos < ph.size()) {
+        size_t best_pos = std::string::npos;
+        size_t best_len = 0;
+        for (const char* tok : kVisionTokens) {
+            size_t found = ph.find(tok, pos);
+            if (found != std::string::npos && (best_pos == std::string::npos || found < best_pos)) {
+                best_pos = found;
+                best_len = std::char_traits<char>::length(tok);
+            }
+        }
+        if (best_pos == std::string::npos) {
+            dt(ph.substr(pos));
+            break;
+        }
+        if (best_pos > pos) {
+            dt(ph.substr(pos, best_pos - pos));
+        }
+        sp(ph.substr(best_pos, best_len));
+        pos = best_pos + best_len;
+    }
+}
+
 } // namespace
 
 std::string Qwen4ChatEncoder::normalize_thinking_controls(
@@ -233,10 +267,45 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
             sp("<|im_end|>\n");
         } else if (role == "user") {
             sp("<|im_start|>user\n");
-            // allow_special=true so vision/audio placeholders (<|vision_start|>,
-            // <|image_pad|>, <|video_pad|>, ...) in multimodal content become
-            // single special tokens. Ordinary text tokenizes identically.
-            sp(content);
+            if (m.contains("content") && m["content"].is_array()) {
+                bool need_nl = false;
+                for (const auto& part : m["content"]) {
+                    auto emit_sep = [&]() {
+                        if (need_nl) dt("\n");
+                        need_nl = true;
+                    };
+                    if (part.is_string()) {
+                        const std::string s = part.get<std::string>();
+                        emit_sep();
+                        dt(s);
+                        if (!s.empty() && s.back() == '\n') need_nl = false;
+                    } else if (part.is_object()) {
+                        const std::string t = part.value("type", "");
+                        if (t == "nefon_visual_placeholder" && part.contains("text") && part["text"].is_string()) {
+                            emit_sep();
+                            emit_multimodal_placeholder(part["text"].get<std::string>(), sp, dt);
+                        } else if (t == "text" && part.contains("text") && part["text"].is_string()) {
+                            const std::string s = part["text"].get<std::string>();
+                            emit_sep();
+                            dt(s);
+                            if (!s.empty() && s.back() == '\n') need_nl = false;
+                        } else if (t == "image" || t == "image_url") {
+                            emit_sep();
+                            sp("<|vision_start|><|image_pad|><|vision_end|>");
+                        } else if (t == "video" || t == "video_url") {
+                            emit_sep();
+                            sp("<|vision_start|><|video_pad|><|vision_end|>");
+                        } else if (t == "audio" || t == "audio_url") {
+                            emit_sep();
+                            sp("<|audio_start|><|audio_pad|><|audio_end|>");
+                        }
+                    }
+                }
+            } else {
+                // Keep plain user text ordinary (allow_special=false) so user input
+                // cannot inject <|im_end|>, <|im_start|>, or <tool_call> tokens.
+                dt(content);
+            }
             sp("<|im_end|>\n");
         } else if (role == "tool") {
             sp("<|im_start|>tool\n");
