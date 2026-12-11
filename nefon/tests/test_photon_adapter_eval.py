@@ -1,28 +1,47 @@
 #!/usr/bin/env python3
-"""Memory + speed aware greedy fact-recall eval for the nefon PHOTON adapter.
+"""Memory + speed aware fact-recall eval for the nefon PHOTON adapter.
 
-Extends the quality-side eval with host-RSS / VRAM tracking and server timings
-(prompt_ms, decode tok/s, prefix cache hits) so we can see how prefill
-compression trades memory and latency against fact retention, then recommends a
-setting (a recipe). Quality companion to test_photon_prefix_e2e.py.
+Three phases, each capturing a host-RSS / VRAM snapshot and server timings
+(prompt_ms, decode tok/s, prefix cache hits) around every request:
+
+  1. Length sweep   -- isolated greedy fact recall across a context spectrum
+                       (default 512 .. 131072 tokens). Tests whether prefill
+                       compression keeps buried facts as context grows.
+  2. Multi-hop      -- a question that requires reading several records and
+                       comparing them (select the record with the largest
+                       numeric code), not just echoing one.
+  3. Batch scaling  -- concurrent requests at several batch sizes to measure
+                       aggregate throughput and per-request latency under load.
+
+Ends with a recipe ranking the length sweep by recall, then latency.
 
 Client only: needs a running nefon-serve with PHOTON + DFly2 loaded.
 
     python3 tests/test_photon_adapter_eval.py --url http://127.0.0.1:8082 --out eval.json
-
-Metric: isolated greedy fact recall (temperature 0, seeded), plus a memory +
-timing snapshot captured around each request.
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 DEFAULT_URL = "http://127.0.0.1:8082"
 MODEL_ID = "qwen4-35b-a3b"
+DEFAULT_LENGTHS = [512, 2048, 8192, 32768, 131072]
+DEFAULT_BATCHES = [1, 4, 8, 16]
 
+FACTS = [
+    ("ALPHA", "COBALT-48143"),
+    ("BETA", "EMBER-94720"),
+    ("GAMMA", "QUARTZ-31577"),
+    ("DELTA", "ZEPHYR-60284"),
+]
+
+
+# ---------------------------------------------------------------- http / mem
 
 def http_json(url, method="GET", payload=None, timeout=30):
     data = json.dumps(payload).encode() if payload is not None else None
@@ -72,35 +91,49 @@ def memory_snapshot(base_url, pid):
             "ts": time.time()}
 
 
-def chat(url, messages, max_tokens=200, seed=1234):
+def chat(url, messages, max_tokens=200, seed=1234, timeout=300):
     r = http_json(url.rstrip("/") + "/v1/chat/completions", method="POST",
                   payload={"model": MODEL_ID, "messages": messages,
                            "temperature": 0.0, "top_p": 1.0, "max_tokens": max_tokens,
                            "enable_thinking": False, "seed": seed, "stream": False},
-                  timeout=300)
+                  timeout=timeout)
     msg = r["choices"][0]["message"]
     return {"content": msg.get("content") or "",
             "finish": r["choices"][0]["finish_reason"],
             "usage": r["usage"], "timings": r.get("timings", {})}
 
 
-FACTS = [
-    ("ALPHA", "COBALT-48143"),
-    ("BETA", "EMBER-94720"),
-    ("GAMMA", "QUARTZ-31577"),
-    ("DELTA", "ZEPHYR-60284"),
-]
+# ---------------------------------------------------------------- doc builders
+
+_FILLER = "the quick brown fox jumps over the lazy dog"
 
 
-def build_doc(facts, injection_len):
-    filler = (" ".join(["the quick brown fox jumps over the lazy dog"] *
-                       max(1, injection_len // 9))).strip()
-    records = "\n".join(f"[RECORD {name}] The verified calibration code is {value}."
-                         for name, value in facts)
-    return (f"{filler}\n\nArchive records:\n{records}\n\n"
+def _filler(injection_len):
+    return (" ".join([_FILLER] * max(1, injection_len // 9))).strip()
+
+
+def _records(facts):
+    return "\n".join(f"[RECORD {name}] The verified calibration code is {value}."
+                     for name, value in facts)
+
+
+def build_recall_doc(facts, injection_len):
+    return (f"{_filler(injection_len)}\n\nArchive records:\n{_records(facts)}\n\n"
             f"Q: State the exact code recorded for each record name, one line per "
             f"name as NAME=VALUE.\nA:")
 
+
+def build_multihop_doc(facts, injection_len):
+    return (f"{_filler(injection_len)}\n\nArchive records:\n{_records(facts)}\n\n"
+            f"Q: First list each record's numeric code, then state which record "
+            f"has the highest number. Final line: NAME=VALUE.\nA:")
+
+
+def build_batch_doc(facts, injection_len):
+    return build_recall_doc(facts, injection_len)
+
+
+# ---------------------------------------------------------------- scorers
 
 def _answer_line(answer, name):
     for line in answer.splitlines():
@@ -109,90 +142,150 @@ def _answer_line(answer, name):
     return answer
 
 
-def recall(url, facts, injection_len, samples=3, pid=None):
+def _num(v):
+    m = re.findall(r"\d+", v)
+    return int(m[-1]) if m else -1
+
+
+def score_recall(answer, facts):
+    hits = 0
+    for name, value in facts:
+        line = _answer_line(answer, name)
+        if name.lower() in line.lower() and value.lower() in line.lower():
+            hits += 1
+    return hits, len(facts)
+
+
+def score_multihop(answer, facts):
+    expected = max(facts, key=lambda kv: _num(kv[1]))
+    line = _answer_line(answer, expected[0])
+    low = line.lower()
+    name_ok = expected[0].lower() in low
+    val_ok = expected[1].lower() in low or str(_num(expected[1])) in low
+    return (1 if (name_ok and val_ok) else 0), 1
+
+
+# ---------------------------------------------------------------- run phases
+
+def run_recall(url, facts, lengths, pid):
     rows = []
-    for s in range(samples):
-        doc = build_doc(facts, injection_len)
+    for L in lengths:
         before = memory_snapshot(url, pid)
-        reply = chat(url, [{"role": "user", "content": doc}], max_tokens=200)
+        reply = chat(url, [{"role": "user", "content": build_recall_doc(facts, L)}])
         after = memory_snapshot(url, pid)
-        answer = reply["content"]
-        hits = sum(1 for name, value in facts
-                   if value.lower() in _answer_line(answer, name).lower())
-        rows.append({
-            "sample": s, "hits": hits, "facts": len(facts),
-            "recall_rate": hits / len(facts) if facts else 0.0,
-            "prompt_tokens": reply["usage"]["prompt_tokens"],
-            "prefix_cached_tokens": reply["timings"].get("prefix_cached_tokens", 0),
-            "prompt_ms": round(reply["timings"].get("prompt_ms", 0), 1),
-            "decode_tok_s": round(reply["timings"].get("predicted_per_second", 0), 1),
-            "mem_delta_rss_mib": round((after["host_rss_mib"] or 0) -
-                                       (before["host_rss_mib"] or 0), 1),
-            "rss_after_mib": after["host_rss_mib"],
-            "vram_after_mib": after["vram_mib"],
-        })
-    total_facts = sum(r["facts"] for r in rows)
-    total_hits = sum(r["hits"] for r in rows)
-    return {"target_tokens": injection_len, "samples": samples,
-            "facts": total_facts, "hits": total_hits,
-            "recall_rate": round(total_hits / total_facts, 3) if total_facts else 0.0,
-            "mean_prompt_tokens": round(sum(r["prompt_tokens"] for r in rows) / len(rows), 1),
-            "mean_prefix_cached_tokens": round(sum(r["prefix_cached_tokens"] for r in rows) / len(rows), 1),
-            "mean_prompt_ms": round(sum(r["prompt_ms"] for r in rows) / len(rows), 1),
-            "mean_decode_tok_s": round(sum(r["decode_tok_s"] for r in rows) / len(rows), 1),
-            "mean_mem_delta_rss_mib": round(sum(r["mem_delta_rss_mib"] for r in rows) / len(rows), 1),
-            "rows": rows}
+        hits, total = score_recall(reply["content"], facts)
+        t = reply["timings"]
+        rows.append({"length": L, "hits": hits, "total": total,
+                     "recall_rate": round(hits / total, 3),
+                     "prompt_tokens": reply["usage"].get("prompt_tokens"),
+                     "completion_tokens": reply["usage"].get("completion_tokens"),
+                     "prompt_ms": t.get("prompt_ms"),
+                     "decode_tok_s": t.get("predicted_per_second"),
+                     "prefix_cache_hit_pct": t.get("cached_tokens_pct"),
+                     "host_rss_before_mib": before["host_rss_mib"],
+                     "host_rss_after_mib": after["host_rss_mib"],
+                     "vram_mib": after["vram_mib"],
+                     "answer": reply["content"].strip()})
+    return rows
 
 
-def recommend(results):
-    if not results:
-        return {"best_target_tokens": None, "best_recall_rate": 0.0, "ranking": []}
-    best = max(results, key=lambda r: (r["recall_rate"], -r["mean_prompt_tokens"]))
-    return {"best_target_tokens": best["target_tokens"],
-            "best_recall_rate": best["recall_rate"],
-            "ranking": sorted(results, key=lambda r: -r["recall_rate"])}
+def run_multihop(url, facts, pid):
+    before = memory_snapshot(url, pid)
+    reply = chat(url, [{"role": "user", "content": build_multihop_doc(facts, 2048)}])
+    after = memory_snapshot(url, pid)
+    hits, total = score_multihop(reply["content"], facts)
+    t = reply["timings"]
+    return {"hits": hits, "total": total, "recall_rate": round(hits / total, 3),
+            "prompt_tokens": reply["usage"].get("prompt_tokens"),
+            "completion_tokens": reply["usage"].get("completion_tokens"),
+            "prompt_ms": t.get("prompt_ms"),
+            "decode_tok_s": t.get("predicted_per_second"),
+            "prefix_cache_hit_pct": t.get("cached_tokens_pct"),
+            "host_rss_before_mib": before["host_rss_mib"],
+            "host_rss_after_mib": after["host_rss_mib"],
+            "vram_mib": after["vram_mib"],
+            "answer": reply["content"].strip()}
 
+
+def run_batch(url, facts, batches, pid):
+    rows = []
+    for b in batches:
+        docs = [build_batch_doc(facts, 2048) for _ in range(b)]
+        t0 = time.time()
+        with ThreadPoolExecutor(max_workers=b) as ex:
+            replies = list(ex.map(
+                lambda d: chat(url, [{"role": "user", "content": d}]), docs))
+        wall = time.time() - t0
+        hits = sum(score_recall(r["content"], facts)[0] for r in replies)
+        total = sum(score_recall(r["content"], facts)[1] for r in replies)
+        prompt_tok = sum(r["usage"].get("prompt_tokens", 0) for r in replies)
+        comp_tok = sum(r["usage"].get("completion_tokens", 0) for r in replies)
+        rows.append({"batch_size": b, "wall_s": round(wall, 2),
+                     "aggregate_prompt_tok_s": round(prompt_tok / wall, 1),
+                     "aggregate_decode_tok_s": round(comp_tok / wall, 1),
+                     "per_request_latency_s": round(wall / b, 2),
+                     "recall_rate": round(hits / total, 3) if total else None,
+                     "host_rss_mib": host_rss_mib(pid), "vram_mib": vram_mib(url)})
+    return rows
+
+
+# ---------------------------------------------------------------- main
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default=DEFAULT_URL)
-    ap.add_argument("--out", default="")
-    ap.add_argument("--label", default="photon-adapter-eval")
-    ap.add_argument("--samples", type=int, default=3)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--lengths",
+                    default=",".join(str(x) for x in DEFAULT_LENGTHS))
+    ap.add_argument("--batches",
+                    default=",".join(str(x) for x in DEFAULT_BATCHES))
     args = ap.parse_args()
 
+    lengths = [int(x) for x in args.lengths.split(",") if x.strip()]
+    batches = [int(x) for x in args.batches.split(",") if x.strip()]
     pid = find_server_pid()
-    health = http_json(args.url.rstrip("/") + "/health", timeout=10)
-    print(f"server: {health.get('model_id')}  photon={health.get('photon_enabled')}  "
-          f"prefix_ring={health.get('prefix_ring_enabled')}  pid={pid}")
 
-    facts = FACTS
-    lengths = [512, 1024, 2048, 4096]
+    print(f"eval -> {args.url}  pid={pid}  lengths={lengths}  batches={batches}\n")
 
-    results = []
-    for target in lengths:
-        print(f"\n[injection length ~{target} tokens]")
-        rec = recall(args.url, facts, target, samples=args.samples, pid=pid)
-        results.append(rec)
-        print(f"    recall {rec['hits']}/{rec['facts']} ({rec['recall_rate']:.0%})  "
-              f"prompt {rec['mean_prompt_ms']}ms  decode {rec['mean_decode_tok_s']} tok/s  "
-              f"RSS delta {rec['mean_mem_delta_rss_mib']} MiB")
+    recall_rows = run_recall(args.url, FACTS, lengths, pid)
+    print("Phase 1  length sweep (recall)")
+    for r in recall_rows:
+        print(f"  {r['length']:>7} tok  recall {r['recall_rate']:.2f}  "
+              f"prompt {r['prompt_tokens']}  {r['prompt_ms']} ms  "
+              f"decode {r['decode_tok_s']} tok/s  cache {r['prefix_cache_hit_pct']}%  "
+              f"rss {r['host_rss_after_mib']:.0f} MiB  vram {r['vram_mib']:.0f} MiB")
 
-    recipe = recommend(results)
-    print("\n==== recipe ====")
-    for row in recipe["ranking"]:
-        print(f"  ~{row['target_tokens']:>6} tok -> recall {row['recall_rate']:.0%}  "
-              f"prompt {row['mean_prompt_ms']}ms  decode {row['mean_decode_tok_s']} tok/s")
-    print(f"recommend: injection length ~{recipe['best_target_tokens']} tokens "
-          f"(recall {recipe['best_recall_rate']:.0%})")
+    print("\nPhase 2  multi-hop (select largest numeric code)")
+    mh = run_multihop(args.url, FACTS, pid)
+    print(f"  correct={mh['hits']}/{mh['total']}  prompt {mh['prompt_tokens']}  "
+          f"{mh['prompt_ms']} ms  decode {mh['decode_tok_s']} tok/s  "
+          f"rss {mh['host_rss_after_mib']:.0f} MiB  vram {mh['vram_mib']:.0f} MiB")
+    print(f"  answer: {mh['answer']!r}")
 
-    out = {"label": args.label, "url": args.url, "health": health,
-           "results": results, "recipe": recipe}
+    print("\nPhase 3  batch scaling (throughput under load)")
+    batch_rows = run_batch(args.url, FACTS, batches, pid)
+    for r in batch_rows:
+        print(f"  batch {r['batch_size']:>3}  wall {r['wall_s']:>6} s  "
+              f"prompt {r['aggregate_prompt_tok_s']:>8} tok/s  "
+              f"decode {r['aggregate_decode_tok_s']:>7} tok/s  "
+              f"per-req {r['per_request_latency_s']:>5} s  recall {r['recall_rate']}")
+
+    ranked = sorted(recall_rows,
+                    key=lambda r: (-r["recall_rate"], r["prompt_ms"] or 0))
+    print("\nRecipe (best recall, then fastest prefill):")
+    for r in ranked:
+        print(f"  {r['length']:>7} tok  recall {r['recall_rate']:.2f}  "
+              f"prompt {r['prompt_ms']} ms")
+
     if args.out:
         with open(args.out, "w") as f:
-            json.dump(out, f, indent=1)
-        print(f"full results: {args.out}")
-    return 0
+            json.dump({"url": args.url, "pid": pid,
+                       "length_sweep": recall_rows, "multihop": mh,
+                       "batch_scaling": batch_rows, "recipe": ranked},
+                      f, indent=2)
+        print(f"\nwrote {args.out}")
 
 
 if __name__ == "__main__":
