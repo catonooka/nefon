@@ -874,7 +874,9 @@ void test_multiuser_and_l3_spill(int device) {
         }
         check(mask_ok, "L3 restore: stitched 64-byte per-chunk exact_mask matches unioned write-back bits");
 
-        // 7d. Restart persistence: a brand new PrefixRingCache mounting the same spill_dir recovers userA!
+        // 7d. Restart persistence: graceful shutdown spills remaining live L2 leaves to disk,
+        //     then a brand new PrefixRingCache mounting the same spill_dir recovers userA!
+        ring_l3.spill_all_live_to_disk();
         {
             PrefixRingCache ring_restarted;
             ring_restarted.init(mem.p, ring_bytes);

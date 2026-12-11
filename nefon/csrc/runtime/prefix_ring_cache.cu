@@ -307,6 +307,33 @@ bool PrefixRingCache::init_disk_spill(const std::string& spill_dir, size_t max_b
     return spill_.init(spill_dir, max_bytes, KV_CHUNK_BYTES, STATE_TOTAL_BYTES);
 }
 
+void PrefixRingCache::spill_all_live_to_disk() {
+    if (!enabled_ || !spill_.enabled()) return;
+    int queued = 0;
+    for (int i = 0; i < num_kv_slots_; ++i) {
+        if (kv_slot_gen_[i] == 0) continue;
+        if (kv_slot_hits_[i] == 0 && !kv_slot_pinned_[i]) continue;
+        const Hash128 owner = kv_slot_owner_[i];
+        if (spill_.has_kv(owner)) continue;
+        spill_kv_slot_if_protected(i);
+        if (++queued >= 4) {
+            spill_.flush();
+            queued = 0;
+        }
+    }
+    for (int i = 0; i < num_state_slots_; ++i) {
+        if (state_slot_gen_[i] == 0) continue;
+        const Hash128 owner = state_slot_owner_[i];
+        if (spill_.has_state(owner)) continue;
+        spill_state_slot_if_protected(i);
+        if (++queued >= 4) {
+            spill_.flush();
+            queued = 0;
+        }
+    }
+    spill_.flush();
+}
+
 void PrefixRingCache::flush_disk_spill() {
     spill_.flush();
 }

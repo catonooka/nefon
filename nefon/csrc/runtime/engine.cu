@@ -1400,6 +1400,7 @@ void HyperFoldEngine::release() {
     if (stream_aux_) { cudaStreamDestroy(stream_aux_); stream_aux_ = nullptr; }
     if (stream_compute_) { cudaStreamDestroy(stream_compute_); stream_compute_ = nullptr; }
     tier2_kv_.destroy();
+    prefix_ring_.spill_all_live_to_disk();
     prefix_ring_.flush_disk_spill();
     gdn_ckpt_buckets_.clear();
     gdn_ckpt_io_buf_.clear();
