@@ -41,6 +41,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    apply_serve_cli_env(opt);
+
     try {
         Qwen4Tokenizer tok;
         tok.load(opt.model_dir);

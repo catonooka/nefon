@@ -323,6 +323,10 @@ void OpenAiHttpServer::run() {
                     f.push_back("session_resume");
                     f.push_back("guest");
                 }
+                const char* dsa_e = std::getenv("HF_PHOTON_DSA");
+                if (engine_.has_photon() && dsa_e && std::atoi(dsa_e) != 0) {
+                    f.push_back("photon_dsa_v2");
+                }
                 return f;
             }()},
             {"think_budget", cfg_.think_budget},
@@ -341,8 +345,17 @@ void OpenAiHttpServer::run() {
             {"dfly2_vram_mib", engine_.vram_dfly2_mib()},
             {"mtp_enabled", engine_.has_mtp()},
             {"photon_enabled", engine_.has_photon()},
+            {"photon_dsa_enabled", engine_.has_photon() && std::getenv("HF_PHOTON_DSA") != nullptr && std::atoi(std::getenv("HF_PHOTON_DSA")) != 0},
             {"photon_threshold", cfg_.photon_threshold},
             {"photon_vram_mib", engine_.vram_photon_mib()},
+            {"prefill_chunk", std::getenv("HF_PREFILL_CHUNK") ? std::atoi(std::getenv("HF_PREFILL_CHUNK")) : 1024},
+            {"exl3_cublas_mode", std::getenv("HF_EXL3_CUBLAS") ? std::atoi(std::getenv("HF_EXL3_CUBLAS")) : 0},
+            {"photon_comp_bias", [&]() -> double {
+                const char* cb = std::getenv("HF_PHOTON_COMP_BIAS");
+                if (cb) return std::atof(cb);
+                const char* dsa = std::getenv("HF_PHOTON_DSA");
+                return (dsa && std::atoi(dsa) != 0) ? 2.25 : 0.0;
+            }()},
             {"tier2_kv_enabled", engine_.has_tier2_kv()},
             {"total_context_capacity", engine_.total_context_capacity()},
             {"default_max_tokens", cfg_.default_max_tokens},

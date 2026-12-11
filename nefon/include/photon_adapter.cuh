@@ -90,6 +90,7 @@ struct QsaPhotonCoarseHooks {
     const PhotonQsaSkipLayer* skip_layer = nullptr; // nullptr => Mode B RecGen only (no Skip-KV)
     const half* h_bar_2 = nullptr;                  // [8 * M_c, 2048] FP16 post-L2 collapsed hidden states
     int coarse_base_pos = 0;                        // exact token start position of this macro-window
+    int coarse_c        = 8;                        // compression ratio C (8 default; 2/4/8 for v4 experiments)
     bool mode_b_recgen  = false;                    // true => write 1 compressed KV slot per chunk
     // Optional capture buffers for offline 4-GPU PHOTON distillation trace dumping:
     half* dump_k_raw_out     = nullptr;             // [M, 512] FP16 (exact or coarse)

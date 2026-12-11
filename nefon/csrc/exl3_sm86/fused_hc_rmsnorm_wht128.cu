@@ -165,6 +165,124 @@ void gr_apply_and_rmsnorm_kernel(
 }
 
 // ============================================================================
+// 3b. Prefill Fused 4-Stream Apply + RMSNorm + gr.inject (1 CTA/token -> 4x less y_prev reads + eliminates gr.inject cuBLAS GEMM!)
+// ============================================================================
+__global__ __launch_bounds__(256)
+void gr_apply_rmsnorm_inject_4h_kernel(
+    float* __restrict__ streams,          // [M, 4, 2048] FP32
+    const float* __restrict__ y_prev,     // [M, 2048] or nullptr
+    const float* __restrict__ post_prev,  // [M, 4] or nullptr
+    const half* __restrict__ norm_w_p1,   // [4, 2048] FP16
+    const half* __restrict__ inject_w,    // [4, 8192] FP16 or nullptr
+    half* __restrict__ normed_f16,        // [M, 8192] FP16
+    float* __restrict__ out_post_f32,     // [M, 4] FP32 or nullptr
+    int M
+) {
+    constexpr int D = ModelConfig::HIDDEN_SIZE; // 2048
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x; // 0..255
+    const int d0  = tid * 8;
+
+    float4 y0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 y1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (y_prev != nullptr) {
+        y0 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0);
+        y1 = *reinterpret_cast<const float4*>(y_prev + static_cast<size_t>(m) * D + d0 + 4);
+    }
+
+    __shared__ float s_red[8];
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool do_inj = (inject_w != nullptr && out_post_f32 != nullptr);
+
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float* s_ptr = streams + (static_cast<size_t>(m) * 4 + h) * D + d0;
+        float4 v0 = *reinterpret_cast<const float4*>(s_ptr);
+        float4 v1 = *reinterpret_cast<const float4*>(s_ptr + 4);
+
+        if (y_prev != nullptr) {
+            const float p = post_prev[m * 4 + h];
+            v0.x += p * y0.x; v0.y += p * y0.y; v0.z += p * y0.z; v0.w += p * y0.w;
+            v1.x += p * y1.x; v1.y += p * y1.y; v1.z += p * y1.z; v1.w += p * y1.w;
+            *reinterpret_cast<float4*>(s_ptr)     = v0;
+            *reinterpret_cast<float4*>(s_ptr + 4) = v1;
+        }
+
+        float sq = v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w
+                 + v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+        __syncthreads();
+        if (tid < 8) {
+            float val = s_red[tid];
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) val += __shfl_down_sync(0xFFu, val, off);
+            if (tid == 0) s_red[0] = rsqrtf(val / float(D) + ModelConfig::RMS_NORM_EPS);
+        }
+        __syncthreads();
+
+        const float inv = s_red[0];
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_w_p1 + h * D + d0));
+        const half2 w0 = *reinterpret_cast<const half2*>(&wv.x);
+        const half2 w1 = *reinterpret_cast<const half2*>(&wv.y);
+        const half2 w2 = *reinterpret_cast<const half2*>(&wv.z);
+        const half2 w3 = *reinterpret_cast<const half2*>(&wv.w);
+
+        half2 h0 = __floats2half2_rn(v0.x * inv * __low2float(w0), v0.y * inv * __high2float(w0));
+        half2 h1 = __floats2half2_rn(v0.z * inv * __low2float(w1), v0.w * inv * __high2float(w1));
+        half2 h2 = __floats2half2_rn(v1.x * inv * __low2float(w2), v1.y * inv * __high2float(w2));
+        half2 h3 = __floats2half2_rn(v1.z * inv * __low2float(w3), v1.w * inv * __high2float(w3));
+
+        uint4 hv;
+        hv.x = *reinterpret_cast<const uint32_t*>(&h0);
+        hv.y = *reinterpret_cast<const uint32_t*>(&h1);
+        hv.z = *reinterpret_cast<const uint32_t*>(&h2);
+        hv.w = *reinterpret_cast<const uint32_t*>(&h3);
+        *reinterpret_cast<uint4*>(normed_f16 + (static_cast<size_t>(m) * 4 + h) * D + d0) = hv;
+
+        if (do_inj) {
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            const float2 f2 = __half22float2(h2);
+            const float2 f3 = __half22float2(h3);
+            const int flat_off = h * D + d0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 iv = __ldg(reinterpret_cast<const uint4*>(inject_w + j * ModelConfig::HC_FLAT_DIM + flat_off));
+                const float2 i0 = __half22float2(*reinterpret_cast<const half2*>(&iv.x));
+                const float2 i1 = __half22float2(*reinterpret_cast<const half2*>(&iv.y));
+                const float2 i2 = __half22float2(*reinterpret_cast<const half2*>(&iv.z));
+                const float2 i3 = __half22float2(*reinterpret_cast<const half2*>(&iv.w));
+                inj_acc[j] = fmaf(f0.x, i0.x, fmaf(f0.y, i0.y, fmaf(f1.x, i1.x, fmaf(f1.y, i1.y,
+                             fmaf(f2.x, i2.x, fmaf(f2.y, i2.y, fmaf(f3.x, i3.x, fmaf(f3.y, i3.y, inj_acc[j]))))))));
+            }
+        }
+        __syncthreads();
+    }
+
+    if (do_inj) {
+        __shared__ float s_inj[4][8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = inj_acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            if ((tid & 31) == 0) s_inj[j][tid >> 5] = v;
+        }
+        __syncthreads();
+        if (tid < 4) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sum += s_inj[tid][w];
+            const float x = sum * 0.25f;
+            out_post_f32[m * 4 + tid] = 2.0f / (1.0f + __expf(-x));
+        }
+    }
+}
+
+// ============================================================================
 // 4. High-Bandwidth Decode/Verify HyperConnections (M in 1..8)
 //    - M == 1: 260-CTA 128t gr_down (8 coalesced uint4 passes) + 512-CTA 1-barrier
 //      zero-s_t gr_up (~6.5 + 6.6 us/layer -> -230 us across 81 calls!)
@@ -600,15 +718,22 @@ void launch_gated_residual_mix(
     int M,
     cudaStream_t stream
 ) {
-    ScratchBumpAllocator sb(scratch, 160ULL << 20);
+    ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
     float* normed_f32 = (M <= 8) ? sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM) : nullptr;
     auto*  normed_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
     auto*  t_f16      = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_RANK);
 
     // Step 1: optional fused residual apply_ + per-stream FP32 RMSNorm (1 + w)
-    dim3 grid_norm(M, ModelConfig::HC_MULT);
-    gr_apply_and_rmsnorm_kernel<<<grid_norm, 256, 0, stream>>>(
-        streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1, normed_f32, normed_f16, M);
+    if (M > 8) {
+        gr_apply_rmsnorm_inject_4h_kernel<<<M, 256, 0, stream>>>(
+            streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1,
+            gr.has_inject ? gr.inject : nullptr, normed_f16,
+            gr.has_inject ? out_post_f32 : nullptr, M);
+    } else {
+        dim3 grid_norm(M, ModelConfig::HC_MULT);
+        gr_apply_and_rmsnorm_kernel<<<grid_norm, 256, 0, stream>>>(
+            streams_f32, y_prev_f32, post_prev_f32, gr.hc_norm_plus1, normed_f32, normed_f16, M);
+    }
 
     if (M == 1) {
         const int down_rows = gr.has_inject ? (ModelConfig::HC_RANK + 4) : ModelConfig::HC_RANK;
@@ -659,19 +784,7 @@ void launch_gated_residual_mix(
         int n_t = M * ModelConfig::HC_RANK;
         gr_silu_div4_kernel<<<(n_t + 255) / 256, 256, 0, stream>>>(dm_f32, t_f16, n_t);
 
-        if (gr.has_inject) {
-            auto* inj_f32 = sb.alloc_typed<float>(static_cast<size_t>(M) * 4);
-            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                         4, M, ModelConfig::HC_FLAT_DIM,
-                         &alpha,
-                         gr.inject, CUDA_R_16F, ModelConfig::HC_FLAT_DIM,
-                         normed_f16, CUDA_R_16F, ModelConfig::HC_FLAT_DIM,
-                         &beta,
-                         inj_f32, CUDA_R_32F, 4,
-                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            int n_p = M * 4;
-            gr_post_2sig_div4_kernel<<<(n_p + 255) / 256, 256, 0, stream>>>(inj_f32, out_post_f32, n_p);
-        }
+        // gr.inject + 2*sigmoid(x/4) already fused into gr_apply_rmsnorm_inject_4h_kernel above!
 
         // FP32-accum -> FP16 output (exact precision + 2x smaller up_f16 DRAM traffic: 16 MiB vs 32 MiB!)
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,

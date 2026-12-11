@@ -654,6 +654,39 @@ void test_adaptive_spec_controller() {
     }
 }
 
+void test_photon_dsa_and_prefill_cli() {
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--photon", "/tmp/p.hfp",
+                              "--prefill-profile", "photon-dsa"};
+        auto opt = parse_serve_cli(7, argv);
+        check(opt.prefill_profile == "photon-dsa" && opt.unknown_flags.empty(),
+              "CLI --prefill-profile photon-dsa parsed cleanly");
+    }
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--photon", "/tmp/p.hfp",
+                              "--prefill-profile", "lossless", "--photon-dsa",
+                              "--photon-dsa-min-tail", "12288", "--photon-dsa-budget", "72",
+                              "--photon-dsa-turn-budget", "72", "--photon-dsa-max-coh", "2",
+                              "--photon-comp-bias", "2.0", "--prefill-chunk", "2048",
+                              "--exl3-cublas", "3", "--moe-fused-gather", "--moe-tile-m", "32"};
+        auto opt = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
+        check(opt.photon_dsa == 1 && opt.photon_dsa_min_tail == 12288 &&
+              opt.photon_dsa_budget == 72 && opt.photon_dsa_turn_budget == 72 &&
+              opt.photon_dsa_max_coh == 2 && opt.prefill_chunk == 2048 &&
+              opt.exl3_cublas_mode == 3 && opt.moe_fused_gather == 1 &&
+              opt.moe_tile_m == 32 && opt.unknown_flags.empty(),
+              "CLI individual PHOTON-DSA & prefill optimization flags parsed cleanly");
+    }
+    {
+        bool bad_prof = false, bad_cublas = false;
+        try { const char* argv[] = {"nefon-serve", "--prefill-profile", "invalid"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::invalid_argument&) { bad_prof = true; }
+        try { const char* argv[] = {"nefon-serve", "--exl3-cublas", "9"}; (void)parse_serve_cli(3, argv); }
+        catch (const std::invalid_argument&) { bad_cublas = true; }
+        check(bad_prof && bad_cublas, "CLI invalid --prefill-profile / --exl3-cublas throws invalid_argument");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -670,6 +703,7 @@ int main() {
     test_parallel_tool_cap_and_helpers();
     test_session_guest_policy();
     test_adaptive_spec_controller();
+    test_photon_dsa_and_prefill_cli();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

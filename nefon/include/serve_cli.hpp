@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,7 +19,79 @@ struct ServeCliOptions {
     bool show_help = false;
     bool show_version = false;
     std::vector<std::string> unknown_flags;
+
+    // User-selectable optimization & PHOTON path overrides (CLI flags take precedence over env vars)
+    std::string prefill_profile;        // "", "default", "lossless", "photon-dsa", "photon-dsa-fast"
+    int prefill_chunk = 0;              // 0 = unset; else 512..2048
+    int exl3_cublas_mode = -1;          // -1 = unset; 0=native trellis, 1=fp16 cublas, 2=fp16+wht, 3=bit-exact fp32 lossless
+    int moe_fused_gather = -1;          // -1 = unset; 0/1
+    int moe_tile_m = 0;                 // 0 = unset; 16/32/64
+    int photon_dsa = -1;                // -1 = unset; 0/1
+    int photon_dsa_min_tail = -1;       // -1 = unset; >= 0
+    int photon_dsa_budget = -1;         // -1 = unset; >= 0
+    int photon_dsa_turn_budget = -1;    // -1 = unset; >= 0
+    int photon_dsa_max_coh = -1;        // -1 = unset; >= 1
+    float photon_comp_bias = -1.0f;     // <0 = unset; >= 0.0
+    int photon_v4_mask = -1;            // -1 = unset; 0/1
+    int photon_dsa_debug = -1;          // -1 = unset; 0/1
 };
+
+inline void apply_serve_cli_env(const ServeCliOptions& opt) {
+    auto set_i = [](const char* k, int v) {
+        std::string s = std::to_string(v);
+        setenv(k, s.c_str(), 1);
+    };
+    auto set_f = [](const char* k, float v) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.4g", static_cast<double>(v));
+        setenv(k, buf, 1);
+    };
+
+    // 1. Apply high-level profile presets first (explicit individual flags override these below)
+    if (opt.prefill_profile == "default") {
+        setenv("HF_PREFILL_CHUNK", "1024", 1);
+        setenv("HF_EXL3_CUBLAS", "0", 1);
+        setenv("HF_MOE_FUSED_GATHER", "0", 1);
+        setenv("HF_PHOTON_DSA", "0", 1);
+    } else if (opt.prefill_profile == "lossless") {
+        setenv("HF_PREFILL_CHUNK", "2048", 1);
+        setenv("HF_EXL3_CUBLAS", "3", 1);
+        setenv("HF_MOE_TILE_M", "32", 1);
+        setenv("HF_MOE_FUSED_GATHER", "1", 1);
+    } else if (opt.prefill_profile == "photon-dsa") {
+        setenv("HF_PREFILL_CHUNK", "2048", 1);
+        setenv("HF_EXL3_CUBLAS", "3", 1);
+        setenv("HF_MOE_TILE_M", "32", 1);
+        setenv("HF_MOE_FUSED_GATHER", "1", 1);
+        setenv("HF_PHOTON_DSA", "1", 1);
+    } else if (opt.prefill_profile == "photon-dsa-fast") {
+        setenv("HF_PREFILL_CHUNK", "2048", 1);
+        setenv("HF_EXL3_CUBLAS", "3", 1);
+        setenv("HF_MOE_TILE_M", "32", 1);
+        setenv("HF_MOE_FUSED_GATHER", "1", 1);
+        setenv("HF_PHOTON_DSA", "1", 1);
+        setenv("HF_PHOTON_DSA_MIN_TAIL", "12288", 1);
+        setenv("HF_PHOTON_DSA_BUDGET", "72", 1);
+        setenv("HF_PHOTON_DSA_TURN_BUDGET", "72", 1);
+        setenv("HF_PHOTON_DSA_MAX_COH", "2", 1);
+        setenv("HF_PHOTON_COMP_BIAS", "2.0", 1);
+    }
+
+    // 2. Apply explicit individual CLI overrides
+    if (opt.prefill_chunk > 0)          set_i("HF_PREFILL_CHUNK", opt.prefill_chunk);
+    if (opt.exl3_cublas_mode >= 0)      set_i("HF_EXL3_CUBLAS", opt.exl3_cublas_mode);
+    if (opt.moe_fused_gather >= 0)      set_i("HF_MOE_FUSED_GATHER", opt.moe_fused_gather);
+    if (opt.moe_tile_m > 0)             set_i("HF_MOE_TILE_M", opt.moe_tile_m);
+    if (opt.photon_dsa >= 0)            set_i("HF_PHOTON_DSA", opt.photon_dsa);
+    if (opt.photon_dsa_min_tail >= 0)   set_i("HF_PHOTON_DSA_MIN_TAIL", opt.photon_dsa_min_tail);
+    if (opt.photon_dsa_budget >= 0)     set_i("HF_PHOTON_DSA_BUDGET", opt.photon_dsa_budget);
+    if (opt.photon_dsa_turn_budget >= 0) set_i("HF_PHOTON_DSA_TURN_BUDGET", opt.photon_dsa_turn_budget);
+    if (opt.photon_dsa_max_coh >= 0)    set_i("HF_PHOTON_DSA_MAX_COH", opt.photon_dsa_max_coh);
+    if (opt.photon_comp_bias >= 0.0f)   set_f("HF_PHOTON_COMP_BIAS", opt.photon_comp_bias);
+    if (opt.photon_v4_mask >= 0)        set_i("HF_PHOTON_V4_MASK", opt.photon_v4_mask);
+    if (opt.photon_dsa_debug > 0)       setenv("HF_PHOTON_DSA_DEBUG", "1", 1);
+    else if (opt.photon_dsa_debug == 0) unsetenv("HF_PHOTON_DSA_DEBUG");
+}
 
 inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
     ServeCliOptions opt;
@@ -61,6 +134,61 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.ecfg.photon_lazy_tiles = lt;
         }
         else if (a == "--photon-mode-b") opt.ecfg.photon_mode_b = true;
+        else if (a == "--prefill-profile") {
+            std::string p = next();
+            if (p != "default" && p != "lossless" && p != "photon-dsa" && p != "photon-dsa-fast") {
+                throw std::invalid_argument("--prefill-profile must be one of: default, lossless, photon-dsa, photon-dsa-fast");
+            }
+            opt.prefill_profile = p;
+        }
+        else if (a == "--prefill-chunk") {
+            int ch = std::stoi(next());
+            if (ch < 64 || ch > 4096) throw std::invalid_argument("--prefill-chunk must be in [64, 4096]");
+            opt.prefill_chunk = ch;
+            opt.ecfg.max_prefill_chunk = ch;
+        }
+        else if (a == "--exl3-cublas") {
+            int m = std::stoi(next());
+            if (m < 0 || m > 3) throw std::invalid_argument("--exl3-cublas must be 0..3");
+            opt.exl3_cublas_mode = m;
+        }
+        else if (a == "--moe-fused-gather") opt.moe_fused_gather = 1;
+        else if (a == "--no-moe-fused-gather") opt.moe_fused_gather = 0;
+        else if (a == "--moe-tile-m") {
+            int tm = std::stoi(next());
+            if (tm != 16 && tm != 32 && tm != 64) throw std::invalid_argument("--moe-tile-m must be 16, 32, or 64");
+            opt.moe_tile_m = tm;
+        }
+        else if (a == "--photon-dsa") opt.photon_dsa = 1;
+        else if (a == "--no-photon-dsa") opt.photon_dsa = 0;
+        else if (a == "--photon-dsa-min-tail") {
+            int mt = std::stoi(next());
+            if (mt < 0) throw std::invalid_argument("--photon-dsa-min-tail must be >= 0");
+            opt.photon_dsa_min_tail = mt;
+        }
+        else if (a == "--photon-dsa-budget") {
+            int b = std::stoi(next());
+            if (b < 0) throw std::invalid_argument("--photon-dsa-budget must be >= 0");
+            opt.photon_dsa_budget = b;
+        }
+        else if (a == "--photon-dsa-turn-budget") {
+            int tb = std::stoi(next());
+            if (tb < 0) throw std::invalid_argument("--photon-dsa-turn-budget must be >= 0");
+            opt.photon_dsa_turn_budget = tb;
+        }
+        else if (a == "--photon-dsa-max-coh") {
+            int mc = std::stoi(next());
+            if (mc < 1) throw std::invalid_argument("--photon-dsa-max-coh must be >= 1");
+            opt.photon_dsa_max_coh = mc;
+        }
+        else if (a == "--photon-comp-bias") {
+            float cb = std::stof(next());
+            if (cb < 0.0f) throw std::invalid_argument("--photon-comp-bias must be >= 0");
+            opt.photon_comp_bias = cb;
+        }
+        else if (a == "--photon-v4-mask") opt.photon_v4_mask = 1;
+        else if (a == "--no-photon-v4-mask") opt.photon_v4_mask = 0;
+        else if (a == "--photon-dsa-debug") opt.photon_dsa_debug = 1;
         else if (a == "--vram-kv-cap") opt.ecfg.vram_kv_cap_override = std::stoi(next());
         else if (a == "--vram-arena-mib") opt.ecfg.vram_arena_mib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
@@ -90,6 +218,11 @@ inline void print_serve_usage() {
                 "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] "
                 "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
+                "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "
+                "[--prefill-chunk <N>] [--exl3-cublas <0..3>] [--moe-fused-gather|--no-moe-fused-gather] [--moe-tile-m <16|32|64>] "
+                "[--photon-dsa|--no-photon-dsa] [--photon-dsa-min-tail <tok>] [--photon-dsa-budget <tiles>] "
+                "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
+                "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--think-budget <tok>] [--session-resume]\n");
 }
