@@ -657,8 +657,9 @@ void test_leaf_info(int device) {
         bool tiles_ok = (info.n_tiles == 4);
         for (int i = 0; tiles_ok && i < info.n_tiles; ++i) tiles_ok = (info.tiles[i] == tids[static_cast<size_t>(i)]);
         check(tiles_ok, "leaf carries the exact tiles attached to it, ascending");
-        std::vector<int> too_many(100);
-        for (int i = 0; i < 100; ++i) too_many[static_cast<size_t>(i)] = i;
+        const int n_too_many = PrefixRingCache::MAX_LEAF_TILES + 36;
+        std::vector<int> too_many(static_cast<size_t>(n_too_many));
+        for (int i = 0; i < n_too_many; ++i) too_many[static_cast<size_t>(i)] = i;
         ring.attach_tiles(hit, too_many);
         ring.restore_prefix(hit, g.st, g.kv, g.scratch, g.dma, g.compute, &info);
         bool clamp_ok = (info.n_tiles == PrefixRingCache::MAX_LEAF_TILES);
