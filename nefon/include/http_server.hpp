@@ -21,6 +21,14 @@ struct ServerConfig {
     int cap_max_tokens = 32768;
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
     std::string model_dir;        // model weights dir; enables the vision tower
+    // --- Multimodal (image/video) requests ---
+    // --no-vision: never load the vision tower; a request that carries an image
+    // or video block then fails with HTTP 400 instead of silently running the
+    // placeholder tokens through a text-only model.
+    bool vision_enabled = true;
+    int vision_max_attachments = 16;       // --vision-max-attachments (per request)
+    bool vision_allow_http = false;        // --vision-allow-http: ffmpeg fetches http(s) URLs (SSRF risk)
+    bool vision_allow_local_files = false; // --vision-allow-local-files: ffmpeg opens host paths
     // Cap on <think> tokens per request, so a turn still ends in an answer or tool call:
     // >0 fixed budget, 0 = half of the request's max_tokens, <0 off (the default: forcing
     // </think> changes what the model writes, so an operator has to ask for it).

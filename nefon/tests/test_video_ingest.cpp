@@ -1,13 +1,23 @@
-// Video/image ingestion (video_ingest): attachment extraction, preprocessing,
-// token planning, placeholders. CPU only, no ffmpeg / no model weights.
+// Video/image ingestion (video_ingest): attachment extraction, source policy,
+// container sniffing, preprocessing, token planning, placeholders, and the
+// ffmpeg/ffprobe subprocess layer. CPU only; the real-decode section is skipped
+// when ffmpeg is not installed.
 //
 // usage: test_video_ingest        Exit code: 0 = passed, 1 = failed.
 
 #include "video_ingest.hpp"
 
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <string>
+#include <vector>
 
 using namespace hf;
 
@@ -26,6 +36,16 @@ VideoFrame make_frame(int w, int h, uint8_t fill) {
     f.height = h;
     f.rgb.assign(static_cast<size_t>(w) * h * 3, fill);
     return f;
+}
+
+std::string read_head(const std::string& path) {
+    std::string out;
+    if (FILE* fp = std::fopen(path.c_str(), "rb")) {
+        char buf[64];
+        out.assign(buf, std::fread(buf, 1, sizeof(buf), fp));
+        std::fclose(fp);
+    }
+    return out;
 }
 
 } // namespace
@@ -120,6 +140,45 @@ int main() {
               "plan: midpoint timestamps at 1 fps");
     }
 
+    // --- 4b. Timestamps follow the FRAME clock, not the source fps -----------
+    {
+        // A 16 s / 30 fps video sampled to 16 frames sits at k seconds per frame.
+        // With PR #3 the timestamps were computed from source_fps (30) instead,
+        // i.e. 0.02 s, 0.08 s, ... for a 16 second clip.
+        VideoClip vid;
+        vid.kind = VisualKind::Video;
+        vid.source_fps = 30.0;
+        vid.duration_seconds = 16.0;
+        vid.sample_fps = 1.0;
+        for (int k = 0; k < 16; ++k) {
+            auto f = make_frame(32, 32, 200);
+            f.pts_seconds = static_cast<double>(k);
+            vid.frames.push_back(f);
+        }
+        auto vp = plan_visual_tokens(vid, cfg);
+        check(vp.timestamps.size() == 8, "plan: one timestamp per temporal patch (16 frames)");
+        check(vp.timestamps[0] == "<0.5 seconds>" && vp.timestamps[1] == "<2.5 seconds>" &&
+                  vp.timestamps[7] == "<14.5 seconds>",
+              "plan: timestamps use the sampled frame clock, not source_fps");
+        VisualAttachment va; va.kind = VisualKind::Video; va.source = "data:video/mp4;base64,AA";
+        auto vph = build_visual_placeholder(va, vp);
+        check(vph.rfind("<14.5 seconds><|vision_start|>", 0) == 0 || vph.find("<14.5 seconds><|vision_start|>") != std::string::npos,
+              "placeholder: last video group carries its own timestamp");
+    }
+
+    // --- 4c. count_visual_blocks ---------------------------------------------
+    {
+        nlohmann::json msgs = nlohmann::json::parse(R"([
+            {"role":"system","content":"sys"},
+            {"role":"user","content":"text"},
+            {"role":"user","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}]},
+            {"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA"}},
+                                      {"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"AA"}},
+                                      {"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA"}}]}])");
+        check(count_visual_blocks(msgs) == 4, "count_visual_blocks: 4 blocks across 2 messages");
+        check(count_visual_blocks(nlohmann::json::object()) == 0, "count_visual_blocks: non-array -> 0");
+    }
+
     // --- 5. Placeholders ------------------------------------------------------
     {
         VisualAttachment ia; ia.kind = VisualKind::Image; ia.source = "data:image/png;base64,AA";
@@ -148,6 +207,195 @@ int main() {
         check(n == 12, "placeholder: 12 video_pad tokens");
         check(vph.find("<|image_pad|>") == std::string::npos,
               "placeholder: video uses video_pad, not image_pad");
+    }
+
+    // --- 6. Source policy: data: only unless the operator opts in ------------
+    {
+        VisualSourcePolicy def;
+        check(detail::classify_source("data:image/png;base64,AAAA", def) == "data",
+              "policy: data: URI accepted by default");
+        auto refused = [](const std::string& src, const char* what) {
+            try { detail::classify_source(src, VisualSourcePolicy{}); return false; }
+            catch (const VisualSourceError& e) { std::printf("        -> %s\n", e.client_message().c_str()); return true; }
+        };
+        check(refused("/etc/hostname", "local"), "policy: bare local path refused by default");
+        check(refused("/home/user/private/photo.jpg", "local"), "policy: local image path refused by default");
+        check(refused("http://127.0.0.1:8080/health", "http"), "policy: http URL refused by default (SSRF)");
+        check(refused("https://example.com/x.png", "https"), "policy: https URL refused by default (SSRF)");
+        check(refused("file:///etc/hostname", "file"), "policy: file:// refused");
+        check(refused("concat:/etc/hostname|/x", "concat"), "policy: concat: refused");
+        check(refused("rtsp://10.0.0.1/stream", "rtsp"), "policy: rtsp:// refused");
+        check(refused("", "empty"), "policy: empty source refused");
+        check(refused(std::string("a\0b", 3), "nul"), "policy: NUL in source refused");
+
+        VisualSourcePolicy local;
+        local.allow_local_file = true;
+        check(detail::classify_source("/srv/media/clip.mp4", local) == "file",
+              "policy: --vision-allow-local-files accepts bare paths");
+        bool still = false;
+        try { detail::classify_source("http://x/y.png", local); } catch (const VisualSourceError&) { still = true; }
+        check(still, "policy: allowing local files does not allow http");
+
+        VisualSourcePolicy http;
+        http.allow_http = true;
+        check(detail::classify_source("http://127.0.0.1:9/a.png", http) == "http" &&
+                  detail::classify_source("HTTPS://x/y.mp4", http) == "http",
+              "policy: --vision-allow-http accepts http/https (case-insensitive scheme)");
+        still = false;
+        try { detail::classify_source("/etc/hostname", http); } catch (const VisualSourceError&) { still = true; }
+        check(still, "policy: allowing http does not allow local paths");
+
+        // decode entry points enforce it before any decoder runs.
+        bool thrown = false;
+        try { (void)load_image("/etc/hostname", VideoDecodeOptions{}); }
+        catch (const VisualSourceError& e) { thrown = std::string(e.client_message()).find("/etc") == std::string::npos; }
+        check(thrown, "load_image: local path refused, client message leaks no path");
+        thrown = false;
+        try { (void)decode_video("http://169.254.169.254/latest/meta-data", VideoDecodeOptions{}); }
+        catch (const VisualSourceError&) { thrown = true; }
+        check(thrown, "decode_video: metadata-service URL refused");
+    }
+
+    // --- 7. Container sniffing (playlists never reach the demuxer) -----------
+    {
+        const std::string png = std::string("\x89PNG\r\n\x1a\n", 8) + std::string(24, '\0');
+        const std::string jpg = std::string("\xff\xd8\xff\xe0", 4) + std::string(24, '\0');
+        const std::string webp = std::string("RIFF", 4) + std::string(4, '\0') + "WEBPVP8 " + std::string(16, '\0');
+        const std::string avi = std::string("RIFF", 4) + std::string(4, '\0') + "AVI LIST" + std::string(16, '\0');
+        std::string mp4(64, '\0');
+        std::memcpy(mp4.data() + 4, "ftypisom", 8);
+        check(detail::sniff_media_format(png) == "png", "sniff: PNG");
+        check(detail::sniff_media_format(jpg) == "jpeg", "sniff: JPEG");
+        check(detail::sniff_media_format(webp) == "webp", "sniff: WebP (not AVI: RIFF subtype)");
+        check(detail::sniff_media_format(avi) == "avi", "sniff: AVI");
+        check(detail::sniff_media_format(mp4) == "mp4", "sniff: MP4 (ftyp at offset 4)");
+        check(detail::sniff_media_format("#EXTM3U\n#EXT-X-TARGETDURATION:10\nfile:///etc/hostname\n") == "",
+              "sniff: M3U8 playlist is NOT a media container");
+        check(detail::sniff_media_format("ffconcat version 1.0\nfile '/etc/hostname'\n") == "",
+              "sniff: ffmpeg concat script is NOT a media container");
+        check(detail::sniff_media_format("<html><body>") == "" && detail::sniff_media_format("") == "",
+              "sniff: HTML / empty rejected");
+    }
+
+    // --- 8. Undecodable / non-media payloads fail with a clean error ---------
+    {
+        bool thrown = false;
+        try { (void)load_image("data:image/png;base64,AAAA", VideoDecodeOptions{}); }
+        catch (const VisualSourceError& e) {
+            thrown = true;
+            check(std::string(e.client_message()) == "unsupported image/video format",
+                  "load_image: 3 junk bytes -> 'unsupported image/video format'");
+        }
+        check(thrown, "load_image: junk data: URI throws VisualSourceError");
+        thrown = false;
+        try { (void)load_image("data:image/png,%89PNG%0D%0A", VideoDecodeOptions{}); }
+        catch (const VisualSourceError& e) { thrown = std::string(e.client_message()).find("base64") != std::string::npos; }
+        check(thrown, "load_image: non-base64 data URI is rejected explicitly");
+        // An M3U8 playlist with a valid media type label must not reach ffmpeg either.
+        std::string m3u8 = "#EXTM3U\n#EXTINF:4.0,\nfile:///etc/hostname\n#EXT-X-ENDLIST\n";
+        std::string b64;
+        static const char* A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (size_t i = 0; i < m3u8.size(); i += 3) {
+            uint32_t v = static_cast<uint8_t>(m3u8[i]) << 16;
+            if (i + 1 < m3u8.size()) v |= static_cast<uint8_t>(m3u8[i + 1]) << 8;
+            if (i + 2 < m3u8.size()) v |= static_cast<uint8_t>(m3u8[i + 2]);
+            b64 += A[(v >> 18) & 63]; b64 += A[(v >> 12) & 63];
+            b64 += (i + 1 < m3u8.size()) ? A[(v >> 6) & 63] : '=';
+            b64 += (i + 2 < m3u8.size()) ? A[v & 63] : '=';
+        }
+        thrown = false;
+        try { (void)decode_video("data:video/mp4;base64," + b64, VideoDecodeOptions{}); }
+        catch (const VisualSourceError& e) { thrown = std::string(e.client_message()) == "unsupported image/video format"; }
+        check(thrown, "decode_video: labelled video/mp4 but an M3U8 playlist -> refused before ffmpeg");
+    }
+
+    // --- 9. Subprocess timeout + non-zero exit --------------------------------
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        bool timed_out = false;
+        try { (void)detail::run_capture_timed({"/bin/sleep", "30"}, 400, nullptr); }
+        catch (const VisualSourceError& e) { timed_out = std::string(e.client_message()).find("timed out") != std::string::npos; }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        check(timed_out && ms < 3000.0, "run_capture_timed: 'sleep 30' is killed at the 400 ms deadline");
+        std::string tail;
+        bool failed = false;
+        try { (void)detail::run_capture_timed({"/bin/sh", "-c", "echo boom >&2; exit 3"}, 5000, &tail); }
+        catch (const VisualSourceError&) { failed = true; }
+        check(failed, "run_capture_timed: non-zero exit throws VisualSourceError");
+        std::string out = detail::run_capture_timed({"/bin/echo", "-n", "ok"}, 5000, &tail);
+        check(out == "ok", "run_capture_timed: stdout captured");
+        failed = false;
+        try { (void)detail::run_capture_timed({"/nonexistent/binary/xyz"}, 5000, &tail); }
+        catch (const VisualSourceError&) { failed = true; }
+        check(failed, "run_capture_timed: missing binary throws VisualSourceError (ENOENT)");
+        // No shell: metacharacters are literal argv.
+        out = detail::run_capture_timed({"/bin/echo", "-n", "a;touch /tmp/pwned $(id) `x`"}, 5000, &tail);
+        check(out == "a;touch /tmp/pwned $(id) `x`", "run_capture_timed: argv is passed without a shell");
+    }
+
+    // --- 10. Real ffmpeg/ffprobe decode (skipped when not installed) ---------
+    {
+        std::string tail;
+        bool have_ffmpeg = true;
+        try { (void)detail::run_capture_timed({"ffmpeg", "-version"}, 15000, &tail); (void)detail::run_capture_timed({"ffprobe", "-version"}, 15000, &tail); }
+        catch (const VisualSourceError&) { have_ffmpeg = false; }
+        if (!have_ffmpeg) {
+            std::printf("  [skip] ffmpeg/ffprobe not installed; skipping real decode checks\n");
+        } else {
+            auto make_tmp = [](const std::string& bytes) {
+                std::string p = (std::filesystem::temp_directory_path() / "nefon_vi_test_XXXXXX").string();
+                std::vector<char> buf(p.begin(), p.end()); buf.push_back('\0');
+                int fd = ::mkstemp(buf.data());
+                if (fd < 0) throw std::runtime_error("mkstemp failed");
+                ssize_t left = static_cast<ssize_t>(bytes.size());
+                const char* d = bytes.data();
+                while (left > 0) { ssize_t w = ::write(fd, d, static_cast<size_t>(left)); if (w <= 0) break; d += w; left -= w; }
+                ::close(fd);
+                return std::string(buf.data());
+            };
+            struct Tmp { std::string p; ~Tmp() { if (!p.empty()) std::remove(p.c_str()); } };
+            Tmp png{make_tmp(detail::run_capture_timed(
+                {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x48", "-frames:v", "1",
+                 "-c:v", "png", "-f", "image2pipe", "-"}, 30000, &tail))};
+            Tmp mp4{make_tmp(detail::run_capture_timed(
+                {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=green:s=64x48:r=30:d=16",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov",
+                 "-f", "mp4", "-"}, 120000, &tail))};
+            Tmp jpg{make_tmp(detail::run_capture_timed(
+                {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x48", "-frames:v", "1",
+                 "-c:v", "mjpeg", "-f", "mjpeg", "-"}, 30000, &tail))};
+            check(!png.p.empty() && detail::sniff_media_format(read_head(png.p)) == "png", "ffmpeg: generated PNG fixture");
+            check(!mp4.p.empty() && detail::sniff_media_format(read_head(mp4.p)) == "mp4", "ffmpeg: generated MP4 fixture (16 s @ 30 fps)");
+
+            VideoDecodeOptions o;  // default: 16 frames, side 448
+            o.sources.allow_local_file = true;
+            VideoFrame f = load_image(png.p, o);
+            check(f.width == 448 && f.height == 352, "load_image: 64x48 -> 448x352 (longest side 448, /32)");
+            check(f.rgb.size() == 448u * 352u * 3u && f.rgb[0] > 235 && f.rgb[1] < 24 && f.rgb[2] < 24,
+                  "load_image: pixels decoded as RGB24 (red stays red)");
+            f = load_image(jpg.p, o);
+            check(f.width == 448 && f.rgb.size() == 448u * 352u * 3u && f.rgb[2] > 200 && f.rgb[0] < 40,
+                  "load_image: JPEG fixture decodes (blue)");
+
+            VideoClip clip = decode_video(mp4.p, o);
+            check(clip.frames.size() == 16, "decode_video: 16 s clip sampled to 16 frames");
+            check(std::abs(clip.sample_fps - 1.0) < 0.05 && std::abs(clip.source_fps - 30.0) < 0.1,
+                  "decode_video: sample_fps=1.0 recorded, source_fps=30.0");
+            bool pts_ok = true;
+            for (size_t k = 0; k < clip.frames.size(); ++k) {
+                if (std::abs(clip.frames[k].pts_seconds - static_cast<double>(k)) > 1e-6 || clip.frames[k].rgb.size() != 448u * 352u * 3u) pts_ok = false;
+            }
+            check(pts_ok, "decode_video: frame k sits at k seconds");
+            auto plan = plan_visual_tokens(clip, cfg);
+            check(plan.timestamps.size() == 8 && plan.timestamps[0] == "<0.5 seconds>" &&
+                      plan.timestamps[7] == "<14.5 seconds>" && plan.n_video_pads == 8 * 14 * 11,
+                  "decode_video: real clip -> timestamps 0.5..14.5 s, 8*(14*11) video pads");
+
+            // A local path that is not media is refused before ffmpeg (opt-in mode).
+            bool thrown = false;
+            try { (void)load_image("/etc/hostname", o); } catch (const VisualSourceError&) { thrown = true; }
+            check(thrown, "load_image: opt-in local path that is not media -> refused");
+        }
     }
 
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "PASSED\n", g_fail);

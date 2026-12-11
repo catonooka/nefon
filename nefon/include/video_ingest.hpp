@@ -1,25 +1,28 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "json.hpp"
-
 namespace hf {
 
 // ---------------------------------------------------------------------------
 // Video / image ingestion for multimodal chat requests (C++20, CPU-only).
 //
 // Pipeline:
-//   1. extract_visual_attachments()  — walk OpenAI/Anthropic message arrays,
-//      collect image_url / video_url / image / video blocks with their source.
-//   2. decode_video() / load_image() — ffmpeg CLI decode to raw RGB24 frames,
+//   1. resolve_visual_source()     — map one image/video content block (OpenAI or
+//      Anthropic shape) to a fetchable source string; extract_visual_attachments()
+//      walks a whole messages array and count_visual_blocks() sizes a request.
+//   2. classify_source()           — enforce VisualSourcePolicy (data: URI vs
+//      http(s) URL vs local path) BEFORE anything reaches ffmpeg.
+//   3. decode_video() / load_image() — ffmpeg CLI decode to raw RGB24 frames,
 //      evenly sampled, scaled to a multiple of 32 px within the pixel budget.
-//   3. preprocess_clip()             — normalize (x - mean) / std, pair frames
-//      into temporal patches (temporal_patch_size), lay out [T, H, W, 3] float.
-//   4. plan_visual_tokens()          — compute the <|image_pad|> / <|video_pad|>
-//      token counts the chat encoder must emit (matches processing_qwen4.py).
+//   4. preprocess_clip()           — normalize (x - mean) / std, pair frames
+//      into temporal patches (temporal_patch_size), lay out [T, tp, H, W, 3].
+//   5. plan_visual_tokens()        — compute the <|image_pad|> / <|video_pad|>
+//      counts the chat encoder must emit.
 // ---------------------------------------------------------------------------
 
 enum class VisualKind { Image, Video };
@@ -35,7 +38,7 @@ struct VisualAttachment {
 struct VideoFrame {
     int width = 0;
     int height = 0;
-    double pts_seconds = 0.0;        // presentation timestamp
+    double pts_seconds = 0.0;        // presentation timestamp on the video clock
     std::vector<uint8_t> rgb;        // width * height * 3
     size_t bytes() const { return rgb.size(); }
 };
@@ -46,12 +49,14 @@ struct VideoClip {
     VisualKind kind = VisualKind::Video;
     double source_fps = 0.0;         // 0 when unknown
     double duration_seconds = 0.0;   // 0 when unknown
+    double sample_fps = 0.0;         // effective rate of `frames` as decoded (0 = unknown)
     std::vector<VideoFrame> frames;  // chronological, already scaled
 
     size_t frame_count() const { return frames.size(); }
-    // Number of temporal patches (frame pairs) after preprocessing.
+    // Number of temporal patches (frame pairs) after preprocessing. An odd tail
+    // frame is paired with a repeat of itself.
     size_t temporal_patches() const {
-        return (frames.size() + 1) / 2; // odd tail frame gets a zero-padded pair
+        return (frames.size() + 1) / 2;
     }
 };
 
@@ -74,37 +79,71 @@ struct VisualPreprocessConfig {
     }
 };
 
+// Where a visual block's `source` may point. A `data:` URI is decoded here and
+// handed to ffmpeg through a private temp file. Everything else is passed to
+// ffmpeg verbatim, so it is refused unless an operator opts in: a bare path lets
+// a client read any image/video on the host, and an http(s) URL turns the server
+// into an SSRF proxy (ffmpeg follows redirects and opens private ranges).
+struct VisualSourcePolicy {
+    bool allow_data_uri = true;
+    bool allow_http = false;        // http:// https:// — ffmpeg performs the fetch
+    bool allow_local_file = false;  // bare filesystem path (no URL scheme)
+};
+
 // Options for ffmpeg frame extraction.
 struct VideoDecodeOptions {
     int max_frames = 16;             // evenly-sampled frame cap
     int target_side = 448;           // requested output side (aligned internally)
     double sample_fps = 0.0;         // >0: sample at this fps instead of max_frames
+    VisualSourcePolicy sources;      // what `source` may reference
+    int subprocess_timeout_ms = 60000; // wall-clock cap for each ffmpeg/ffprobe run
+};
+
+// Something wrong with the media a client sent (disallowed source, unsupported
+// container, undecodable payload, decode timeout). `what()` goes to the server
+// log; `client_message()` is safe to return in an HTTP error body.
+class VisualSourceError : public std::runtime_error {
+public:
+    VisualSourceError(std::string client_message, std::string detail)
+        : std::runtime_error(std::move(detail)), client_(std::move(client_message)) {}
+    const std::string& client_message() const noexcept { return client_; }
+private:
+    std::string client_;
 };
 
 // ---------------------------------------------------------------------------
 // 1. Message parsing
 // ---------------------------------------------------------------------------
 
-// Collect every image/video block from OpenAI-style messages.
-// Handles content arrays with blocks of type:
-//   image_url / image  -> {"url": ...} or {"source": {"type":"base64","data":...}}
-//   video_url / video  -> {"url": ...} or list of frame URLs or {"source": ...}
-// Returns attachments in message order; `source` is resolved to a fetchable
-// string (data URI kept as-is, http URL kept, local path kept).
+// Fetchable source string of one image/video content block ("" when the block
+// carries no usable source). Handles the OpenAI shapes
+//   {"type":"image_url","image_url":{"url":...}} / {"type":"video_url",...}
+// the Anthropic shape
+//   {"type":"image","source":{"type":"base64","media_type":...,"data":...}}
+//   {"type":"image","source":{"type":"url","url":...}}
+// and (for video) an Anthropic-style list of frames under "video", of which only
+// the first frame is used.
+std::string resolve_visual_source(const nlohmann::json& part, VisualKind kind);
+
+// Collect every image/video block from OpenAI/Anthropic-style messages, in order.
 std::vector<VisualAttachment> extract_visual_attachments(const nlohmann::json& messages);
+
+// Number of image/video content blocks in a messages array (request-size check).
+size_t count_visual_blocks(const nlohmann::json& messages);
 
 // ---------------------------------------------------------------------------
 // 2. Decoding (ffmpeg CLI)
 // ---------------------------------------------------------------------------
 
-// Decode a video into `opts.max_frames` evenly-sampled RGB frames scaled to
-// a 32-aligned side. `source` may be a data: URI, http(s) URL, or local path.
-// Throws std::runtime_error on decode failure.
+// Decode a video into `opts.max_frames` evenly-sampled RGB frames scaled to a
+// 32-aligned side. `source` may be a data: URI (default), an http(s) URL or a
+// local path, subject to `opts.sources`. Throws VisualSourceError when the
+// source is not allowed or cannot be decoded.
 VideoClip decode_video(const std::string& source,
                        const VideoDecodeOptions& opts = {},
                        const VisualPreprocessConfig& cfg = {});
 
-// Decode a single image into one RGB frame (same scaling rules).
+// Decode a single image into one RGB frame (same scaling and source rules).
 VideoFrame load_image(const std::string& source,
                       const VideoDecodeOptions& opts = {},
                       const VisualPreprocessConfig& cfg = {});
@@ -113,14 +152,13 @@ VideoFrame load_image(const std::string& source,
 // 3. Preprocessing
 // ---------------------------------------------------------------------------
 
-// Normalized float tensor for the vision tower: [T, tp, H, W, 3] where T is
-// the number of temporal patches and tp = temporal_patch_size frames are kept
-// stacked per patch (the conv3d patch_embed consumes them separately).
+// Normalized float tensor for the vision tower: [T, H, W, 3] per temporal patch,
+// with the tp = temporal_patch_size frames of a patch stacked consecutively
+// (the conv3d patch_embed consumes them separately).
 // Pixel value v -> (v/255 - mean) / std.
-// Frames are paired by temporal_patch_size (odd tail padded with the last
-// frame). Returns the flat buffer plus the patch grid for token planning.
+// Frames are paired by temporal_patch_size (an odd tail repeats the last frame).
 struct PreprocessedClip {
-    std::vector<float> pixels;       // [T, H, W, 3] normalized
+    std::vector<float> pixels;       // [T * tp, H, W, 3] normalized
     int width = 0;                   // per-frame width  (32-aligned)
     int height = 0;                  // per-frame height (32-aligned)
     int temporal_patches = 0;        // T
@@ -132,7 +170,7 @@ PreprocessedClip preprocess_clip(const VideoClip& clip,
                                  const VisualPreprocessConfig& cfg = {});
 
 // ---------------------------------------------------------------------------
-// 4. Token planning (matches processing_qwen4.py replace_image/video_token)
+// 4. Token planning
 // ---------------------------------------------------------------------------
 
 struct VisualTokenPlan {
@@ -144,14 +182,38 @@ struct VisualTokenPlan {
     std::vector<std::string> timestamps;
 };
 
-// Compute the pad-token plan for one attachment given its decoded clip.
+// Compute the pad-token plan for one attachment given its decoded clip. Video
+// timestamps are the midpoint of each frame pair on the frame clock
+// (VideoFrame::pts_seconds as resampled by decode_video), NOT the source fps.
 VisualTokenPlan plan_visual_tokens(const VideoClip& clip,
                                    const VisualPreprocessConfig& cfg = {});
 
 // Build the full placeholder text for one attachment (vision_start ... vision_end
 // wrappers included, timestamps for video), ready to splice into the prompt.
-// `plan` comes from plan_visual_tokens().
 std::string build_visual_placeholder(const VisualAttachment& att,
                                      const VisualTokenPlan& plan);
 
+// ---------------------------------------------------------------------------
+// Building blocks shared with unit tests (not part of the request API).
+// ---------------------------------------------------------------------------
+namespace detail {
+
+// Run argv[0] directly (never through a shell), capture stdout. Throws
+// VisualSourceError when the process cannot be started, exits non-zero or runs
+// longer than timeout_ms (it is then SIGKILLed). `stderr_tail` (optional) gets
+// the last few KB of the child's stderr.
+std::string run_capture_timed(const std::vector<std::string>& argv, int timeout_ms,
+                              std::string* stderr_tail);
+
+// Enforce `policy` on `source`. Returns "data", "http" or "file".
+// Throws VisualSourceError when the source is not allowed.
+std::string classify_source(const std::string& source, const VisualSourcePolicy& policy);
+
+// Classify a media payload by its magic bytes: "png", "jpeg", "gif", "webp",
+// "bmp", "tiff", "mp4", "mkv", "avi", "ts", "ogg", "flv" — or "" when it is not
+// a recognised image/video container (in particular playlists such as M3U8 or
+// ffmpeg concat scripts, which ffmpeg would follow to other files/URLs).
+std::string sniff_media_format(const std::string& bytes);
+
+} // namespace detail
 } // namespace hf

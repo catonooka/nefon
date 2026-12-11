@@ -3,6 +3,7 @@
 #include "server_helpers.hpp"
 #include "session_policy.hpp"
 #include "serve_cli.hpp"
+#include "video_ingest.hpp"
 #include "json.hpp"
 
 #include <cstdio>
@@ -687,6 +688,60 @@ void test_photon_dsa_and_prefill_cli() {
     }
 }
 
+void test_multimodal_cli_and_anthropic_blocks() {
+    // --- CLI: secure defaults, explicit opt-ins, validation -----------------
+    {
+        const char* argv[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt = parse_serve_cli(3, argv);
+        check(opt.scfg.vision_enabled && opt.scfg.vision_max_attachments == 16 &&
+                  !opt.scfg.vision_allow_http && !opt.scfg.vision_allow_local_files &&
+                  opt.scfg.cap_max_tokens == 32768,
+              "CLI multimodal defaults: vision on, 16 attachments, no http, no local files");
+        const char* argv2[] = {"nefon-serve", "--model", "/tmp/m", "--no-vision",
+                               "--vision-max-attachments", "3", "--vision-allow-http",
+                               "--vision-allow-local-files", "--cap-max-tokens", "777"};
+        auto o2 = parse_serve_cli(static_cast<int>(sizeof(argv2) / sizeof(argv2[0])), argv2);
+        check(!o2.scfg.vision_enabled && o2.scfg.vision_max_attachments == 3 &&
+                  o2.scfg.vision_allow_http && o2.scfg.vision_allow_local_files &&
+                  o2.scfg.cap_max_tokens == 777 && o2.unknown_flags.empty(),
+              "CLI --no-vision/--vision-max-attachments/--vision-allow-*/--cap-max-tokens parsed cleanly");
+        bool bad_n = false;
+        try { const char* argv3[] = {"nefon-serve", "--vision-max-attachments", "0"}; (void)parse_serve_cli(3, argv3); }
+        catch (const std::invalid_argument&) { bad_n = true; }
+        check(bad_n, "CLI --vision-max-attachments 0 throws invalid_argument");
+    }
+    // --- Anthropic: image/video blocks must survive conversion --------------
+    {
+        const json img = {{"type", "image"}, {"source", {{"type", "base64"}, {"media_type", "image/png"}, {"data", "iVBOR"}}}};
+        const json vid = {{"type", "video"}, {"source", {{"type", "base64"}, {"media_type", "video/mp4"}, {"data", "AAAA"}}}};
+        const json req = json::parse(R"({"messages":[{"role":"user","content":[
+            {"type":"text","text":"first"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBOR"}},
+            {"type":"text","text":"second"},
+            {"type":"video","source":{"type":"base64","media_type":"video/mp4","data":"AAAA"}}]}]})");
+        json o_msgs, o_tools;
+        convert_anthropic_to_openai(req, o_msgs, o_tools);
+        bool ok = o_msgs.size() == 1 && o_msgs[0]["content"].is_array() && o_msgs[0]["content"].size() == 4;
+        if (ok) {
+            const auto& c = o_msgs[0]["content"];
+            ok = c[0] == json({{"type", "text"}, {"text", "first"}}) && c[1] == img &&
+                 c[2] == json({{"type", "text"}, {"text", "second"}}) && c[3] == vid;
+        }
+        check(ok, "Anthropic text/image/text/video blocks are preserved in order");
+        check(ok && count_visual_blocks(o_msgs) == 2, "count_visual_blocks sees the 2 visual blocks");
+    }
+    // --- Anthropic: text-only user message is unchanged (string content) ----
+    {
+        const json req = json::parse(R"({"messages":[{"role":"user","content":[
+            {"type":"text","text":"a"},{"type":"text","text":"b"}]}]})");
+        json o_msgs, o_tools;
+        convert_anthropic_to_openai(req, o_msgs, o_tools);
+        check(o_msgs.size() == 1 && o_msgs[0]["content"].is_string() && o_msgs[0]["content"] == "a\nb",
+              "Anthropic text-only content still collapses to a string");
+        check(count_visual_blocks(o_msgs) == 0, "count_visual_blocks ignores text-only requests");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -704,6 +759,7 @@ int main() {
     test_session_guest_policy();
     test_adaptive_spec_controller();
     test_photon_dsa_and_prefill_cli();
+    test_multimodal_cli_and_anthropic_blocks();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

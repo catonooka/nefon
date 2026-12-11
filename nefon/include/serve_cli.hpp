@@ -204,6 +204,14 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.scfg.cap_max_tokens = cap;
         }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
+        else if (a == "--no-vision") opt.scfg.vision_enabled = false;
+        else if (a == "--vision-max-attachments") {
+            int n = std::stoi(next());
+            if (n < 1) throw std::invalid_argument("--vision-max-attachments must be >= 1");
+            opt.scfg.vision_max_attachments = n;
+        }
+        else if (a == "--vision-allow-http") opt.scfg.vision_allow_http = true;
+        else if (a == "--vision-allow-local-files") opt.scfg.vision_allow_local_files = true;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
@@ -229,7 +237,9 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--think-budget <tok>] [--session-resume]\n");
+                "[--think-budget <tok>] [--session-resume]\n"
+                "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
+                "       [--no-vision] [--vision-max-attachments 16] [--vision-allow-http] [--vision-allow-local-files]\n");
 }
 
 } // namespace hf

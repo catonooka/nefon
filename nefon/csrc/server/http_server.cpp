@@ -222,6 +222,28 @@ struct VisualOverrideGuard {
     ~VisualOverrideGuard() { clear(); }
 };
 
+// A request carries image/video blocks but this server has no vision tower.
+struct VisionUnavailable {};
+
+// Error body for a rejected visual input. `client_message` never contains host
+// paths, tool names or decoder output.
+void respond_invalid_visual(httplib::Response& res, const std::string& client_message,
+                             const std::string& code, bool is_anthropic) {
+    if (is_anthropic) {
+        res.set_content(nlohmann::json{
+            {"type", "error"},
+            {"error", {{"type", "invalid_request_error"}, {"message", client_message}}}
+        }.dump(), "application/json");
+    } else {
+        res.set_content(nlohmann::json{{"error", {
+            {"message", client_message},
+            {"type", "invalid_request_error"},
+            {"param", "messages"},
+            {"code", code}
+        }}}.dump(), "application/json");
+    }
+}
+
 } // namespace
 
 OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
@@ -230,18 +252,25 @@ OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
     : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {
     // Eagerly load the vision tower when a model directory is provided so the
     // first multimodal request doesn't pay the weight-load cost. Failure is
-    // non-fatal: the server keeps serving text-only requests (visual blocks
-    // still expand to their token placeholders, just without ViT embeddings).
-    if (!cfg_.model_dir.empty()) {
+    // non-fatal for text traffic: the server keeps serving, and a request that
+    // carries image/video blocks is answered with HTTP 400 (vision_unavailable)
+    // instead of running bare placeholder tokens through a text-only model.
+    if (cfg_.vision_enabled && !cfg_.model_dir.empty()) {
         try {
             vision_ = std::make_unique<VisionTower>();
             vision_->load_from_model_dir(cfg_.model_dir);
+            if (static_cast<int>(vision_->config().out_hidden_size) != ModelConfig::HIDDEN_SIZE) {
+                throw std::runtime_error("vision out_hidden_size " +
+                                         std::to_string(vision_->config().out_hidden_size) +
+                                         " != language hidden size " +
+                                         std::to_string(ModelConfig::HIDDEN_SIZE));
+            }
             std::fprintf(stderr, "[nefon-serve] vision tower loaded from %s\n",
                          cfg_.model_dir.c_str());
         } catch (const std::exception& e) {
             std::fprintf(stderr,
                          "[nefon-serve] vision tower load failed (%s); "
-                         "multimodal requests fall back to placeholder tokens\n",
+                         "image/video requests will be rejected with HTTP 400\n",
                          e.what());
             vision_.reset();
         }
@@ -253,38 +282,16 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
                                        std::vector<float>& out_rows) const {
     if (!messages.is_array() || !vision_ || !vision_->loaded()) return false;
 
-    // Resolve a visual block's fetchable source (mirrors extract_visual_attachments).
-    auto resolve_source = [](const nlohmann::json& part, VisualKind kind) -> std::string {
-        const bool is_image = (kind == VisualKind::Image);
-        const char* obj_key = is_image ? "image_url" : "video_url";
-        if (part.contains(obj_key) && part[obj_key].is_object()) {
-            return part[obj_key].value("url", "");
-        }
-        if (part.contains("source") && part["source"].is_object()) {
-            const auto& src = part["source"];
-            if (src.value("type", "") == "base64" && src.contains("data")) {
-                const std::string mt = is_image ? src.value("media_type", "image/png")
-                                                : src.value("media_type", "video/mp4");
-                return "data:" + mt + ";base64," + src["data"].get<std::string>();
-            }
-            if (src.contains("url")) return src["url"].get<std::string>();
-        }
-        // Anthropic-style list of frame images under "video".
-        if (!is_image && part.contains("video") && part["video"].is_array()) {
-            for (const auto& fr : part["video"]) {
-                if (fr.is_object() && fr.contains("source") && fr["source"].is_object()) {
-                    const auto& src = fr["source"];
-                    if (src.value("type", "") == "base64" && src.contains("data")) {
-                        const std::string mt = src.value("media_type", "image/png");
-                        return "data:" + mt + ";base64," + src["data"].get<std::string>();
-                    }
-                }
-            }
-        }
-        return "";
-    };
+    VideoDecodeOptions dopts; // defaults: 16 frames, side 448, 60 s decode timeout
+    dopts.sources.allow_http = cfg_.vision_allow_http;
+    dopts.sources.allow_local_file = cfg_.vision_allow_local_files;
+    const size_t n_visual = count_visual_blocks(messages);
+    if (static_cast<int>(n_visual) > cfg_.vision_max_attachments)
+        throw VisualSourceError("too many images/videos in one request",
+                                "request carries " + std::to_string(n_visual) +
+                                    " visual blocks; the server cap is " +
+                                    std::to_string(cfg_.vision_max_attachments));
 
-    const VideoDecodeOptions dopts;      // defaults: 16 frames, side 448
     const VisualPreprocessConfig pcfg;   // Qwen4 preprocessor defaults
     const size_t H = vision_->config().out_hidden_size;
 
@@ -307,8 +314,12 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
             else if (t == "video" || t == "video_url") kind = VisualKind::Video;
             else continue;
 
-            const std::string source = resolve_source(part, kind);
-            if (source.empty()) continue;
+            const std::string source = resolve_visual_source(part, kind);
+            if (source.empty()) {
+                throw VisualSourceError("image/video block has no usable source",
+                                        std::string("content block of type '") + t +
+                                            "' carries neither image_url/video_url url nor a base64 source");
+            }
             any = true;
 
             VisualAttachment att;
@@ -494,6 +505,9 @@ void OpenAiHttpServer::run() {
                 return f;
             }()},
             {"vision_enabled", vision_ && vision_->loaded()},
+            {"vision_max_attachments", cfg_.vision_max_attachments},
+            {"vision_allow_http", cfg_.vision_allow_http},
+            {"vision_allow_local_files", cfg_.vision_allow_local_files},
             {"think_budget", cfg_.think_budget},
             {"model_id", cfg_.model_id},
             {"busy", busy_.load()},
@@ -617,7 +631,8 @@ void OpenAiHttpServer::run() {
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
             nlohmann::json render_msgs = body["messages"];
-            if (vision_ && vision_->loaded()) {
+            if (count_visual_blocks(body["messages"]) > 0) {
+                if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
                 has_visuals = prepare_visuals(body["messages"], render_msgs, visual_rows);
             }
             prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
@@ -632,6 +647,19 @@ void OpenAiHttpServer::run() {
                     prefill_forced_tool = true;
                 }
             }
+        } catch (const VisionUnavailable&) {
+            ++err_count_;
+            res.status = 400;
+            respond_invalid_visual(res, "image/video input is not available: the vision tower is not loaded "
+                                        "on this server (start without --no-vision and with a multimodal model)",
+                                   "vision_unavailable", /*is_anthropic=*/false);
+            return;
+        } catch (const VisualSourceError& e) {
+            ++err_count_;
+            std::fprintf(stderr, "[Vision] rejected visual input: %s\n", e.what());
+            res.status = 400;
+            respond_invalid_visual(res, e.client_message(), "invalid_image", /*is_anthropic=*/false);
+            return;
         } catch (const std::exception& e) {
             ++err_count_;
             res.status = 400;
@@ -1217,7 +1245,8 @@ void OpenAiHttpServer::run() {
             convert_anthropic_to_openai(body, o_msgs, tools);
             preserve_anthropic_tool_input_order(req.body, o_msgs);
             render_msgs = o_msgs;
-            if (vision_ && vision_->loaded()) {
+            if (count_visual_blocks(o_msgs) > 0) {
+                if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
                 has_visuals = prepare_visuals(o_msgs, render_msgs, visual_rows);
             }
             tool_choice = parse_tool_choice(body, tools, /*is_anthropic=*/true);
@@ -1236,6 +1265,19 @@ void OpenAiHttpServer::run() {
                     prefill_forced_tool = true;
                 }
             }
+        } catch (const VisionUnavailable&) {
+            ++err_count_;
+            res.status = 400;
+            respond_invalid_visual(res, "image/video input is not available: the vision tower is not loaded "
+                                        "on this server (start without --no-vision and with a multimodal model)",
+                                   "vision_unavailable", /*is_anthropic=*/true);
+            return;
+        } catch (const VisualSourceError& e) {
+            ++err_count_;
+            std::fprintf(stderr, "[Vision] rejected visual input: %s\n", e.what());
+            res.status = 400;
+            respond_invalid_visual(res, e.client_message(), "invalid_image", /*is_anthropic=*/true);
+            return;
         } catch (const std::exception& e) {
             ++err_count_;
             res.status = 400;
