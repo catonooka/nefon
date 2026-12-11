@@ -112,6 +112,17 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--device") opt.ecfg.device_id = std::stoi(next());
         else if (a == "--no-prefix-ring") opt.ecfg.alloc_prefix_ring = false;
         else if (a == "--prefix-ring-gib") opt.ecfg.prefix_ring_gib = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--prefix-kv-pct") {
+            int pct = std::stoi(next());
+            if (pct < 50 || pct > 92) throw std::invalid_argument("--prefix-kv-pct must be in [50, 92]");
+            opt.ecfg.prefix_kv_pct = pct;
+        }
+        else if (a == "--prefix-spill-dir") opt.ecfg.prefix_spill_dir = next();
+        else if (a == "--prefix-spill-gib") {
+            size_t gib = static_cast<size_t>(std::stoull(next()));
+            if (gib < 1) throw std::invalid_argument("--prefix-spill-gib must be >= 1");
+            opt.ecfg.prefix_spill_gib = gib;
+        }
         else if (a == "--tier2-kv") opt.ecfg.alloc_tier2_cold_kv = true;
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
@@ -251,7 +262,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
 inline void print_serve_usage() {
     std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
-                "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] [--no-ngram-draft] "
+                "[--no-prefix-ring] [--prefix-ring-gib 24] [--prefix-kv-pct 67] "
+                "[--prefix-spill-dir <path>] [--prefix-spill-gib 64] [--tier2-kv] [--mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "

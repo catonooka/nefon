@@ -590,7 +590,20 @@ void OpenAiHttpServer::run() {
             {"tier2_kv_enabled", engine_.has_tier2_kv()},
             {"total_context_capacity", engine_.total_context_capacity()},
             {"default_max_tokens", cfg_.default_max_tokens},
-            {"prefix_ring_enabled", engine_.prefix_ring().enabled()}
+            {"prefix_ring_enabled", engine_.prefix_ring().enabled()},
+            {"prefix_ring_kv_slots", engine_.prefix_ring().num_kv_slots()},
+            {"prefix_ring_state_slots", engine_.prefix_ring().num_state_slots()},
+            {"prefix_ring_kv_live", engine_.prefix_ring().live_kv_slots()},
+            {"prefix_ring_state_live", engine_.prefix_ring().live_state_slots()},
+            {"prefix_ring_kv_pinned", engine_.prefix_ring().pinned_kv_slots()},
+            {"prefix_ring_state_pinned", engine_.prefix_ring().pinned_state_slots()},
+            {"prefix_spill_enabled", engine_.prefix_ring().disk_spill().enabled()},
+            {"prefix_spill_kv_entries", engine_.prefix_ring().disk_spill().num_kv_entries()},
+            {"prefix_spill_state_entries", engine_.prefix_ring().disk_spill().num_state_entries()},
+            {"prefix_spill_bytes", engine_.prefix_ring().disk_spill().total_bytes()},
+            {"prefix_l3_kv_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
+            {"prefix_l3_state_hits", engine_.prefix_ring().disk_spill().l3_state_hits()},
+            {"prefix_l3_spills", engine_.prefix_ring().disk_spill().l3_spills()}
         };
         res.set_content(j.dump(), "application/json");
     });
