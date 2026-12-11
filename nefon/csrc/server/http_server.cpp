@@ -346,6 +346,9 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
             att.kind = kind;
             att.source = source;
 
+            // NEFON_VISION_DEBUG=1: per-attachment breakdown of the visual time.
+            const bool vdbg = std::getenv("NEFON_VISION_DEBUG") != nullptr;
+            const auto td0 = std::chrono::steady_clock::now();
             VideoClip clip;
             if (kind == VisualKind::Image) {
                 clip.kind = VisualKind::Image;
@@ -354,8 +357,17 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
             } else {
                 clip = decode_video(source, dopts, pcfg);
             }
+            const auto td1 = std::chrono::steady_clock::now();
             const auto pp = preprocess_clip(clip, pcfg);
             const auto plan = plan_visual_tokens(clip, pcfg);
+            const auto td2 = std::chrono::steady_clock::now();
+            if (vdbg) {
+                std::fprintf(stderr, "[Vision] %s: decode %.0f ms, preprocess+plan %.0f ms, %d frames %dx%d\n",
+                             kind == VisualKind::Image ? "image" : "video",
+                             std::chrono::duration<double, std::milli>(td1 - td0).count(),
+                             std::chrono::duration<double, std::milli>(td2 - td1).count(),
+                             static_cast<int>(clip.frames.size()), pp.width, pp.height);
+            }
             {
                 VisualGrid g;
                 g.groups = (kind == VisualKind::Image) ? 1 : pp.temporal_patches;
