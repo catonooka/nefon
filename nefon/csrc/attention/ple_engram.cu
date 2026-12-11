@@ -424,7 +424,7 @@ void launch_ple_engram_forward(
     bool reset_per_64,
     uint32_t span_reset_mask
 ) {
-    ScratchBumpAllocator sb(scratch, 160ULL << 20);
+    ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
     auto* unique_f16  = sb.alloc_typed<half>(static_cast<size_t>(num_unique) * ModelConfig::PLE_HEAD_DIM);
     auto* emb_f16     = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::PLE_EMBED_DIM);
     auto* key_f32     = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);

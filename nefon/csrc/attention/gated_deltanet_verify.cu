@@ -1252,7 +1252,7 @@ static void launch_gdn_wy_prefill(
     const size_t mat_elems = static_cast<size_t>(total_ch) * C * D;
     const size_t sq_elems  = static_cast<size_t>(total_ch) * C * C;
 
-    ScratchBumpAllocator sb(wy_scratch, 224ULL << 20);
+    ScratchBumpAllocator sb(wy_scratch, (M > 1024) ? (448ULL << 20) : (224ULL << 20));
     auto* q_norm     = sb.alloc_typed<float>(mat_elems); // reused as u_solved after step 2!
     auto* k_norm     = sb.alloc_typed<float>(mat_elems); // reused as w_solved after step 2!
     auto* v_scaled   = sb.alloc_typed<float>(mat_elems);
@@ -1552,7 +1552,7 @@ void launch_gdn_forward(
     uint32_t span_reset_mask,
     const half* s_anchor_layer_f16
 ) {
-    ScratchBumpAllocator sb(scratch, 340ULL << 20);
+    ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
     auto* qkv_raw_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
     auto* qkv_conv_f32= sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
     auto* z_f32       = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_V_DIM);
@@ -1562,7 +1562,7 @@ void launch_gdn_forward(
     auto* beta_f32    = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_NUM_V_HEADS);
     auto* core_f32    = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_V_DIM);
     auto* normed_f16  = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_V_DIM);
-    void* lin_scratch = sb.alloc(224ULL << 20);
+    void* lin_scratch = sb.alloc((M > 1024) ? (448ULL << 20) : (224ULL << 20));
 
     const bool overlap_ab = (M <= 8 && stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr);
     if (overlap_ab) {
