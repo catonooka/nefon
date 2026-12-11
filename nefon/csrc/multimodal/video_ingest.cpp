@@ -470,7 +470,37 @@ ProbeInfo probe_video(const Materialized& m, const VideoDecodeOptions& opts) {
     return info;
 }
 
-// Longest side -> opts.target_side, other side rounded to a multiple of
+} // namespace
+
+std::pair<int, int> smart_resize(int height, int width, int64_t min_pixels, int64_t max_pixels,
+                                 int factor) {
+    if (height <= 0 || width <= 0 || factor <= 0)
+        throw VisualSourceError("unsupported image dimensions",
+                                "smart_resize: invalid dimensions " + std::to_string(width) + "x" +
+                                    std::to_string(height));
+    if (static_cast<double>(std::max(height, width)) / static_cast<double>(std::min(height, width)) > 200.0)
+        throw VisualSourceError("image aspect ratio is not supported",
+                                "smart_resize: aspect ratio of " + std::to_string(width) + "x" +
+                                    std::to_string(height) + " exceeds 200");
+    const double f = static_cast<double>(factor);
+    int64_t h_bar = static_cast<int64_t>(std::nearbyint(height / f)) * factor;  // half-to-even
+    int64_t w_bar = static_cast<int64_t>(std::nearbyint(width / f)) * factor;
+    const double hw = static_cast<double>(height) * static_cast<double>(width);
+    if (h_bar * w_bar > max_pixels) {
+        const double beta = std::sqrt(hw / static_cast<double>(max_pixels));
+        h_bar = std::max<int64_t>(factor, static_cast<int64_t>(std::floor(height / beta / f)) * factor);
+        w_bar = std::max<int64_t>(factor, static_cast<int64_t>(std::floor(width / beta / f)) * factor);
+    } else if (h_bar * w_bar < min_pixels) {
+        const double beta = std::sqrt(static_cast<double>(min_pixels) / hw);
+        h_bar = static_cast<int64_t>(std::ceil(height * beta / f)) * factor;
+        w_bar = static_cast<int64_t>(std::ceil(width * beta / f)) * factor;
+    }
+    return {static_cast<int>(w_bar), static_cast<int>(h_bar)};
+}
+
+namespace {
+
+// Videos: longest side -> target_side, other side rounded to a multiple of
 // `factor`, preserving the aspect ratio.
 std::pair<int, int> fit_side(int src_w, int src_h, int target_side, int factor) {
     const int long_side = std::max(factor, (target_side + factor / 2) / factor * factor);
@@ -668,6 +698,55 @@ size_t count_visual_blocks(const nlohmann::json& messages) {
     return n;
 }
 
+bool build_mrope_positions(const std::vector<int64_t>& ids, int64_t image_pad, int64_t video_pad,
+                           const std::vector<VisualGrid>& grids, std::vector<int32_t>& pos3) {
+    pos3.clear();
+    pos3.reserve(ids.size() * 3);
+    int32_t cur = 0;        // running text position (all three axes)
+    size_t att = 0;         // attachment providing the visual group being read
+    int group_in_att = 0;   // temporal groups completed for that attachment
+    int32_t start = 0;      // position at which the current group started
+    int idx = 0;            // pads consumed in the current group
+    int per_group = 0, gw = 1;
+    bool in_group = false;
+    auto put = [&](int32_t t, int32_t h, int32_t w) {
+        pos3.push_back(t);
+        pos3.push_back(h);
+        pos3.push_back(w);
+    };
+    for (int64_t tok : ids) {
+        if (tok == image_pad || tok == video_pad) {
+            if (!in_group) {
+                if (att >= grids.size()) return false;
+                const VisualGrid& gr = grids[att];
+                if (gr.height <= 0 || gr.width <= 0 || gr.groups <= 0) return false;
+                start = cur;
+                idx = 0;
+                per_group = gr.height * gr.width;
+                gw = gr.width;
+                in_group = true;
+            }
+            const int row = idx / gw;
+            const int col = idx % gw;
+            put(start, start + row, start + col);
+            if (++idx == per_group) {
+                const VisualGrid& gr = grids[att];
+                cur = start + std::max(gr.height, gr.width);
+                in_group = false;
+                if (++group_in_att == gr.groups) {
+                    group_in_att = 0;
+                    ++att;
+                }
+            }
+            continue;
+        }
+        if (in_group) return false; // a visual group was cut short
+        put(cur, cur, cur);
+        ++cur;
+    }
+    return !in_group && att == grids.size();
+}
+
 // ---------------------------------------------------------------------------
 // 2. Decoding (ffmpeg CLI)
 // ---------------------------------------------------------------------------
@@ -685,7 +764,7 @@ VideoClip decode_video(const std::string& source,
     // Probe for dimensions / duration / fps (best effort).
     const ProbeInfo info = probe_video(m, opts);
     const int factor = cfg.patch_size * cfg.merge_size; // 32
-    const auto [out_w, out_h] = fit_side(info.width, info.height, opts.target_side, factor);
+    const auto [out_w, out_h] = fit_side(info.width, info.height, opts.video_target_side, factor);
     clip.duration_seconds = info.duration;
     clip.source_fps = info.fps;
 
@@ -733,7 +812,8 @@ VideoFrame load_image(const std::string& source,
 
     const ProbeInfo info = probe_video(m, opts); // works for images too
     const int factor = cfg.patch_size * cfg.merge_size;
-    const auto [out_w, out_h] = fit_side(info.width, info.height, opts.target_side, factor);
+    // Images follow the checkpoint preprocessor's pixel budget instead of a fixed side.
+    const auto [out_w, out_h] = smart_resize(info.height, info.width, opts.min_pixels, opts.max_pixels, factor);
 
     char vf[64];
     std::snprintf(vf, sizeof(vf), "scale=%d:%d", out_w, out_h);

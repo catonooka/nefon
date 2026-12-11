@@ -388,14 +388,16 @@ int main() {
             check(!png.p.empty() && detail::sniff_media_format(read_head(png.p)) == "png", "ffmpeg: generated PNG fixture");
             check(!mp4.p.empty() && detail::sniff_media_format(read_head(mp4.p)) == "mp4", "ffmpeg: generated MP4 fixture (16 s @ 30 fps)");
 
-            VideoDecodeOptions o;  // default: 16 frames, side 448
+            VideoDecodeOptions o;  // default: 16 frames, images 65536..589824 px, video side 448
             o.sources.allow_local_file = true;
             VideoFrame f = load_image(png.p, o);
-            check(f.width == 448 && f.height == 352, "load_image: 64x48 -> 448x352 (longest side 448, /32)");
-            check(f.rgb.size() == 448u * 352u * 3u && f.rgb[0] > 235 && f.rgb[1] < 24 && f.rgb[2] < 24,
+            // Images follow the checkpoint's smart_resize: a 64x48 image is below min_pixels
+            // (65536) and is scaled up to 320x224, as transformers' own function returns.
+            check(f.width == 320 && f.height == 224, "load_image: 64x48 -> 320x224 (smart_resize min_pixels, as the reference)");
+            check(f.rgb.size() == 320u * 224u * 3u && f.rgb[0] > 235 && f.rgb[1] < 24 && f.rgb[2] < 24,
                   "load_image: pixels decoded as RGB24 (red stays red)");
             f = load_image(jpg.p, o);
-            check(f.width == 448 && f.rgb.size() == 448u * 352u * 3u && f.rgb[2] > 200 && f.rgb[0] < 40,
+            check(f.width == 320 && f.height == 224 && f.rgb.size() == 320u * 224u * 3u && f.rgb[2] > 200 && f.rgb[0] < 40,
                   "load_image: JPEG fixture decodes (blue)");
 
             VideoClip clip = decode_video(mp4.p, o);
@@ -417,6 +419,77 @@ int main() {
             try { (void)load_image("/etc/hostname", o); } catch (const VisualSourceError&) { thrown = true; }
             check(thrown, "load_image: opt-in local path that is not media -> refused");
         }
+    }
+
+    // --- 11. Interleaved-MRoPE positions (hand-computed examples) --------------
+    {
+        const int64_t IMG = 248056, VID = 248057;
+        std::vector<int32_t> p;
+        std::vector<int64_t> ids = {7, IMG, IMG, IMG, IMG, 9};
+        VisualGrid g{1, 2, 2};
+        check(build_mrope_positions(ids, IMG, VID, {g}, p) &&
+                  p == std::vector<int32_t>{0, 0, 0, 1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 3, 3, 3},
+              "mrope: 2x2 image -> (t=start, h=start+row, w=start+col); text resumes at start+max(H,W)");
+        ids = {7, VID, VID, VID, VID, 9, VID, VID, VID, VID, 11};
+        VisualGrid v{2, 2, 2};
+        check(build_mrope_positions(ids, IMG, VID, {v}, p) &&
+                  p == std::vector<int32_t>{0, 0, 0, 1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 3, 3, 3,
+                                           4, 4, 4, 4, 4, 5, 4, 5, 4, 4, 5, 5, 6, 6, 6},
+              "mrope: video temporal groups each start at the running text position");
+        ids = {IMG, IMG, IMG, 5};
+        VisualGrid r{1, 1, 3};
+        check(build_mrope_positions(ids, IMG, VID, {r}, p) &&
+                  p == std::vector<int32_t>{0, 0, 0, 0, 0, 1, 0, 0, 2, 3, 3, 3},
+              "mrope: 1x3 grid -> text resumes at start + max(H, W)");
+        ids = {IMG, IMG, IMG, IMG, IMG, IMG, IMG, IMG, 5, 6};   // 2 images of 2x2, no text between
+        std::vector<VisualGrid> two = {VisualGrid{1, 2, 2}, VisualGrid{1, 2, 2}};
+        check(build_mrope_positions(ids, IMG, VID, two, p) &&
+                  p == std::vector<int32_t>{0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1,
+                                           2, 2, 2, 2, 2, 3, 2, 3, 2, 2, 3, 3, 4, 4, 4, 5, 5, 5},
+              "mrope: two back-to-back images start at each other's end position");
+        check(!build_mrope_positions({IMG, IMG, IMG, IMG, IMG, IMG, 5, 6}, IMG, VID, two, p),
+              "mrope: two grids but pads for only 1.5 -> false");
+        check(!build_mrope_positions({IMG, IMG, IMG}, IMG, VID, {}, p), "mrope: pads without a grid -> false");
+        check(!build_mrope_positions({IMG, IMG}, IMG, VID, {g}, p), "mrope: too few pads -> false");
+        check(!build_mrope_positions({7, 8}, IMG, VID, {g}, p), "mrope: grid without pads -> false");
+        check(!build_mrope_positions({IMG, IMG, 7, IMG, IMG}, IMG, VID, {g}, p), "mrope: text inside a group -> false");
+        std::vector<int64_t> tids = {5, 6, 7, 8};
+        check(build_mrope_positions(tids, IMG, VID, {}, p) &&
+                  p == std::vector<int32_t>{0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3},
+              "mrope: text-only prompt -> slot position on all three axes");
+    }
+
+    // --- smart_resize: golden values from transformers Qwen2VLImageProcessor.smart_resize
+    // (factor 32, min 65536, max 589824): the checkpoint's own sizing rule.
+    {
+        struct Case { int h, w, hb, wb; };
+        const Case cases[] = {
+            {448, 448, 448, 448}, {1920, 1080, 1024, 576}, {1080, 1920, 576, 1024}, {100, 100, 256, 256},
+            {32, 32, 256, 256}, {31, 31, 256, 256}, {1, 1, 256, 256}, {3000, 2000, 928, 608},
+            {300, 250, 288, 256}, {56, 56, 256, 256}, {768, 768, 768, 768}, {1024, 1024, 768, 768},
+            {501, 333, 512, 320}, {1000, 17, 1984, 64}, {16, 16, 256, 256}, {48, 48, 256, 256},
+            {80, 48, 352, 224}, {112, 112, 256, 256}, {96, 160, 224, 352}, {33, 33, 256, 256},
+            {47, 47, 256, 256}, {79, 79, 256, 256}, {820, 820, 768, 768}, {769, 769, 768, 768},
+            {767, 767, 768, 768}, {1536, 1536, 768, 768}, {6000, 6000, 768, 768}, {199, 1, 3616, 32},
+        };
+        int bad = 0;
+        for (const auto& c : cases) {
+            const auto [w, h] = hf::smart_resize(c.h, c.w, 65536, 589824, 32);
+            if (w != c.wb || h != c.hb) {
+                ++bad;
+                std::printf("    h=%d w=%d -> %dx%d, want %dx%d\n", c.h, c.w, w, h, c.wb, c.hb);
+            }
+        }
+        check(bad == 0, "smart_resize: 28 sizes match the reference (half-to-even rounding, min/max budget)");
+        int rejected = 0;
+        for (const auto& [h, w] : std::vector<std::pair<int, int>>{
+                 {17, 4000}, {100000, 2}, {2048, 1}, {65536, 1}, {0, 10}, {10, 0}})
+            try {
+                (void)hf::smart_resize(h, w, 65536, 589824, 32);
+            } catch (const hf::VisualSourceError&) {
+                ++rejected;
+            }
+        check(rejected == 6, "smart_resize: aspect ratio > 200 and degenerate sizes are rejected");
     }
 
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "PASSED\n", g_fail);

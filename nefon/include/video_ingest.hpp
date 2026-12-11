@@ -67,16 +67,6 @@ struct VisualPreprocessConfig {
     int merge_size = 2;
     float mean[3] = {0.5f, 0.5f, 0.5f};
     float std[3]  = {0.5f, 0.5f, 0.5f};
-    // Pixel budget from size.longest_edge / shortest_edge.
-    int64_t max_pixels = 25165824;
-    int64_t min_pixels = 4096;
-
-    // Side length every decoded frame is scaled to (multiple of patch*merge).
-    int aligned_side(int want) const {
-        int factor = patch_size * merge_size; // 32
-        int a = (want + factor / 2) / factor * factor;
-        return a < factor ? factor : a;
-    }
 };
 
 // Where a visual block's `source` may point. A `data:` URI is decoded here and
@@ -93,7 +83,9 @@ struct VisualSourcePolicy {
 // Options for ffmpeg frame extraction.
 struct VideoDecodeOptions {
     int max_frames = 16;             // evenly-sampled frame cap
-    int target_side = 448;           // requested output side (aligned internally)
+    int video_target_side = 448;     // videos: longest side a frame is scaled to (aligned)
+    int64_t max_pixels = 589824;     // images: pixel budget for smart_resize (~576 tokens)
+    int64_t min_pixels = 65536;      // images: floor from the checkpoint preprocessor (256x256)
     double sample_fps = 0.0;         // >0: sample at this fps instead of max_frames
     VisualSourcePolicy sources;      // what `source` may reference
     int subprocess_timeout_ms = 60000; // wall-clock cap for each ffmpeg/ffprobe run
@@ -131,12 +123,39 @@ std::vector<VisualAttachment> extract_visual_attachments(const nlohmann::json& m
 // Number of image/video content blocks in a messages array (request-size check).
 size_t count_visual_blocks(const nlohmann::json& messages);
 
+// Merged token grid of one decoded visual attachment, i.e. what the language
+// model sees for it.
+struct VisualGrid {
+    int groups = 1;  // temporal groups (image: 1; video: one per temporal patch)
+    int height = 0;  // merged grid rows per group
+    int width = 0;   // merged grid cols per group
+};
+
+// Interleaved-MRoPE positions for a rendered prompt. Text tokens advance a
+// running position on all three axes; every pad of a visual group (read in
+// row-major order) gets t = start, h = start + row, w = start + col, and the
+// running position continues at start + max(height, width) afterwards, the
+// layout of the reference processor's get_rope_index(). `grids` lists the
+// attachments in prompt order. Returns false when the pads in `ids` do not
+// match `grids` exactly.
+bool build_mrope_positions(const std::vector<int64_t>& ids, int64_t image_pad, int64_t video_pad,
+                           const std::vector<VisualGrid>& grids, std::vector<int32_t>& pos3);
+
 // ---------------------------------------------------------------------------
 // 2. Decoding (ffmpeg CLI)
 // ---------------------------------------------------------------------------
 
+// Qwen-VL smart_resize (transformers Qwen2VLImageProcessor.smart_resize): both
+// sides become a multiple of `factor`, the pixel count stays within
+// [min_pixels, max_pixels] and the aspect ratio is kept as closely as possible;
+// unconstrained sides round half-to-even like Python's round(). Returns
+// {width, height}. Throws VisualSourceError for degenerate dimensions or an
+// aspect ratio above 200, exactly like the reference.
+std::pair<int, int> smart_resize(int height, int width, int64_t min_pixels, int64_t max_pixels,
+                                 int factor);
+
 // Decode a video into `opts.max_frames` evenly-sampled RGB frames scaled to a
-// 32-aligned side. `source` may be a data: URI (default), an http(s) URL or a
+// longest side of `opts.video_target_side` (32-aligned). `source` may be a data: URI (default), an http(s) URL or a
 // local path, subject to `opts.sources`. Throws VisualSourceError when the
 // source is not allowed or cannot be decoded.
 VideoClip decode_video(const std::string& source,
