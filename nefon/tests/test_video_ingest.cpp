@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -490,6 +491,58 @@ int main() {
                 ++rejected;
             }
         check(rejected == 6, "smart_resize: aspect ratio > 200 and degenerate sizes are rejected");
+    }
+
+    // --- LM position table against the checkpoint's reference implementation -------------
+    // fixtures/vision/mrope_{spec,reference}.txt were produced with transformers'
+    // Qwen4MoeModel.get_rope_index() for a prompt mixing text, one image and a
+    // timestamped video. The fixtures live next to the test sources, so a build that
+    // cannot see them skips this check visibly instead of failing.
+    {
+        const std::filesystem::path here = std::filesystem::path(__FILE__).parent_path();
+        const auto spec_p = here / "fixtures" / "vision" / "mrope_spec.txt";
+        const auto ref_p = here / "fixtures" / "vision" / "mrope_reference.txt";
+        if (!std::filesystem::exists(spec_p) || !std::filesystem::exists(ref_p)) {
+            std::printf("  [skip] mrope reference fixtures not found next to the test sources\n");
+        } else {
+            std::ifstream spec(spec_p), ref(ref_p);
+            int n = 0, n_att = 0;
+            spec >> n >> n_att;
+            std::vector<VisualGrid> grids(n_att);
+            for (auto& g : grids) spec >> g.groups >> g.height >> g.width;
+            std::vector<int64_t> ids;
+            ids.reserve(n);
+            for (int i = 0; i < n; ++i) {
+                std::string tok;
+                spec >> tok;
+                ids.push_back(std::stoll(tok.substr(0, tok.find(':'))));
+            }
+            std::string note;
+            std::getline(ref, note);  // leading comment line
+            int rn = 0, ref_delta = 0;
+            ref >> rn >> ref_delta;
+            std::vector<int32_t> want;  // axis-major: [axis * rn + token]
+            want.reserve(static_cast<size_t>(3) * rn);
+            for (int i = 0; i < 3 * rn; ++i) {
+                int32_t v = 0;
+                ref >> v;
+                want.push_back(v);
+            }
+            std::vector<int32_t> pos3;  // token-major: [token * 3 + axis]
+            bool same = rn == n && build_mrope_positions(ids, 248056, 248057, grids, pos3) &&
+                        pos3.size() == want.size();
+            int diff_at = -1;
+            for (size_t i = 0; same && i < pos3.size(); ++i) {
+                const size_t tok = i / 3, axis = i % 3;
+                if (pos3[i] != want[static_cast<size_t>(axis) * rn + tok]) diff_at = static_cast<int>(i / 3);
+            }
+            check(same && diff_at < 0,
+                  ("mrope: " + std::to_string(n) + "-token text+image+video prompt matches transformers get_rope_index() exactly" +
+                   (diff_at >= 0 ? " (first difference at token " + std::to_string(diff_at) + ")" : "")).c_str());
+            const int delta = pos3.empty() ? 0 : *std::max_element(pos3.begin(), pos3.end()) + 1 - n;
+            check(delta == ref_delta,
+                  ("mrope: decode delta equals the reference (" + std::to_string(ref_delta) + ")").c_str());
+        }
     }
 
     std::printf(g_fail ? "FAILED: %d check(s)\n" : "PASSED\n", g_fail);
