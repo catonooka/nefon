@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -336,11 +337,31 @@ int main() {
     // --- 10. Real ffmpeg/ffprobe decode (skipped when not installed) ---------
     {
         std::string tail;
-        bool have_ffmpeg = true;
-        try { (void)detail::run_capture_timed({"ffmpeg", "-version"}, 15000, &tail); (void)detail::run_capture_timed({"ffprobe", "-version"}, 15000, &tail); }
-        catch (const VisualSourceError&) { have_ffmpeg = false; }
+        // Detect ffmpeg/ffprobe on PATH by hand. A spawn failure further down is then
+        // a real failure of this layer (e.g. a bare program name not resolved via
+        // PATH), never mistaken for "ffmpeg is not installed".
+        auto on_path = [](const char* prog) {
+            const char* path = std::getenv("PATH");
+            std::string p = path ? path : "/usr/bin:/bin";
+            size_t start = 0;
+            for (;;) {
+                const size_t end = p.find(':', start);
+                const std::string dir = p.substr(start, (end == std::string::npos ? p.size() : end) - start);
+                if (!dir.empty() && ::access((dir + "/" + prog).c_str(), X_OK) == 0) return true;
+                if (end == std::string::npos) return false;
+                start = end + 1;
+            }
+        };
+        const bool have_ffmpeg = on_path("ffmpeg") && on_path("ffprobe");
+        // A bare program name must resolve through PATH (posix_spawnp), like a shell would.
+        {
+            bool ok = true;
+            try { (void)detail::run_capture_timed({"true"}, 5000, &tail); }
+            catch (const VisualSourceError& e) { ok = false; std::printf("        -> %s\n", e.what()); }
+            check(ok, "run_capture_timed: bare program name is resolved via PATH");
+        }
         if (!have_ffmpeg) {
-            std::printf("  [skip] ffmpeg/ffprobe not installed; skipping real decode checks\n");
+            std::printf("  [skip] ffmpeg/ffprobe not found on PATH; skipping real decode checks\n");
         } else {
             auto make_tmp = [](const std::string& bytes) {
                 std::string p = (std::filesystem::temp_directory_path() / "nefon_vi_test_XXXXXX").string();

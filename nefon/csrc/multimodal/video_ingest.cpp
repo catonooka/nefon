@@ -46,10 +46,12 @@ void append_tail(std::string& tail, const char* data, size_t n) {
 // Runs argv[0] directly (never through a shell) with stdout and stderr piped
 // and stdin connected to /dev/null.
 //
-// posix_spawn() (CLONE_VM|CLONE_VFORK) is used on purpose instead of fork():
-// nefon-serve maps ~30 GB of populated hugepages that are registered with the
-// CUDA driver, and fork() in that process fails with ENOMEM, whereas a
-// vfork-style spawn does not duplicate the address space.
+// posix_spawnp() (CLONE_VM|CLONE_VFORK + PATH lookup) is used on purpose instead
+// of fork(): nefon-serve maps ~30 GB of populated hugepages that are registered
+// with the CUDA driver, and fork() in that process fails with ENOMEM, whereas a
+// vfork-style spawn does not duplicate the address space. It has to be the *p*
+// variant: plain posix_spawn() does not search PATH, so a bare "ffmpeg" resolves
+// against the process cwd and fails with ENOENT.
 class ExecPipe {
 public:
     ExecPipe(const std::vector<std::string>& argv, int timeout_ms)
@@ -83,7 +85,7 @@ public:
         posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
 
         pid_t pid = 0;
-        const int rc = ::posix_spawn(&pid, argv[0].c_str(), &fa, nullptr, cargv.data(), environ);
+        const int rc = ::posix_spawnp(&pid, argv[0].c_str(), &fa, nullptr, cargv.data(), environ);
         posix_spawn_file_actions_destroy(&fa);
         ::close(po[1]);
         ::close(pe[1]);
@@ -91,7 +93,7 @@ public:
             ::close(po[0]);
             ::close(pe[0]);
             throw VisualSourceError("media decoder could not be started",
-                                    "posix_spawn(" + argv[0] + ") failed: " + std::strerror(rc));
+                                    "posix_spawnp(" + argv[0] + ") failed: " + std::strerror(rc));
         }
         pid_ = pid;
         out_fd_ = po[0];

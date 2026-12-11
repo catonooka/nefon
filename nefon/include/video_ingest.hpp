@@ -198,7 +198,8 @@ std::string build_visual_placeholder(const VisualAttachment& att,
 // ---------------------------------------------------------------------------
 namespace detail {
 
-// Run argv[0] directly (never through a shell), capture stdout. Throws
+// Run argv[0] directly (never through a shell; a bare name is resolved through PATH
+// like execvp), capture stdout. Throws
 // VisualSourceError when the process cannot be started, exits non-zero or runs
 // longer than timeout_ms (it is then SIGKILLed). `stderr_tail` (optional) gets
 // the last few KB of the child's stderr.
