@@ -94,14 +94,14 @@ void linear_f32(const float* A, int M, const float* B, const float* bias, int K,
                     }
                     for (int k = kt; k < ke; ++k) {
                         const float* b = B + static_cast<size_t>(k) * ldb;
-                        const float b0 = a0[k], b1 = a1[k], b2 = a2[k], b3 = a3[k];
+                        const float a0k = a0[k], a1k = a1[k], a2k = a2[k], a3k = a3[k];
                         #pragma omp simd
                         for (int n = nt; n < ne; ++n) {
-                            const float w = b[n];
-                            o0[n] += b0 * w;
-                            o1[n] += b1 * w;
-                            o2[n] += b2 * w;
-                            o3[n] += b3 * w;
+                            const float w = b[n];  // one B load feeds four FMAs
+                            o0[n] += a0k * w;
+                            o1[n] += a1k * w;
+                            o2[n] += a2k * w;
+                            o3[n] += a3k * w;
                         }
                     }
                 } else {
