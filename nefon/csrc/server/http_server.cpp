@@ -310,6 +310,10 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
     out_messages = messages;  // deep copy
     for (auto& m : out_messages) {
         if (!m.is_object() || !m.contains("content")) continue;
+        // The chat template emits pad tokens in user turns only. A visual block in any
+        // other role would be embedded but never placed, which used to surface as a 500
+        // "pad/embedding count mismatch"; it is a client error.
+        const bool user_turn = m.value("role", "user") == "user";
         auto& content = m["content"];
         if (!content.is_array()) continue;
         for (auto& part : content) {
@@ -324,6 +328,10 @@ bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
             if (t == "image" || t == "image_url") kind = VisualKind::Image;
             else if (t == "video" || t == "video_url") kind = VisualKind::Video;
             else continue;
+            if (!user_turn)
+                throw VisualSourceError("images and videos are only allowed in user messages",
+                                        std::string("a content block of type '") + t + "' appears in a '" +
+                                            m.value("role", "") + "' message");
 
             const std::string source = resolve_visual_source(part, kind);
             if (source.empty()) {

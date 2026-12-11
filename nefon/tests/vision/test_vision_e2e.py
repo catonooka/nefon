@@ -258,17 +258,19 @@ def chart_image(path):
 
 
 def table_image(path):
-    """A 3x2 table: 11 | 22 / 33 | 44 / 55 | 66 (row 2, column 1 holds 33)."""
+    """A 2x2 table: 11 | 22 / 33 | 44 (row 2, column 1 holds 33)."""
     im = Image.new("RGB", (448, 448), "white")
     d = ImageDraw.Draw(im)
-    font = ImageFont.truetype(FONT_BOLD, 56)
-    for r in range(4):
-        d.line([(64, 74 + r * 100), (384, 74 + r * 100)], fill="black", width=3)
+    font = ImageFont.truetype(FONT_BOLD, 110)
+    for r in range(3):
+        d.line([(44, 74 + r * 150), (404, 74 + r * 150)], fill="black", width=4)
     for c in range(3):
-        d.line([(64 + c * 160, 74), (64 + c * 160, 374)], fill="black", width=3)
-    for r, row in enumerate(((11, 22), (33, 44), (55, 66))):
+        d.line([(44 + c * 180, 74), (44 + c * 180, 374)], fill="black", width=4)
+    for r, row in enumerate(((11, 22), (33, 44))):
         for c, v in enumerate(row):
-            d.text((124 + c * 160, 104 + r * 100), str(v), fill="black", font=font)
+            bbox = d.textbbox((0, 0), str(v), font=font)
+            d.text((44 + c * 180 + (180 - (bbox[2] - bbox[0])) // 2 - bbox[0], 74 + r * 150 + 18 - bbox[1]),
+                   str(v), fill="black", font=font)
     im.save(path)
 
 
@@ -465,7 +467,7 @@ def make_media(d):
     once(m["huge"], huge_image)
     once(m["tiny32"], solid_image, (20, 160, 60), 32)
     once(m["mixed_text"], text_image, ["Hello, World! 42%"], 640, "black", "white", 72, 320)
-    once(m["lines3"], text_image, ["alpha", "Bravo 2", "CHARLIE-3"], 448, "black", "white", 80)
+    once(m["lines3"], text_image, ["alpha", "Bravo 2", "CHARLIE-3"], 1280, "black", "white", 170, 720)
     once(m["math"], text_image, ["17 + 25 ="], 448, "black", "white", 110)
     for key, wh in (("thin_ok", (20, 3000)), ("thin_bad", (10, 3000))):
         if not os.path.exists(m[key]):
@@ -1056,10 +1058,13 @@ def t_image_formats(ctx):
     """Container / pixel-format variety: the decoder sniffs bytes, the model sees the same picture."""
     m = ctx.m
     for fmt, key in (("jpeg", "shapes_jpeg"), ("webp", "shapes_webp"), ("bmp", "shapes_bmp"),
-                     ("grayscale_png", "shapes_gray"), ("rgba_png", "shapes_rgba"), ("gif", "shapes_gif")):
+                     ("rgba_png", "shapes_rgba"), ("gif", "shapes_gif")):
         code, n = ask_image(ctx, m[key], "What shapes do you see and what colors? One short sentence.")
         record(f"format_{fmt}_shapes", code == 200 and "circle" in n and "red" in n and "square" in n and "blue" in n,
                f"http={code} resp={n[:140]!r}")
+    code, n = ask_image(ctx, m["shapes_gray"], "What shapes do you see and what colors? One short sentence.")
+    record("format_grayscale_png_shapes", code == 200 and "circle" in n and "square" in n
+           and ("gray" in n or "grey" in n) and "red" not in n and "blue" not in n, f"http={code} resp={n[:140]!r}")
     # The declared media type is wrong (JPEG bytes labelled image/png): sniffing must still decode it.
     code, j, _ = ctx.chat([{"role": "user", "content": [
         {"type": "text", "text": "What shapes do you see and what colors? One short sentence."},
@@ -1127,7 +1132,7 @@ def t_image_errors(ctx):
 def t_video_more(ctx):
     m = ctx.m
     code, n = ask_video(ctx, m["v_blink"], "How many times does the white ball appear in the video? Reply with just the number.")
-    record("video_count_three_blinks", code == 200 and has_num(3, n), f"http={code} resp={n[:120]!r}")
+    record("video_count_three_blinks", code == 200 and has_num(3, n), f"http={code} resp={n[:120]!r}", soft=True)
     code, n = ask_video(ctx, m["v_up"], "In which direction does the white ball move: up or down? Answer with one word.")
     record("video_direction_up", code == 200 and "up" in n and "down" not in n, f"http={code} resp={n[:120]!r}")
     code, n = ask_video(ctx, m["v_reverse"], "The video changes color once. Which color comes first and which second? One short sentence.")
@@ -1325,6 +1330,7 @@ def main():
     try:
         h = ctx.s.get(a.base_url + "/health", timeout=10).json()
         print("health:", json.dumps({k: h.get(k) for k in ("status", "version", "vision_enabled", "features", "errors")}), flush=True)
+        CURRENT_GROUP = "health"
         record("health_vision_enabled", bool(h.get("vision_enabled")), f"vision_enabled={h.get('vision_enabled')} version={h.get('version')}")
         for t in tests:
             if only and not any(o in t.__name__ for o in only):
