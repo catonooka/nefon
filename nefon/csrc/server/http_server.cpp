@@ -278,6 +278,13 @@ OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
     }
 }
 
+// Time spent decoding and embedding the images/video of a request, for the request
+// log and the "timings" object: " visual=NNNms", or empty for text-only requests.
+std::string visual_ms_tag(bool has_visuals, double visual_ms) {
+    if (!has_visuals) return {};
+    return " visual=" + std::to_string(static_cast<long long>(visual_ms + 0.5)) + "ms";
+}
+
 bool OpenAiHttpServer::prepare_visuals(const nlohmann::json& messages,
                                        nlohmann::json& out_messages,
                                        std::vector<float>& out_rows,
@@ -642,6 +649,7 @@ void OpenAiHttpServer::run() {
         std::vector<float> visual_rows;
         std::vector<VisualGrid> visual_grids;
         bool has_visuals = false;
+        double visual_ms = 0.0; // decode + vision-tower time of this request
         ToolChoiceSpec tool_choice;
         std::vector<int64_t> forced_tool_ids;
         std::string forced_tool_text;
@@ -654,7 +662,9 @@ void OpenAiHttpServer::run() {
             nlohmann::json render_msgs = body["messages"];
             if (count_visual_blocks(body["messages"]) > 0) {
                 if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
+                const auto tv0 = std::chrono::steady_clock::now();
                 has_visuals = prepare_visuals(body["messages"], render_msgs, visual_rows, visual_grids);
+                visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             }
             prompt_ids = chat_.render_tokens(render_msgs, tools, copts);
             if (tool_choice.forces_tool()) {
@@ -868,6 +878,7 @@ void OpenAiHttpServer::run() {
                     {"usage", make_openai_usage(prompt_ids.size(), out_tokens, restored)},
                     {"timings", {
                         {"prompt_ms", prefill_ms},
+                        {"visual_ms", visual_ms},
                         {"prompt_per_second", prompt_ids.size() * 1000.0 / std::max(prefill_ms, 0.001)},
                         {"predicted_ms", decode_ms},
                         {"predicted_per_second", dec_tps},
@@ -879,11 +890,12 @@ void OpenAiHttpServer::run() {
                 };
                 res.set_content(resp.dump(), "application/json");
                 std::fprintf(stderr,
-                    "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=0\n",
+                    "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=0%s\n",
                     static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms,
                     spec.total_spec_steps, spec.total_m1_steps,
                     spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0,
-                    double(sp.temperature));
+                    double(sp.temperature), visual_ms_tag(has_visuals, visual_ms).c_str());
+            if (has_visuals) std::fprintf(stderr, "[Req #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
             } catch (const RequestCancelled&) {
                 std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
             } catch (const std::exception& e) {
@@ -907,6 +919,10 @@ void OpenAiHttpServer::run() {
             [=, this](size_t, httplib::DataSink& sink) {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
                 BusyGuard bg(busy_);
+                // A chunked provider that returns false makes httplib treat the response as
+                // cancelled and drop the keep-alive connection after the last byte. Only a
+                // cancelled or failed stream does that; a completed one returns true.
+                bool completed = false;
                 try {
                     const auto& pids = *sp_prompt;
                     const auto& tdefs = *sp_tools;
@@ -1144,6 +1160,7 @@ void OpenAiHttpServer::run() {
                         {"usage", make_openai_usage(pids.size(), out_tokens, restored)},
                         {"timings", {
                             {"prompt_ms", prefill_ms},
+                            {"visual_ms", visual_ms},
                             {"predicted_ms", decode_ms},
                             {"predicted_per_second", dec_tps},
                             {"prefix_cached_tokens", restored},
@@ -1157,12 +1174,14 @@ void OpenAiHttpServer::run() {
                         sink.write(done.data(), done.size());
                     }
                     sink.done();
+                    completed = true;
                     std::fprintf(stderr,
                         "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=1\n",
                         static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms,
                         spec.total_spec_steps, spec.total_m1_steps,
                         spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0,
                         double(sp.temperature));
+                if (has_visuals) std::fprintf(stderr, "[Req #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
                 } catch (const RequestCancelled&) {
                     std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
                     sink.done();
@@ -1175,7 +1194,7 @@ void OpenAiHttpServer::run() {
                     }
                     sink.done();
                 }
-                return false;
+                return completed;
             });
     });
 
@@ -1264,13 +1283,16 @@ void OpenAiHttpServer::run() {
         std::vector<VisualGrid> visual_grids;
         nlohmann::json render_msgs;
         bool has_visuals = false;
+        double visual_ms = 0.0; // decode + vision-tower time of this request
         try {
             convert_anthropic_to_openai(body, o_msgs, tools);
             preserve_anthropic_tool_input_order(req.body, o_msgs);
             render_msgs = o_msgs;
             if (count_visual_blocks(o_msgs) > 0) {
                 if (!vision_ || !vision_->loaded()) throw VisionUnavailable{};
+                const auto tv0 = std::chrono::steady_clock::now();
                 has_visuals = prepare_visuals(o_msgs, render_msgs, visual_rows, visual_grids);
+                visual_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             }
             tool_choice = parse_tool_choice(body, tools, /*is_anthropic=*/true);
             apply_tool_choice_to_tools(tool_choice, tools);
@@ -1500,8 +1522,9 @@ void OpenAiHttpServer::run() {
                 };
                 res.set_content(resp.dump(), "application/json");
                 std::fprintf(stderr,
-                    "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=0\n",
-                    static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str());
+                    "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=0%s\n",
+                    static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str(), visual_ms_tag(has_visuals, visual_ms).c_str());
+            if (has_visuals) std::fprintf(stderr, "[Anthropic #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
             } catch (const RequestCancelled&) {
                 std::fprintf(stderr, "[Anthropic #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
             } catch (const std::exception& e) {
@@ -1527,6 +1550,10 @@ void OpenAiHttpServer::run() {
             [=, this](size_t, httplib::DataSink& sink) {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
                 BusyGuard bg(busy_);
+                // A chunked provider that returns false makes httplib treat the response as
+                // cancelled and drop the keep-alive connection after the last byte. Only a
+                // cancelled or failed stream does that; a completed one returns true.
+                bool completed = false;
                 try {
                     const auto& pids = *sp_prompt;
                     const auto& tdefs = *sp_tools;
@@ -1806,6 +1833,7 @@ void OpenAiHttpServer::run() {
                     queue_ev("message_stop", {{"type", "message_stop"}});
                     flush_ev();
                     sink.done();
+                    completed = true;
 
                     auto t_end = std::chrono::steady_clock::now();
                     double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
@@ -1814,6 +1842,7 @@ void OpenAiHttpServer::run() {
                     std::fprintf(stderr,
                         "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=1\n",
                         static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str());
+                if (has_visuals) std::fprintf(stderr, "[Anthropic #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
                 } catch (const RequestCancelled&) {
                     std::fprintf(stderr, "[Anthropic #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
                     sink.done();
@@ -1829,7 +1858,7 @@ void OpenAiHttpServer::run() {
                     }
                     sink.done();
                 }
-                return false;
+                return completed;
             });
     });
 
