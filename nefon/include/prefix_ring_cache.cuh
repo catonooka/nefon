@@ -73,6 +73,12 @@ public:
     // does not drop system/tools prefixes or PHOTON front anchors (capped at <=20% KV / <=25% state).
     void pin_boundary(const Hash128& boundary_hash);
 
+    // Guard an in-progress multi-chunk capture (e.g. a 200K-300K cold prefill) so the
+    // request never self-evicts its own earlier chunks before finishing; older protected
+    // users are evicted (and spilled to L3 NVMe) instead.
+    void begin_capture_session() const { capture_guard_epoch_ = ++access_epoch_; }
+    void end_capture_session() const { capture_guard_epoch_ = 0; }
+
     // Most exact tiles a leaf can remember (legacy fallback when kv_has_exact_mask == false).
     static constexpr int MAX_LEAF_TILES = 256;
 
@@ -201,6 +207,7 @@ private:
 
     mutable uint64_t gen_counter_ = 1;
     mutable uint64_t access_epoch_ = 1;
+    mutable uint64_t capture_guard_epoch_ = 0;
 
     mutable std::vector<uint64_t> kv_slot_gen_;
     mutable std::vector<Hash128>  kv_slot_owner_;

@@ -154,6 +154,7 @@ private:
     mutable std::mutex mtx_;
     std::condition_variable cv_;
     std::condition_variable cv_done_;
+    std::condition_variable cv_space_;
     bool stop_ = false;
     bool writer_busy_ = false;
     std::thread writer_;

@@ -452,7 +452,11 @@ int PrefixRingCache::alloc_kv_slot_locked(const Hash128* skip_hashes, size_t ski
         return false;
     };
 
-    // 2. Scan-resistant 2Q LRU: if >20% of pool is un-reused probation (hits == 0), evict oldest probation first.
+    // 2. Scan-resistant 2Q LRU: never self-evict chunks captured during the current request
+    //    (epoch >= capture_guard_epoch_). If >20% of pool is un-reused probation from PRIOR
+    //    requests (hits == 0), evict oldest prior probation first; otherwise evict oldest
+    //    unpinned slot (spilling protected entries to L3 NVMe).
+    const uint64_t guard_ep = capture_guard_epoch_;
     int prob_count = 0;
     int best_prob = -1;
     uint64_t best_prob_ep = UINT64_MAX;
@@ -468,7 +472,8 @@ int PrefixRingCache::alloc_kv_slot_locked(const Hash128* skip_hashes, size_t ski
             best_any_ep = ep;
             best_any = i;
         }
-        if (!kv_slot_pinned_[i]) {
+        const bool in_current_capture = (guard_ep != 0 && ep >= guard_ep);
+        if (!kv_slot_pinned_[i] && !in_current_capture) {
             if (ep < best_unpinned_ep) {
                 best_unpinned_ep = ep;
                 best_unpinned = i;
@@ -519,7 +524,8 @@ int PrefixRingCache::alloc_state_slot_locked(const Hash128& preferred_parent, bo
         if (state_slot_gen_[i] == 0) return i;
     }
 
-    // 2. 2Q LRU over unpinned state slots
+    // 2. 2Q LRU over unpinned state slots (skip slots from the active capture session)
+    const uint64_t guard_ep = capture_guard_epoch_;
     int prob_count = 0;
     int best_prob = -1;
     uint64_t best_prob_ep = UINT64_MAX;
@@ -534,7 +540,8 @@ int PrefixRingCache::alloc_state_slot_locked(const Hash128& preferred_parent, bo
             best_any_ep = ep;
             best_any = i;
         }
-        if (!state_slot_pinned_[i]) {
+        const bool in_current_capture = (guard_ep != 0 && ep >= guard_ep);
+        if (!state_slot_pinned_[i] && !in_current_capture) {
             if (ep < best_unpinned_ep) {
                 best_unpinned_ep = ep;
                 best_unpinned = i;

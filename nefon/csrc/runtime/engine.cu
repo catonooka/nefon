@@ -2470,6 +2470,16 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     PrefixRingCache::LeafInfo leaf{};
     std::vector<uint8_t> restored_exact_mask;
     active_gdn_ckpt_root_ = compute_gdn_ckpt_root(tokens, M);
+    struct CaptureGuard {
+        PrefixRingCache& ring;
+        bool active;
+        CaptureGuard(PrefixRingCache& r, bool on) : ring(r), active(on) {
+            if (active) ring.begin_capture_session();
+        }
+        ~CaptureGuard() {
+            if (active) ring.end_capture_session();
+        }
+    } capture_guard(prefix_ring_, save_imprints && prefix_ring_.enabled());
     if (use_prefix_cache && use_ring) {
         reset_state();
         if (ring_len > 0) {

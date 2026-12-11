@@ -138,6 +138,7 @@ void PrefixDiskSpill::release() {
         stop_ = true;
     }
     cv_.notify_all();
+    cv_space_.notify_all();
     if (writer_.joinable()) writer_.join();
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -270,7 +271,7 @@ void PrefixDiskSpill::scan_existing() {
 void PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
                                  const void* payload, size_t payload_bytes) {
     if (!enabled_ || !payload || payload_bytes != kv_payload_bytes_) return;
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::unique_lock<std::mutex> lk(mtx_);
     // Update queued duplicate if not currently being written by writer_loop (index 0 when writer_busy_)
     const size_t start_idx = writer_busy_ ? 1 : 0;
     for (size_t i = start_idx; i < pending_.size(); ++i) {
@@ -281,10 +282,10 @@ void PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
             return;
         }
     }
-    if (pending_.size() >= MAX_PENDING_WRITES) {
-        // Bounded staging RAM: drop oldest queued spill rather than blocking hot path
-        return;
-    }
+    // Backpressure instead of dropping chunks during a burst eviction (e.g. 100 chunks from a 200K user),
+    // so an evicted chain never loses a middle link while keeping staging RAM bounded to MAX_PENDING_WRITES.
+    cv_space_.wait(lk, [&]() { return stop_ || pending_.size() < MAX_PENDING_WRITES; });
+    if (stop_) return;
     PendingWrite pw;
     pw.is_state = false;
     pw.hash = hash;
@@ -300,7 +301,7 @@ void PrefixDiskSpill::enqueue_kv(Hash128 hash, const KvDiskMeta& meta,
 void PrefixDiskSpill::enqueue_state(Hash128 hash, const StateDiskMeta& meta,
                                     const void* payload, size_t payload_bytes) {
     if (!enabled_ || !payload || payload_bytes != state_payload_bytes_) return;
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::unique_lock<std::mutex> lk(mtx_);
     const size_t start_idx = writer_busy_ ? 1 : 0;
     for (size_t i = start_idx; i < pending_.size(); ++i) {
         auto& pw = pending_[i];
@@ -310,7 +311,8 @@ void PrefixDiskSpill::enqueue_state(Hash128 hash, const StateDiskMeta& meta,
             return;
         }
     }
-    if (pending_.size() >= MAX_PENDING_WRITES) return;
+    cv_space_.wait(lk, [&]() { return stop_ || pending_.size() < MAX_PENDING_WRITES; });
+    if (stop_) return;
     PendingWrite pw;
     pw.is_state = true;
     pw.hash = hash;
@@ -341,6 +343,7 @@ void PrefixDiskSpill::writer_loop() {
             std::lock_guard<std::mutex> lk(mtx_);
             pending_.pop_front();
             writer_busy_ = false;
+            cv_space_.notify_all();
             if (pending_.empty()) cv_done_.notify_all();
         }
     }
