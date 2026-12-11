@@ -116,8 +116,24 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--dfly2 <path.hfd>` | *(off)* | Optional speculative drafter checkpoint (`.hfd`) |
 | `--draft-k <1..5>` | `5` | Max speculative draft length when `--dfly2` is enabled |
 | `--photon <path.hfp>` | *(off)* | Optional long-context prefill adapter (`.hfp`) |
+| `--photon-threshold <tok>` | `8192` | Minimum prompt length before PHOTON compression activates |
 | `--photon-front-exact <tok>` | `512` | Tokens at the start of a PHOTON prompt kept exact. Raise it (`2048`..`10240`) when cold turns must read a large `<tools>` block exactly; it costs cold prefill time on every new prompt. From `2048` on, conversations that share a front restore it |
+| `--photon-lazy-bursts <N>` | *(auto)* | Decode-time LazyPHOTON refinement burst cap (`0` disables decode bursts when using PHOTON-DSA) |
+| `--photon-lazy-tiles <N>` | *(auto)* | Tiles refreshed per decode-time LazyPHOTON burst |
 | `--photon-mode-b` | *(off)* | Enable compressed KV compaction mode when `--photon` is loaded |
+| `--prefill-profile <name>` | `default` | High-level prefill/PHOTON preset: `default`, `lossless`, `photon-dsa`, or `photon-dsa-fast` (see **Prefill Profiles** below) |
+| `--prefill-chunk <64..4096>` | `1024` | Prefill chunk size (`2048` under `lossless` / `photon-dsa*`; sets `HF_PREFILL_CHUNK`) |
+| `--exl3-cublas <0..3>` | `0` | EXL3 prefill GEMM acceleration mode (`3` under `lossless` / `photon-dsa*`; sets `HF_EXL3_CUBLAS`) |
+| `--moe-fused-gather` / `--no-moe-fused-gather` | *(profile)* | Enable/disable fused MoE gather kernel (`HF_MOE_FUSED_GATHER`) |
+| `--moe-tile-m <16\|32\|64>` | `16` | MoE prefill M-tile size (`32` under `lossless` / `photon-dsa*`; sets `HF_MOE_TILE_M`) |
+| `--photon-dsa` / `--no-photon-dsa` | *(profile)* | Explicitly enable or disable **PHOTON-DSA v2** (`HF_PHOTON_DSA`), overriding the active profile |
+| `--photon-dsa-min-tail <tok>` | `12288` | Contiguous exact tail length for GDN recurrent washout when PHOTON-DSA is enabled |
+| `--photon-dsa-budget <tiles>` | `108` | Cold-prefill structural segment exact-tile budget (`48` tokens/tile) |
+| `--photon-dsa-turn-budget <tiles>` | `108` | Warm multi-turn incremental exact-tile budget |
+| `--photon-dsa-max-coh <N>` | `3` | Max coherent exact segments before warm-turn early skip |
+| `--photon-comp-bias <float>` | `2.25` *(DSA)* / `0.0` | QSA attention-logit trust margin subtracted from compressed non-exact KV blocks (`HF_PHOTON_COMP_BIAS`) |
+| `--photon-v4-mask` / `--no-photon-v4-mask` | *(off)* | Experimental hard-masking of compressed blocks (not recommended; degrades global context vs soft `--photon-comp-bias`) |
+| `--photon-dsa-debug` | *(off)* | Log PHOTON-DSA segment selection and turn-resume diagnostics to stderr |
 | `--mtp` | *(off)* | Enable built-in checkpoint MTP layer for speculative decoding |
 | `--tier2-kv` | *(off)* | Enable 20 GiB host-DRAM overflow KV cache beyond VRAM capacity |
 | `--no-prefix-ring` | *(enabled)* | Disable the host-DRAM prefix cache ring |
@@ -126,7 +142,64 @@ CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
 | `--version` | | Print the version and exit |
 | `--vram-kv-cap <tok>` | `0` (auto) | Optional override for the VRAM KV token cap |
 | `--max-context <tok>` | `0` (auto) | Optional override for reported/enforced max context length |
+| `--default-max-tokens <tok>` | `4096` | Default `max_tokens` when omitted by the client |
 | `--think-budget <tok>` | `-1` (off) | Cap on `<think>` tokens per request. Once spent, thinking is closed so the rest of `max_tokens` goes to the answer / tool call. `0` = half of the request's `max_tokens`, negative = off. Off by default: forcing `</think>` changes what the model writes |
+
+## Prefill Profiles (Levels 1–4) & Usage Guide
+
+`nefon-serve` exposes 4 ready-to-use levels via `--prefill-profile` (ordered from highest fidelity to highest cold prefill speed). Any individual flag (such as `--photon-dsa-min-tail`, `--photon-comp-bias`, `--no-photon-dsa`) can be appended to override the profile preset.
+
+> **24 GB GPU note (RTX 3090):** Profiles enabling `--exl3-cublas 3` + `--prefill-chunk 2048` (`lossless`, `photon-dsa`, `photon-dsa-fast`) require slightly more cuBLAS workspace outside the static arena. Pass `--vram-arena-mib 23200` on 24 GB cards (leaving ~400K Mode-A KV tokens with clean headroom).
+
+### Level Comparison (Measured on RTX 3090, Qwen4-35B-A3B EXL3 4bpw, Exact = 100%)
+
+| Level | Profile | `--photon` | 18-Task RealMark Overlap (vs Exact) | `id_ok` | Cold Prefill (57.6K) | 16.4K Tool-Call Schema (`KL`) | 18K Dense Code Audit (`KL`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Level 1 — Exact Lossless** | `--prefill-profile lossless` | Off | `60.42%` (**`100.0%`**) | `12/18` | `16.27 s` (`1.00×`) | Reference (`4/4`, Exact) | Reference (`4/4`, Exact) |
+| **Level 2 — PHOTON-DSA v2 Balanced** *(Recommended)* | `--prefill-profile photon-dsa` | On | **`59.71%`** (**`98.8%`**) | **`15/18`** | **`8.29 s`** (**`1.96×`**) | **PASS** (`KL 0.62`, HIT/HIT) | **`4/4`** (`KL 0.011`) |
+| **Level 3 — PHOTON-DSA v2 Fast** | `--prefill-profile photon-dsa-fast` | On | `55.24%` (`91.4%`) | **`16/18`** | **`8.10 s`** (**`2.01×`**) | High (compact budget `72`) | High (`max_coh=2`, `bias=2.0`) |
+| **Level 4 — PHOTON v3 Legacy** | `--prefill-profile default` | On | `40.28%` (`66.7%`) | `14/18` | **`5.25 s`** (**`3.10×`**) | **FAIL** (`KL 1.67`, MISS/MISS) | `3/4` (`KL 0.175`) |
+
+### Which Level to Choose by Workload
+
+- **Level 1 (`lossless`, no `--photon`) — Maximum Exactness:**
+  - Best for strict code audits, legal/financial verbatim extraction, golden regression evaluation, or workloads that rarely exceed ~32K tokens.
+  ```bash
+  CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+    --model ./models/qwen4-35b-a3b-exl3 \
+    --vram-arena-mib 23200 \
+    --prefill-profile lossless \
+    --session-resume --prefix-ring-gib 16 \
+    --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd --draft-k 5 \
+    --host 0.0.0.0 --port 8080
+  ```
+- **Level 2 (`photon-dsa`, with `--photon`) — Recommended Default for Coding & Tool-Use Agents:**
+  - Best for Hermes Agent, Claude Code, multi-turn tool calling, repository editing, and long sessions (`32K–400K` tokens). Recovers `98.8%` of Exact fidelity, passes 100% of tool-call schema & 134K agent E2E gates, cuts dense/tool KL by `2.7×–16.3×` vs PHOTON v3, and keeps cold prefill nearly `2×` faster than Exact.
+  ```bash
+  CUDA_VISIBLE_DEVICES=0 ./build/nefon-serve \
+    --model ./models/qwen4-35b-a3b-exl3 \
+    --vram-arena-mib 23200 \
+    --photon ./models/nefon-adapters/photon_qwen4_adapter_v3.hfp \
+    --photon-threshold 16384 --photon-front-exact 8192 --photon-lazy-bursts 0 \
+    --prefill-profile photon-dsa \
+    --session-resume --prefix-ring-gib 16 \
+    --dfly2 ./models/nefon-adapters/dfly2_qwen4_130m.hfd --draft-k 5 \
+    --default-max-tokens 8192 --think-budget 1024 \
+    --host 0.0.0.0 --port 8080
+  ```
+- **Level 3 (`photon-dsa-fast`, with `--photon`) — High-Throughput Multi-Turn Chat & Agents:**
+  - Best when warm-turn latency and total session prefill time (`20.8 s` vs `22.6 s` on 18-turn traces) matter more than the last ~4% of verbatim token overlap. Uses `budget=72`, `turn_budget=72`, `max_coh=2`, `comp_bias=2.0`.
+- **Level 4 (`default`, with `--photon`) — Maximum Cold Speed for Skimming / Summarization:**
+  - Best for ultra-long document ingestion (`64K–400K` tokens), quick summarization, or simple passkey lookup where strict tool-call argument fidelity or dense verbatim copying is not required.
+
+### Custom Overrides & `/health` Verification
+
+Override any knob on top of a preset without rebuilding:
+- **Stricter than Level 2 (near-Exact on dense contexts):** `--prefill-profile photon-dsa --photon-dsa-min-tail 16384 --photon-dsa-budget 128 --photon-dsa-max-coh 4`
+- **Lighter than Level 3 (faster 16K–32K prefill while keeping trust margin):** `--prefill-profile photon-dsa-fast --photon-dsa-min-tail 8192 --photon-dsa-budget 48 --photon-comp-bias 2.25`
+- **Fast cuBLAS3 + chunk 2048 with legacy PHOTON v3 (DSA off):** `--photon <hfp> --prefill-profile photon-dsa --no-photon-dsa`
+
+Confirm active settings at runtime via `GET /health`: it reports `photon_dsa_enabled`, `prefill_chunk`, `exl3_cublas_mode`, `photon_comp_bias`, and includes `"photon_dsa_v2"` in `features` when PHOTON-DSA v2 is active.
 
 ## What runs where
 
