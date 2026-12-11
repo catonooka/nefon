@@ -369,6 +369,13 @@ void Qwen4Tokenizer::encode_ordinary(std::string_view text, std::vector<int64_t>
     pcre2_match_data_free(md);
 }
 
+int64_t Qwen4Tokenizer::special_token_id(std::string_view name) const {
+    for (const auto& [sp_str, sp_id] : specials_) {
+        if (sp_str == name) return static_cast<int64_t>(sp_id);
+    }
+    return -1;
+}
+
 std::vector<int64_t> Qwen4Tokenizer::tokenize_segment(std::string_view text, bool allow_special) const {
     std::vector<int64_t> out;
     if (text.empty()) return out;

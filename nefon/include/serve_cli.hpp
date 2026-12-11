@@ -116,6 +116,7 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--mtp") opt.ecfg.load_mtp = true;
         else if (a == "--dfly2") { opt.ecfg.load_dfly2 = true; opt.ecfg.dfly2_path = next(); }
         else if (a == "--draft-k") { opt.ecfg.dfly2_draft_k = std::stoi(next()); opt.ecfg.dfly2_draft_k_explicit = true; }
+        else if (a == "--no-ngram-draft") { opt.ecfg.ngram_draft = false; opt.scfg.ngram_draft = false; }
         else if (a == "--photon") { opt.ecfg.load_photon = true; opt.ecfg.photon_path = next(); }
         else if (a == "--photon-threshold") {
             int thr = std::stoi(next());
@@ -198,7 +199,40 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.scfg.default_max_tokens = dmt;
             if (opt.scfg.cap_max_tokens < dmt) opt.scfg.cap_max_tokens = dmt;
         }
+        else if (a == "--cap-max-tokens") {
+            int cap = std::stoi(next());
+            if (cap < 1) throw std::invalid_argument("--cap-max-tokens must be >= 1");
+            opt.scfg.cap_max_tokens = cap;
+        }
         else if (a == "--think-budget") opt.scfg.think_budget = std::stoi(next());
+        else if (a == "--no-vision") opt.scfg.vision_enabled = false;
+        else if (a == "--vision-max-attachments") {
+            int n = std::stoi(next());
+            if (n < 1) throw std::invalid_argument("--vision-max-attachments must be >= 1");
+            opt.scfg.vision_max_attachments = n;
+        }
+        else if (a == "--vision-max-pixels") {
+            long long n = std::stoll(next());
+            if (n < 1024 || n > 16777216) throw std::invalid_argument("--vision-max-pixels must be in [1024, 16777216]");
+            opt.scfg.vision_max_pixels = n;
+        }
+        else if (a == "--vision-min-pixels") {
+            long long n = std::stoll(next());
+            if (n < 1024 || n > 16777216) throw std::invalid_argument("--vision-min-pixels must be in [1024, 16777216]");
+            opt.scfg.vision_min_pixels = n;
+        }
+        else if (a == "--vision-video-side") {
+            int n = std::stoi(next());
+            if (n < 128 || n > 4096) throw std::invalid_argument("--vision-video-side must be in [128, 4096]");
+            opt.scfg.vision_video_side = n;
+        }
+        else if (a == "--vision-video-fps") {
+            double f = std::stod(next());
+            if (!(f >= 0.0) || f > 60.0) throw std::invalid_argument("--vision-video-fps must be in [0, 60]");
+            opt.scfg.vision_video_fps = f;
+        }
+        else if (a == "--vision-allow-http") opt.scfg.vision_allow_http = true;
+        else if (a == "--vision-allow-local-files") opt.scfg.vision_allow_local_files = true;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
@@ -209,13 +243,15 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
     }
     opt.scfg.photon_threshold = opt.ecfg.photon_threshold;
+    if (opt.scfg.vision_min_pixels > opt.scfg.vision_max_pixels)
+        throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
     return opt;
 }
 
 inline void print_serve_usage() {
     std::printf("Usage: nefon-serve --model <dir> [--host 127.0.0.1] [--port 8902] "
                 "[--model-id <name>] [--device 0] [--vram-arena-mib 24256] "
-                "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] "
+                "[--no-prefix-ring] [--prefix-ring-gib 24] [--tier2-kv] [--mtp] [--no-ngram-draft] "
                 "[--dfly2 <path.hfd>] [--draft-k 5] [--photon <path.hfp>] "
                 "[--photon-threshold 8192] [--photon-front-exact 512] [--photon-lazy-bursts <N>] [--photon-lazy-tiles <N>] [--photon-mode-b] "
                 "[--prefill-profile <default|lossless|photon-dsa|photon-dsa-fast>] "
@@ -224,7 +260,18 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--think-budget <tok>] [--session-resume]\n");
+                "[--think-budget <tok>] [--session-resume]\n"
+                "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
+                "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"
+                "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"
+                "       Images are resized with the checkpoint's smart_resize (sides are multiples of\n"
+                "       32, pixel count within [--vision-min-pixels, --vision-max-pixels]); larger budgets read\n"
+                "       smaller text but the CPU vision tower's cost grows with the pixel count.\n"
+                "       Small images are scaled up to --vision-min-pixels (the checkpoint's floor, 256x256):\n"
+                "       raise it (e.g. 230400 = 480x480, so a 448x448 scan gets 265 tokens instead of 196) when\n"
+                "       small sharp text must be read; the tower's cost grows with the pixel count.\n"
+                "       Videos are sampled at --vision-video-fps (0 = spread 16 frames over the clip),\n"
+                "       at most 16 frames per clip; the vision tower cost grows with the frame count.\n");
 }
 
 } // namespace hf

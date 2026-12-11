@@ -25,6 +25,13 @@ static std::string strip_ws(std::string s) {
     return rstrip_ws(lstrip_ws(std::move(s)));
 }
 
+// Convert a message content value (string OR array of blocks) to plain text.
+// Array blocks: parts are concatenated in order with no separator, exactly as
+// v0.2.5 rendered text-only arrays, so text-only prompts stay token-identical
+// (prefix-ring / session-resume hits, golden tests). image/video/audio parts
+// contribute a one-pad placeholder scaffold; the server replaces a visual
+// block with a {type: nefon_visual_placeholder} part carrying the real pad
+// count once the media is decoded.
 static std::string json_to_text(const nlohmann::json& v) {
     if (v.is_null()) return "";
     if (v.is_string()) return v.get<std::string>();
@@ -34,11 +41,54 @@ static std::string json_to_text(const nlohmann::json& v) {
             if (part.is_string()) acc += part.get<std::string>();
             else if (part.is_object() && part.contains("text") && part["text"].is_string()) {
                 acc += part["text"].get<std::string>();
+            } else if (part.is_object()) {
+                const std::string t = part.value("type", "");
+                if (t == "image" || t == "image_url") {
+                    acc += "<|vision_start|><|image_pad|><|vision_end|>";
+                } else if (t == "video" || t == "video_url") {
+                    acc += "<|vision_start|><|video_pad|><|vision_end|>";
+                } else if (t == "audio" || t == "audio_url") {
+                    acc += "<|audio_start|><|audio_pad|><|audio_end|>";
+                }
             }
         }
         return acc;
     }
     return v.dump();
+}
+
+// Emit a multimodal placeholder string safely: ONLY the 7 exact vision/audio
+// control tokens are tokenized with allow_special=true; timestamps (e.g.
+// "<0.5 seconds>") and any other text stay ordinary text (dt) so chat control
+// tokens like <|im_end|> can never be injected through user content.
+template <typename SpFn, typename DtFn>
+static void emit_multimodal_placeholder(const std::string& ph, SpFn&& sp, DtFn&& dt) {
+    static constexpr const char* kVisionTokens[] = {
+        "<|vision_start|>", "<|vision_end|>",
+        "<|image_pad|>", "<|video_pad|>",
+        "<|audio_start|>", "<|audio_pad|>", "<|audio_end|>"
+    };
+    size_t pos = 0;
+    while (pos < ph.size()) {
+        size_t best_pos = std::string::npos;
+        size_t best_len = 0;
+        for (const char* tok : kVisionTokens) {
+            size_t found = ph.find(tok, pos);
+            if (found != std::string::npos && (best_pos == std::string::npos || found < best_pos)) {
+                best_pos = found;
+                best_len = std::char_traits<char>::length(tok);
+            }
+        }
+        if (best_pos == std::string::npos) {
+            dt(ph.substr(pos));
+            break;
+        }
+        if (best_pos > pos) {
+            dt(ph.substr(pos, best_pos - pos));
+        }
+        sp(ph.substr(best_pos, best_len));
+        pos = best_pos + best_len;
+    }
 }
 
 } // namespace
@@ -215,7 +265,47 @@ std::vector<EncodeSegment> Qwen4ChatEncoder::encode_segments(
             sp("<|im_end|>\n");
         } else if (role == "user") {
             sp("<|im_start|>user\n");
-            dt(content);
+            if (m.contains("content") && m["content"].is_array()) {
+                // Consecutive ordinary text parts share ONE segment: BPE is not
+                // compositional across segment boundaries, so emitting each part on
+                // its own would change the tokens of a text-only prompt. With this,
+                // a text-only array renders token-identically to v0.2.5 and to the
+                // same text as a plain string.
+                std::string text;
+                auto flush = [&]() {
+                    if (!text.empty()) {
+                        dt(text);
+                        text.clear();
+                    }
+                };
+                for (const auto& part : m["content"]) {
+                    if (part.is_string()) {
+                        text += part.get<std::string>();
+                    } else if (part.is_object()) {
+                        const std::string t = part.value("type", "");
+                        if (t == "nefon_visual_placeholder" && part.contains("text") && part["text"].is_string()) {
+                            flush();
+                            emit_multimodal_placeholder(part["text"].get<std::string>(), sp, dt);
+                        } else if (part.contains("text") && part["text"].is_string()) {
+                            // Plain user text stays ordinary (allow_special=false) so user
+                            // input cannot inject <|im_end|>, <|im_start|> or <tool_call>.
+                            text += part["text"].get<std::string>();
+                        } else if (t == "image" || t == "image_url") {
+                            flush();
+                            sp("<|vision_start|><|image_pad|><|vision_end|>");
+                        } else if (t == "video" || t == "video_url") {
+                            flush();
+                            sp("<|vision_start|><|video_pad|><|vision_end|>");
+                        } else if (t == "audio" || t == "audio_url") {
+                            flush();
+                            sp("<|audio_start|><|audio_pad|><|audio_end|>");
+                        }
+                    }
+                }
+                flush();
+            } else {
+                dt(content);
+            }
             sp("<|im_end|>\n");
         } else if (role == "tool") {
             sp("<|im_start|>tool\n");

@@ -4,8 +4,8 @@
 #include <functional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
+#include <unordered_map>
 
 struct pcre2_real_code_8;
 typedef struct pcre2_real_code_8 pcre2_code_8;
@@ -16,11 +16,16 @@ namespace hf {
 // or `s.size()` if the entire string is valid RFC 3629 UTF-8.
 size_t find_invalid_utf8(std::string_view s);
 
+// Transparent string hash so unordered_map::find accepts std::string_view directly.
 struct TransparentStringHash {
     using is_transparent = void;
-    size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
-    size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
-    size_t operator()(const char* s) const noexcept { return std::hash<std::string_view>{}(s); }
+    std::size_t operator()(std::string_view s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
+struct TransparentStringEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
 };
 
 // 100% Pure C++20 Qwen4 BPE Tokenizer (zero Python at runtime).
@@ -51,17 +56,23 @@ public:
     int64_t think_close_id() const { return think_c_id_; } // 248069
     int vocab_size() const { return vocab_size_; }
 
+    // Look up a special token's ID by its literal string (e.g. "<|image_pad|>").
+    // Returns -1 when the token is not present in tokenizer_config.json.
+    int64_t special_token_id(std::string_view name) const;
+
     bool is_stop_token(int64_t id) const {
         return id == im_end_id_ || id == eot_id_;
     }
 
-private:
+    // BPE-encode a single pre-tokenized piece (no special-token handling).
     void bpe_encode_piece(std::string_view piece, std::vector<int64_t>& out) const;
+
+    // Encode ordinary text (no special tokens) into token IDs.
     void encode_ordinary(std::string_view text, std::vector<int64_t>& out) const;
 
-    std::unordered_map<std::string, int32_t, TransparentStringHash, std::equal_to<>> encoder_;
     std::vector<std::string> decoder_;
     std::vector<bool> is_special_;
+    std::unordered_map<std::string, int64_t, TransparentStringHash, TransparentStringEq> encoder_;  // piece -> token ID
 
     // Special tokens sorted longest-first for greedy literal scan when allow_special == true
     std::vector<std::pair<std::string, int32_t>> specials_;

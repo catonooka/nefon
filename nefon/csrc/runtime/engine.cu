@@ -1,5 +1,6 @@
 #include "engine.hpp"
 #include "photon_prefix_layout.hpp"
+#include "prefix_ring_cache.cuh"
 #include "session_policy.hpp"
 #if defined(NEFON_USE_HIP)
 #include "hip_uma_guard.hpp"
@@ -1538,6 +1539,46 @@ void HyperFoldEngine::reset_state() {
     ple_dma_in_flight_ = false;
 }
 
+void HyperFoldEngine::set_visual_embedding_override(int64_t image_pad_id,
+                                                    int64_t video_pad_id,
+                                                    std::vector<float> rows) {
+    host_dma_.set_visual_embedding_override(image_pad_id, video_pad_id, std::move(rows));
+}
+
+void HyperFoldEngine::clear_visual_embedding_override() {
+    host_dma_.clear_visual_embedding_override();
+}
+
+void HyperFoldEngine::set_mrope_positions(const std::vector<int32_t>& pos3) {
+    if (pos3.empty() || pos3.size() % 3 != 0)
+        throw std::runtime_error("set_mrope_positions: expected [M][3] positions");
+    const size_t n = pos3.size();
+    if (n > mrope_cap_) {
+        if (d_mrope_table_) HF_CUDA_CHECK(cudaFree(d_mrope_table_));
+        d_mrope_table_ = nullptr;
+        mrope_cap_ = 0;
+        void* p = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&p, n * sizeof(int32_t)));
+        d_mrope_table_ = static_cast<int32_t*>(p);
+        mrope_cap_ = n;
+    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_mrope_table_, pos3.data(), n * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream_compute_));
+    int32_t max_pos = 0;
+    for (int32_t v : pos3) {
+        if (v > max_pos) max_pos = v;
+    }
+    const int32_t count = static_cast<int32_t>(n / 3);
+    // The answer continues where the reference processor would: max(position) + 1.
+    const int32_t delta = max_pos + 1 - count;
+    qsa_set_rope_override(d_mrope_table_, count, delta);
+}
+
+void HyperFoldEngine::clear_mrope_positions() {
+    if (d_mrope_table_ == nullptr) return;
+    qsa_set_rope_override(nullptr, 0, 0);
+}
+
 void HyperFoldEngine::append_recent_tokens(const int64_t* toks, int n) {
     if (toks == nullptr || n <= 0) return;
     constexpr size_t MAX_KEEP = 65536;
@@ -1936,6 +1977,7 @@ void HyperFoldEngine::forward_chunk_all_hidden(const int64_t* tokens, int M) {
     kv_.seq_len += M;
     state_.ple_last_ids[0] = hist[M];
     state_.ple_last_ids[1] = hist[M + 1];
+    append_recent_tokens(tokens, M);
 }
 
 void HyperFoldEngine::save_checkpoint(RecurrentCheckpoint& c, int len) {
@@ -2246,6 +2288,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     int M,
     bool compute_logits,
     bool save_imprints,
+    bool use_prefix_cache,
     int pinned_prefix
 ) {
     if (!initialized_ || M <= 0) return 0;
@@ -2254,7 +2297,10 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // A guest request must leave the stashed session untouched, so it neither resumes nor checkpoints.
     // With Tier-2 spillover the prefix a resume rolls back to may sit outside VRAM, and a guest
     // packs KV pages out of VRAM: neither path has been exercised there, so both stay off.
-    const bool resumable = !cfg_.photon_mode_b && !guest_ && !tier2_kv_.enabled && cfg_.session_resume;
+    // When `use_prefix_cache` is false (multimodal visual requests), skip both ring cache AND
+    // session resume/checkpointing so visual embeddings never collide with cached text KV and
+    // always consume `visual_override_cursor_` strictly from token 0.
+    const bool resumable = use_prefix_cache && !cfg_.photon_mode_b && !guest_ && !tier2_kv_.enabled && cfg_.session_resume;
 
     // Two things can stand in for a re-prefill: a recurrent checkpoint of the live
     // session (no DMA) and a ring leaf (host -> GPU). Take the one that reaches deeper.
@@ -2263,27 +2309,29 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     const int resume_len = resumable ? session_resume_len(tokens, M) : 0;
     Hash128 hit_hash{};
     int ring_len = 0;
-    if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS && resume_len < M - 1) {
+    if (use_prefix_cache && prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS && resume_len < M - 1) {
         ring_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
     }
-    const bool use_ring = ring_len > resume_len;
+    const bool use_ring = use_prefix_cache && (ring_len > resume_len);
 
     int restored = 0;
     Hash128 cur_hash{};
     PrefixRingCache::LeafInfo leaf{};
-    if (use_ring) {
+    if (use_prefix_cache && use_ring) {
         reset_state();
-        // The leaf's compressed middle needs the front anchor for its span refreshes,
-        // and resolving it has to precede the restore (see resolve_photon_anchor).
-        if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
-            leaf.comp_end > leaf.comp_start) {
-            resolve_photon_anchor(tokens, leaf.comp_start);
-        }
-        restored = prefix_ring_.restore_prefix(
-            hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
-        if (restored > 0) {
-            cur_hash = hit_hash;
-            append_recent_tokens(tokens, restored);
+        if (ring_len > 0) {
+            // The leaf's compressed middle needs the front anchor for its span refreshes,
+            // and resolving it has to precede the restore (see resolve_photon_anchor).
+            if (photon_.loaded && !cfg_.photon_mode_b && prefix_ring_.leaf_info(hit_hash, leaf) &&
+                leaf.comp_end > leaf.comp_start) {
+                resolve_photon_anchor(tokens, leaf.comp_start);
+            }
+            restored = prefix_ring_.restore_prefix(
+                hit_hash, state_, kv_, d_work_scratch_, host_dma_.dma_stream(), stream_compute_, &leaf);
+            if (restored > 0) {
+                cur_hash = hit_hash;
+                append_recent_tokens(tokens, restored);
+            }
         }
     } else if (resume_len > 0) {
         restored = resume_session(tokens, M);
@@ -2466,7 +2514,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         pos = pinned_prefix;
     }
 
-    if (photon_.loaded && (M - pos) >= cfg_.photon_threshold) {
+    if (use_prefix_cache && photon_.loaded && (M - pos) >= cfg_.photon_threshold) {
         // PHOTON tiling assumes a 4-token-aligned start; resume/pin points are arbitrary.
         const int aligned = (pos + 7) & ~7;
         if (aligned > pos) {
@@ -2484,7 +2532,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         // Save end-of-prompt recurrent checkpoint for both exact and PHOTON sessions.
         // For PHOTON sessions, resume_session() re-arms LazyPHOTON over the live KV (preserving
         // every previously exacted span with 0 DMA and 0 span replay) and exact_range() runs
-        // probe_refresh_for_question() on the new turn's suffix before decoding.
+        // PHOTON-DSA / probe_refresh_for_question() on the new turn's suffix before decoding.
         save_checkpoint(ckpt_last_, M);
     }
     return restored;

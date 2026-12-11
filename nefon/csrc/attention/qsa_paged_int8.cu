@@ -11,6 +11,44 @@ namespace hf {
 
 int g_hf_diag_qsa_ksel = 0;
 
+// ---------------------------------------------------------------------------
+// Interleaved-MRoPE position override (multimodal prompts)
+//
+// Text tokens advance the three MRoPE axes alike, so a token's KV slot is its
+// position on every axis, which is all the kernels below ever needed. Image and
+// video tokens are different: the model was trained with per-token (t, h, w)
+// positions laid out on the merged token grid (reference: Qwen3-VL get_rope_index),
+// rotary pair p reading axis p % 3. While a visual prompt is being served,
+// g_qsa_rope_ov maps absolute slot -> (t, h, w) for the prompt tokens, and every
+// token after the prompt (the answer) continues at slot + delta, where
+// delta = max(position) + 1 - prompt_len. With no override installed this is the
+// historical float(slot), so the text path is unchanged.
+// ---------------------------------------------------------------------------
+struct QsaRopeOverride {
+    const int32_t* table;   // [count][3] = (t, h, w), device memory, or nullptr
+    int32_t count;          // slots covered by the table
+    int32_t delta;          // added to the slot of tokens beyond the table
+};
+__device__ QsaRopeOverride g_qsa_rope_ov = {nullptr, 0, 0};
+
+// RoPE position of rotary pair `pair` for the token stored at KV slot `slot`.
+__device__ __forceinline__ float qsa_rope_pos(int pair, int slot) {
+    const QsaRopeOverride& ov = g_qsa_rope_ov;
+    if (ov.table != nullptr && slot < ov.count) {
+        return static_cast<float>(ov.table[static_cast<size_t>(slot) * 3 + (pair % 3)]);
+    }
+    return static_cast<float>(slot + ov.delta);
+}
+
+void qsa_set_rope_override(const int32_t* d_table, int32_t count, int32_t delta) {
+    QsaRopeOverride ov{d_table, count, delta};
+#if defined(NEFON_USE_HIP)
+    HF_CUDA_CHECK(hipMemcpyToSymbol(hipSymbol(g_qsa_rope_ov), &ov, sizeof(ov)));
+#else
+    HF_CUDA_CHECK(cudaMemcpyToSymbol(g_qsa_rope_ov, &ov, sizeof(ov)));
+#endif
+}
+
 void QsaPagedKvCache::init_from_remaining_arena(StaticGpuArena& arena) {
     size_t rem_bytes = 0;
     void* base = arena.alloc_remaining(&rem_bytes, "qsa_paged_kv_pool", 256);
@@ -119,9 +157,15 @@ void qsa_q_norm_rope_kernel(
 
     if (d < R) {
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
-        const float pos = d_span_starts
-            ? float(d_span_starts[m >> 6] + (m & 63))
-            : (float(past_len) + pos_scale * float(m) + pos_bias);
+        // MRoPE: per-token (t, h, w) positions while a visual prompt is being served.
+        float pos;
+        if (d_span_starts) {
+            pos = float(d_span_starts[m >> 6] + (m & 63));
+        } else if (pos_scale != 1.0f || pos_bias != 0.0f) {
+            pos = float(past_len) + pos_scale * float(m) + pos_bias; // PHOTON chunk-center RoPE
+        } else {
+            pos = qsa_rope_pos(pair, past_len + m);
+        }
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         const float ang = pos * inv_freq;
         float cs, sn;
@@ -198,7 +242,8 @@ void qsa_kv_norm_rope_quant_store_kernel(
     const int pos_tok = d_span_starts ? (d_span_starts[m >> 6] + (m & 63)) : (past_len + m);
     if (d < R) {
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
-        const float pos = float(pos_tok);
+        // MRoPE: the slot stays the KV index; the angle follows (t, h, w).
+        const float pos = qsa_rope_pos(pair, pos_tok);
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         float cs, sn;
         sincosf(pos * inv_freq, &sn, &cs);
@@ -282,9 +327,15 @@ void qsa_indexer_q_norm_rope_kernel(
     __syncthreads();
     if (d < R) {
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
-        const float pos = d_span_starts
-            ? float(d_span_starts[m >> 6] + (m & 63))
-            : (float(past_len) + pos_scale * float(m) + pos_bias);
+        // MRoPE: per-token (t, h, w) positions while a visual prompt is being served.
+        float pos;
+        if (d_span_starts) {
+            pos = float(d_span_starts[m >> 6] + (m & 63));
+        } else if (pos_scale != 1.0f || pos_bias != 0.0f) {
+            pos = float(past_len) + pos_scale * float(m) + pos_bias; // PHOTON chunk-center RoPE
+        } else {
+            pos = qsa_rope_pos(pair, past_len + m);
+        }
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         float cs, sn;
         sincosf(pos * inv_freq, &sn, &cs);
@@ -352,7 +403,7 @@ void qsa_indexer_update_pool_kernel(
             __syncthreads();
             if (d < R) {
                 const int pair = (d < HALF_R) ? d : (d - HALF_R);
-                const float start_pos = float(pos - 3);
+                const float start_pos = qsa_rope_pos(pair, pos - 3); // MRoPE: block-start slot
                 const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
                 float cs, sn;
                 sincosf(start_pos * inv_freq, &sn, &cs);
@@ -432,7 +483,7 @@ void qsa_indexer_update_pool_parallel_f32_kernel(
         const int pair = (d < HALF_R) ? d : (d - HALF_R);
         const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
         float cs, sn;
-        sincosf(float(base_pos) * inv_freq, &sn, &cs);
+        sincosf(qsa_rope_pos(pair, base_pos) * inv_freq, &sn, &cs); // MRoPE: block-start slot
         kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
                           : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
     }
@@ -526,7 +577,7 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
             const int pair = (d < HALF_R) ? d : (d - HALF_R);
             const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
             float cs, sn;
-            sincosf(float(past_len) * inv_freq, &sn, &cs);
+            sincosf(qsa_rope_pos(pair, past_len) * inv_freq, &sn, &cs); // MRoPE
             qn = (d < HALF_R) ? (s_buf[pair] * cs - s_buf[pair + HALF_R] * sn)
                               : (s_buf[pair + HALF_R] * cs + s_buf[pair] * sn);
         }
@@ -561,7 +612,7 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
             const int pair = (d < HALF_R) ? d : (d - HALF_R);
             const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
             float cs, sn;
-            sincosf(float(past_len) * inv_freq, &sn, &cs);
+            sincosf(qsa_rope_pos(pair, past_len) * inv_freq, &sn, &cs); // MRoPE
             kn = (d < HALF_R) ? (s_buf[pair] * cs - s_buf[pair + HALF_R] * sn)
                               : (s_buf[pair + HALF_R] * cs + s_buf[pair] * sn);
         }
@@ -636,7 +687,7 @@ void qsa_fused_qkv_idx_prep_m1_kernel(
             const int pair = (d < HALF_R) ? d : (d - HALF_R);
             const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
             float cs, sn;
-            sincosf(float(past_len - 3) * inv_freq, &sn, &cs);
+            sincosf(qsa_rope_pos(pair, past_len - 3) * inv_freq, &sn, &cs); // MRoPE: block-start slot
             kn = (d < HALF_R) ? (s_buf[pair] * cs - s_buf[pair + HALF_R] * sn)
                               : (s_buf[pair + HALF_R] * cs + s_buf[pair] * sn);
         }

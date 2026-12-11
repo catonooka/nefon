@@ -45,6 +45,29 @@ public:
     // Reset KV cache + recurrent GDN/PLE states for a fresh conversation
     void reset_state();
 
+    // --- Multimodal (visual) support ----------------------------------------
+    // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE], e.g.
+    // from VisionTower::embed) for the <|image_pad|>/<|video_pad|> tokens of a
+    // multimodal request. The override replaces the embed_tokens table lookup
+    // during the next embedding gather. Because prefill runs in chunks, pads are
+    // matched by TOKEN ID (not absolute position) and rows are consumed in order
+    // via a cursor that persists across chunks. `image_pad_id`/`video_pad_id`
+    // identify the pad tokens. Clear with clear_visual_embedding_override() once
+    // the request is done.
+    void set_visual_embedding_override(int64_t image_pad_id,
+                                       int64_t video_pad_id,
+                                       std::vector<float> rows);
+    void clear_visual_embedding_override();
+
+    // --- Multimodal: Interleaved-MRoPE positions ---------------------------------
+    // `pos3` is [M][3] = (t, h, w) for every token of the prompt about to be
+    // prefilled from slot 0 (a visual request never resumes or reuses a cached
+    // prefix). Tokens generated afterwards continue at slot + (max(pos) + 1 - M),
+    // the same delta the reference processor reports for decoding. Clear with
+    // clear_mrope_positions() once the request is done.
+    void set_mrope_positions(const std::vector<int32_t>& pos3);
+    void clear_mrope_positions();
+
     // Exact forward pass for `tokens` (length M >= 1), updating committed state/KV.
     // Computes full 248,320-vocab FP32 logits for the LAST token.
     // Returns pointer to GPU FP32 logits buffer `[1, 248320]` (valid until next forward call).
@@ -64,11 +87,16 @@ public:
     // `pinned_prefix` tokens (system + tools) are always prefilled at exact 1x and checkpointed, so PHOTON
     // compression never blurs tool schemas. Post-L2 PHOTON routing applies to the remaining suffix when
     // >= photon_threshold. Returns the number of prompt tokens reused (not prefilled).
+    //
+    // `use_prefix_cache=false` skips the ring lookup/restore (exact cold prefill) —
+    // use it for multimodal requests, where identical token IDs can carry different
+    // visual embeddings and a restored prefix would hold stale visual KV.
     int prefill_with_prefix_cache(
         const int64_t* tokens,
         int M,
         bool compute_logits = true,
         bool save_imprints = true,
+        bool use_prefix_cache = true,
         int pinned_prefix = 0
     );
 
@@ -182,6 +210,7 @@ public:
     bool has_mtp() const { return weights_.mtp.loaded; }
     bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }
     bool has_ngram_lookup_match(int64_t pending_token) const {
+        if (!cfg_.ngram_draft) return false;
         int64_t tmp[4];
         return lookup_ngram_draft(pending_token, 4, tmp) >= 2;
     }
@@ -202,7 +231,7 @@ public:
         int64_t lookup_draft[4] = {};
         const int max_lk = std::min({4, std::max(draft_k, 2),
                                      std::max(0, total_context_capacity() - kv_.seq_len - 1)});
-        const int lk = (max_lk >= 2) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
+        const int lk = (max_lk >= 2 && cfg_.ngram_draft) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
         if (lk >= 2 && (!weights_.mtp.loaded || dfly2_.loaded || lk <= mtp_remaining_slots() - 1)) {
             return decode_step_speculative_external(pending_token, lookup_draft, lk, params, step_counter);
         }
@@ -387,6 +416,9 @@ private:
                          const std::vector<int>& tiles, bool replay_spans);
 
     // Hybrid Prompt-Lookup / N-gram suffix ring (recent prompt + generated tokens)
+    // Device table behind the MRoPE override ([mrope_cap_] = 3 * prompt length).
+    int32_t* d_mrope_table_ = nullptr;
+    size_t mrope_cap_ = 0;
     std::vector<int64_t> recent_tokens_;
     void append_recent_tokens(const int64_t* toks, int n);
 
