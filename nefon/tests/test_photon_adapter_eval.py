@@ -147,22 +147,60 @@ def _num(v):
     return int(m[-1]) if m else -1
 
 
+def _contains_gold(line, value):
+    """Partial-credit fact hit: the gold value appears in the answer line.
+
+    Mirrors Fujitsu-Kozuchi metrics.contains_gold -- for a numeric gold value a
+    short numeric answer must contain exactly one matching whole number
+    (digit_em), otherwise a plain substring check.
+    """
+    g = value.strip().lower()
+    if not g:
+        return 0.0
+    if re.fullmatch(r"[+\-]?[0-9]+", g):
+        nums = re.findall(r"(?<![\w+\-.,])[+\-]?[0-9]+(?:[.,][0-9]+)*(?![\w]|[.,])", line.lower())
+        return 1.0 if nums and nums[-1] == g else 0.0
+    return 1.0 if g in line.lower() else 0.0
+
+
 def score_recall(answer, facts):
-    hits = 0
+    """Greedy fact recall with partial credit.
+
+    Returns (hits, total) where a fact counts as a full hit when both its name
+    and value appear on the answer line, and as a partial (0.5) hit when only
+    the value is recalled (contains_gold). Keeps the binary recall_rate intact
+    while rewarding near-misses.
+    """
+    score = 0.0
     for name, value in facts:
         line = _answer_line(answer, name)
-        if name.lower() in line.lower() and value.lower() in line.lower():
-            hits += 1
-    return hits, len(facts)
+        name_ok = name.lower() in line.lower()
+        val_ok = _contains_gold(line, value) >= 1.0
+        if name_ok and val_ok:
+            score += 1.0
+        elif val_ok:
+            score += 0.5
+    return score, float(len(facts))
 
 
 def score_multihop(answer, facts):
+    """Compare-and-select: pick the record with the largest numeric code.
+
+    Full credit when the expected record's name and value are both present;
+    partial (0.5) when only the value (or its numeric core) is recalled.
+    """
     expected = max(facts, key=lambda kv: _num(kv[1]))
     line = _answer_line(answer, expected[0])
     low = line.lower()
     name_ok = expected[0].lower() in low
-    val_ok = expected[1].lower() in low or str(_num(expected[1])) in low
-    return (1 if (name_ok and val_ok) else 0), 1
+    # Accept the full value or its bare numeric core (e.g. "94720" for "EMBER-94720").
+    val_ok = (_contains_gold(line, expected[1]) >= 1.0
+              or str(_num(expected[1])) in low)
+    if name_ok and val_ok:
+        return 1.0, 1.0
+    if val_ok:
+        return 0.5, 1.0
+    return 0.0, 1.0
 
 
 # ---------------------------------------------------------------- run phases
