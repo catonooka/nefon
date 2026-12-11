@@ -33,10 +33,23 @@ run_cpp() {
   fi
 }
 
+# If a server is already occupying GPU 0, standalone CUDA tests that allocate
+# their own full static VRAM arena will fail with VRAM exhaustion.
+server_running=0
+if curl -s --max-time 1 "$URL/health" >/dev/null 2>&1; then
+  server_running=1
+fi
+
 echo "==== C++ unit tests ===="
 run_cpp test_photon_prefix_layout
-run_cpp test_prefix_ring_cache
-run_cpp test_photon_prefix_capture "$MODEL_DIR"
+
+if [ "$server_running" -eq 1 ]; then
+  echo "note: server is active on $URL holding GPU VRAM; skipping standalone GPU CUDA tests."
+  echo "      (to run test_prefix_ring_cache / test_photon_prefix_capture, stop the server first)"
+else
+  run_cpp test_prefix_ring_cache
+  run_cpp test_photon_prefix_capture "$MODEL_DIR"
+fi
 
 echo
 echo "==== Python e2e (server: $URL) ===="
