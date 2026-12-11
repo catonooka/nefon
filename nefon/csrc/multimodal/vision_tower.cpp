@@ -2,7 +2,11 @@
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
+
+#include "json.hpp"
 
 #include "safetensors_loader.hpp"
 
@@ -11,6 +15,17 @@ namespace hf {
 namespace {
 
 constexpr float kLnEps = 1e-6f;
+
+// Exact GELU (torch nn.GELU(), erf form): the merger's activation. The block MLPs
+// use gelu_pytorch_tanh below instead.
+inline float gelu_exact(float x) {
+    return 0.5f * x * (1.0f + std::erff(x * 0.70710678118654752f));
+}
+
+void gelu_exact_inplace(float* x, size_t n) {
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < n; ++i) x[i] = gelu_exact(x[i]);
+}
 
 // BF16 (big-endian upper half of FP32) -> FP32, element-wise.
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n) {
@@ -22,21 +37,101 @@ void bf16_to_f32(const uint16_t* src, float* dst, size_t n) {
     }
 }
 
-// out[m, n] = bias[n] + dot(A[m, :], B[n, :])  (A: [M,K], B: [N,K] row-major)
-// Parallel over output rows (OpenMP).
-void linear_f32(const float* A, int M, const float* B, const float* bias,
-                int N, int K, float* out) {
-    #pragma omp parallel for schedule(static)
-    for (int m = 0; m < M; ++m) {
-        const float* arow = A + static_cast<size_t>(m) * K;
-        float* orow = out + static_cast<size_t>(m) * N;
-        for (int n = 0; n < N; ++n) {
-            const float* brow = B + static_cast<size_t>(n) * K;
-            float acc = bias ? bias[n] : 0.0f;
-            for (int k = 0; k < K; ++k) acc += arow[k] * brow[k];
-            orow[n] = acc;
+// out[m, n] = bias[n] + sum_k A[m, k] * B[k, n], row-major.
+//
+// B is stored transposed at load time (one row per input element k), so the
+// inner loop streams B and the output tile contiguously and vectorizes without
+// a floating-point reduction. A dot-product form (A[m,:] . B[n,:] over a
+// [N, K] weight) re-streams the whole weight matrix for every row of A, which
+// for this tower is ~20 MB per row and makes the vision tower memory-bound.
+//
+// Blocking: k-panels (kKt) are shared through L3 by all threads, output columns
+// (kNt) and four rows of A live in L1, and every B load feeds four FMAs.
+// lda / ldb / ldc are row strides (0 = tight).
+constexpr int kKt = 256;
+constexpr int kNt = 512;
+
+void linear_f32(const float* A, int M, const float* B, const float* bias, int K, int N, float* out,
+                int lda = 0, int ldb = 0, int ldc = 0) {
+    if (M <= 0 || N <= 0) return;
+    if (lda <= 0) lda = K;
+    if (ldb <= 0) ldb = N;
+    if (ldc <= 0) ldc = N;
+    if (K == 0) {
+        #pragma omp parallel for schedule(static)
+        for (int m = 0; m < M; ++m) {
+            float* o = out + static_cast<size_t>(m) * ldc;
+            if (bias) std::memcpy(o, bias, static_cast<size_t>(N) * sizeof(float));
+            else std::fill(o, o + N, 0.0f);
+        }
+        return;
+    }
+    // The first k-panel initialises the output (bias, or zero) itself.
+    const int blocks = (M + 3) / 4;
+    for (int kt = 0; kt < K; kt += kKt) {
+        const int ke = std::min(kt + kKt, K);
+        for (int nt = 0; nt < N; nt += kNt) {
+            const int ne = std::min(nt + kNt, N);
+            #pragma omp parallel for schedule(static)
+            for (int mb = 0; mb < blocks; ++mb) {
+                const int m0 = mb * 4;
+                const int rows = std::min(4, M - m0);
+                const float* a0 = A + static_cast<size_t>(m0) * lda;
+                float* o0 = out + static_cast<size_t>(m0) * ldc;
+                const bool init = (kt == 0);
+                if (rows == 4) {
+                    float* o1 = o0 + ldc;
+                    float* o2 = o0 + 2 * ldc;
+                    float* o3 = o0 + 3 * ldc;
+                    const float* a1 = a0 + lda;
+                    const float* a2 = a0 + 2 * lda;
+                    const float* a3 = a0 + 3 * lda;
+                    if (init) {
+                        for (int n = nt; n < ne; ++n) {
+                            const float v = bias ? bias[n] : 0.0f;
+                            o0[n] = v; o1[n] = v; o2[n] = v; o3[n] = v;
+                        }
+                    }
+                    for (int k = kt; k < ke; ++k) {
+                        const float* b = B + static_cast<size_t>(k) * ldb;
+                        const float b0 = a0[k], b1 = a1[k], b2 = a2[k], b3 = a3[k];
+                        #pragma omp simd
+                        for (int n = nt; n < ne; ++n) {
+                            const float w = b[n];
+                            o0[n] += b0 * w;
+                            o1[n] += b1 * w;
+                            o2[n] += b2 * w;
+                            o3[n] += b3 * w;
+                        }
+                    }
+                } else {
+                    for (int r = 0; r < rows; ++r) {
+                        const float* a = a0 + static_cast<size_t>(r) * lda;
+                        float* o = o0 + static_cast<size_t>(r) * ldc;
+                        if (init) {
+                            for (int n = nt; n < ne; ++n) o[n] = bias ? bias[n] : 0.0f;
+                        }
+                        for (int k = kt; k < ke; ++k) {
+                            const float ak = a[k];
+                            const float* b = B + static_cast<size_t>(k) * ldb;
+                            #pragma omp simd
+                            for (int n = nt; n < ne; ++n) o[n] += ak * b[n];
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+// [rows, cols] -> [cols, rows]; applied once to every weight at load so that
+// linear_f32 can stream it as [K, N].
+std::vector<float> transpose_f32(std::vector<float> w, int rows, int cols) {
+    std::vector<float> t(w.size());
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c) t[static_cast<size_t>(c) * rows + r] = w[static_cast<size_t>(r) * cols + c];
+    return t;
 }
 
 // Per-row affine LayerNorm: (x - mean) / sqrt(var + eps) * w + b.
@@ -106,6 +201,39 @@ void interp_pos_embed(const std::vector<float>& pos, int pos_grid, int hidden,
 // Weight loading
 // ---------------------------------------------------------------------------
 void VisionTower::load_from_model_dir(const std::string& model_dir) {
+    // Architecture comes from the checkpoint, not from the compiled-in defaults.
+    const std::filesystem::path cfg_path = std::filesystem::path(model_dir) / "config.json";
+    if (std::filesystem::exists(cfg_path)) {
+        std::ifstream f(cfg_path);
+        if (f) {
+            const auto j = nlohmann::json::parse(f);
+            if (j.contains("vision_config") && j["vision_config"].is_object()) {
+                const auto& v = j["vision_config"];
+                auto geti = [&](const char* k, int& dst) {
+                    if (v.contains(k) && v[k].is_number_integer()) dst = v[k].get<int>();
+                };
+                geti("depth", cfg_.depth);
+                geti("hidden_size", cfg_.hidden_size);
+                geti("num_heads", cfg_.num_heads);
+                geti("intermediate_size", cfg_.intermediate_size);
+                geti("out_hidden_size", cfg_.out_hidden_size);
+                geti("patch_size", cfg_.patch_size);
+                geti("spatial_merge_size", cfg_.spatial_merge_size);
+                geti("temporal_patch_size", cfg_.temporal_patch_size);
+                geti("in_channels", cfg_.in_channels);
+                int npe = cfg_.pos_grid * cfg_.pos_grid;
+                geti("num_position_embeddings", npe);
+                cfg_.pos_grid = static_cast<int>(std::lround(std::sqrt(static_cast<double>(npe))));
+                if (v.contains("rope_parameters") && v["rope_parameters"].is_object() &&
+                    v["rope_parameters"].contains("rope_theta") && v["rope_parameters"]["rope_theta"].is_number()) {
+                    cfg_.rope_theta = v["rope_parameters"]["rope_theta"].get<float>();
+                }
+            }
+        }
+    }
+    if (cfg_.hidden_size % cfg_.num_heads != 0 || (cfg_.hidden_size / cfg_.num_heads) % 4 != 0)
+        throw std::runtime_error("vision tower: head dim must be a multiple of 4 for axial RoPE");
+
     SafetensorsLoader loader;
     loader.open_directory(model_dir);
 
@@ -113,11 +241,13 @@ void VisionTower::load_from_model_dir(const std::string& model_dir) {
         if (!loader.has_tensor(name))
             throw std::runtime_error("vision tower: missing tensor " + name);
         const auto& info = loader.get_info(name);
+        if (info.dtype != "BF16")
+            throw std::runtime_error("vision tower: expected a BF16 tensor for '" + name +
+                                     "', found " + info.dtype);
         std::vector<uint16_t> raw(expect);
         loader.copy_to_host(name, raw.data(), expect * sizeof(uint16_t));
         std::vector<float> f32(expect);
         bf16_to_f32(raw.data(), f32.data(), expect);
-        (void)info;
         return f32;
     };
 
@@ -137,27 +267,28 @@ void VisionTower::load_from_model_dir(const std::string& model_dir) {
     for (int l = 0; l < cfg_.depth; ++l) {
         auto& b = blocks_[l];
         const std::string p = "model.visual.blocks." + std::to_string(l) + ".";
-        b.qkv_w   = load_f32(p + "attn.qkv.weight",   3 * H * H);
+        b.qkv_w   = transpose_f32(load_f32(p + "attn.qkv.weight",   3 * H * H), 3 * H, H);
         b.qkv_b   = load_f32(p + "attn.qkv.bias",     3 * H);
-        b.proj_w  = load_f32(p + "attn.proj.weight",  H * H);
+        b.proj_w  = transpose_f32(load_f32(p + "attn.proj.weight",  H * H), H, H);
         b.proj_b  = load_f32(p + "attn.proj.bias",    H);
         b.norm1_w = load_f32(p + "norm1.weight",      H);
         b.norm1_b = load_f32(p + "norm1.bias",        H);
         b.norm2_w = load_f32(p + "norm2.weight",      H);
         b.norm2_b = load_f32(p + "norm2.bias",        H);
-        b.fc1_w   = load_f32(p + "mlp.linear_fc1.weight", I * H);
+        b.fc1_w   = transpose_f32(load_f32(p + "mlp.linear_fc1.weight", I * H), I, H);
         b.fc1_b   = load_f32(p + "mlp.linear_fc1.bias",   I);
-        b.fc2_w   = load_f32(p + "mlp.linear_fc2.weight", H * I);
+        b.fc2_w   = transpose_f32(load_f32(p + "mlp.linear_fc2.weight", H * I), H, I);
         b.fc2_b   = load_f32(p + "mlp.linear_fc2.bias",   H);
     }
 
     const int M4 = 4 * H; // 2x2 spatial merge concat width
     merger_norm_w_ = load_f32("model.visual.merger.norm.weight", H);
     merger_norm_b_ = load_f32("model.visual.merger.norm.bias",   H);
-    merger_fc1_w_  = load_f32("model.visual.merger.linear_fc1.weight", M4 * M4);
+    merger_fc1_w_  = transpose_f32(load_f32("model.visual.merger.linear_fc1.weight", M4 * M4), M4, M4);
     merger_fc1_b_  = load_f32("model.visual.merger.linear_fc1.bias",   M4);
-    merger_fc2_w_  = load_f32("model.visual.merger.linear_fc2.weight",
-                              cfg_.out_hidden_size * M4);
+    merger_fc2_w_  = transpose_f32(load_f32("model.visual.merger.linear_fc2.weight",
+                              cfg_.out_hidden_size * M4),
+                              cfg_.out_hidden_size, M4);
     merger_fc2_b_  = load_f32("model.visual.merger.linear_fc2.bias",
                               cfg_.out_hidden_size);
 
@@ -232,14 +363,38 @@ std::vector<float> VisionTower::embed(const PreprocessedClip& pp) const {
         }
     }
 
-    // --- 3. transformer blocks (pre-norm, full bidirectional attention).
+    // --- 3. transformer blocks (pre-norm; axial-RoPE attention within each frame segment).
     const int nheads = cfg_.num_heads;
     const int hd = H / nheads; // 72
     const float inv_sqrt_hd = 1.0f / std::sqrt(static_cast<float>(hd));
+    // Axial 2D RoPE of the reference ViT (Qwen4MoeVisionRotaryEmbedding, rope_type
+    // "axial"): head_dim // 4 frequencies per axis, the h coordinate rotated into the
+    // first half of the head and the w coordinate into the second. Angles depend only
+    // on a patch's grid cell, so they are computed once and reused by every block.
+    const int hd_half = hd / 2;
+    const int n_freq = hd_half / 2;
+    const int seg_len = gh * gw;
+    std::vector<float> inv_freq(n_freq);
+    for (int i = 0; i < n_freq; ++i) {
+        inv_freq[i] = std::pow(cfg_.rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(hd_half));
+    }
+    std::vector<float> rope_cos(static_cast<size_t>(N) * hd_half), rope_sin(static_cast<size_t>(N) * hd_half);
+    for (int p = 0; p < N; ++p) {
+        const int rem = p % seg_len;
+        const int gy = rem / gw;
+        const int gx = rem % gw;
+        for (int d = 0; d < hd_half; ++d) {
+            const float coord = static_cast<float>((d < n_freq) ? gy : gx);
+            const float ang = coord * inv_freq[d % n_freq];
+            rope_cos[static_cast<size_t>(p) * hd_half + d] = std::cos(ang);
+            rope_sin[static_cast<size_t>(p) * hd_half + d] = std::sin(ang);
+        }
+    }
     std::vector<float> normed(static_cast<size_t>(N) * H);
     std::vector<float> qkv(static_cast<size_t>(N) * 3 * H);
     std::vector<float> attn(static_cast<size_t>(N) * H);
-    std::vector<float> scores; // reused across heads
+    std::vector<float> scores; // [token][segment], reused across heads
+    std::vector<float> k_t(static_cast<size_t>(nheads) * hd * N); // transposed keys
     std::vector<float> proj_out(static_cast<size_t>(N) * H);
     std::vector<float> mlp_mid(static_cast<size_t>(N) * cfg_.intermediate_size);
     std::vector<float> mlp_out(static_cast<size_t>(N) * H);
@@ -248,38 +403,57 @@ std::vector<float> VisionTower::embed(const PreprocessedClip& pp) const {
         const auto& b = blocks_[l];
         // Sublayer A: attention.
         layernorm_f32(x.data(), b.norm1_w.data(), b.norm1_b.data(), N, H, normed.data());
-        linear_f32(normed.data(), N, b.qkv_w.data(), b.qkv_b.data(), 3 * H, H, qkv.data());
-        scores.resize(static_cast<size_t>(N) * N);
+        linear_f32(normed.data(), N, b.qkv_w.data(), b.qkv_b.data(), H, 3 * H, qkv.data());
+        // Axial RoPE on q and k (NEOX pairing d <-> d + hd_half). k is written out
+        // transposed ([head][dim][token]) so that QK^T goes through the same
+        // row-major GEMM as every other matmul.
+        #pragma omp parallel for schedule(static)
+        for (int m = 0; m < N; ++m) {
+            const float* c = rope_cos.data() + static_cast<size_t>(m) * hd_half;
+            const float* s = rope_sin.data() + static_cast<size_t>(m) * hd_half;
+            for (int h = 0; h < nheads; ++h) {
+                float* q = qkv.data() + static_cast<size_t>(m) * 3 * H + h * hd;
+                float* k = q + H;
+                float* kt = k_t.data() + static_cast<size_t>(h) * hd * N + m;
+                for (int d = 0; d < hd_half; ++d) {
+                    const float q1 = q[d];
+                    const float q2 = q[d + hd_half];
+                    q[d] = q1 * c[d] - q2 * s[d];
+                    q[d + hd_half] = q2 * c[d] + q1 * s[d];
+                    const float k1 = k[d];
+                    const float k2 = k[d + hd_half];
+                    kt[static_cast<size_t>(d) * N] = k1 * c[d] - k2 * s[d];
+                    kt[static_cast<size_t>(d + hd_half) * N] = k2 * c[d] + k1 * s[d];
+                }
+            }
+        }
+        // Each temporal patch (frame pair) is its own bidirectional attention segment.
+        // scores[m, n] = q_m . k_n / sqrt(hd) for n in m's segment.
+        scores.resize(static_cast<size_t>(N) * static_cast<size_t>(seg_len));
         for (int h = 0; h < nheads; ++h) {
-            // scores[m, n] = dot(q_m^h, k_n^h) / sqrt(hd)
-            #pragma omp parallel for schedule(static)
-            for (int m = 0; m < N; ++m) {
-                const float* q = qkv.data() + m * 3 * H + h * hd;
-                float* srow = scores.data() + static_cast<size_t>(m) * N;
-                for (int n = 0; n < N; ++n) {
-                    const float* k = qkv.data() + n * 3 * H + H + h * hd;
-                    float acc = 0.0f;
-                    for (int d = 0; d < hd; ++d) acc += q[d] * k[d];
-                    srow[n] = acc * inv_sqrt_hd;
+            for (int sb = 0; sb < N; sb += seg_len) {
+                const int L = std::min(seg_len, N - sb);
+                linear_f32(qkv.data() + static_cast<size_t>(sb) * 3 * H + h * hd, L,
+                           k_t.data() + static_cast<size_t>(h) * hd * N + sb, nullptr, hd, L,
+                           scores.data() + static_cast<size_t>(sb) * seg_len, 3 * H, N, seg_len);
+                #pragma omp parallel for schedule(static)
+                for (int m = 0; m < L; ++m) {
+                    float* srow = scores.data() + static_cast<size_t>(sb + m) * seg_len;
+                    float mx = srow[0];
+                    for (int n = 1; n < L; ++n) mx = std::max(mx, srow[n]);
+                    mx *= inv_sqrt_hd;
+                    double sum = 0.0;
+                    for (int n = 0; n < L; ++n) {
+                        srow[n] = std::exp(srow[n] * inv_sqrt_hd - mx);
+                        sum += srow[n];
+                    }
+                    const float inv_sum = static_cast<float>(1.0 / sum);
+                    for (int n = 0; n < L; ++n) srow[n] *= inv_sum;
                 }
-                // softmax over n
-                float mx = srow[0];
-                for (int n = 1; n < N; ++n) mx = std::max(mx, srow[n]);
-                double sum = 0.0;
-                for (int n = 0; n < N; ++n) {
-                    srow[n] = std::exp(srow[n] - mx);
-                    sum += srow[n];
-                }
-                float inv_sum = static_cast<float>(1.0 / sum);
-                for (int n = 0; n < N; ++n) srow[n] *= inv_sum;
-                // attn[m] += sum_n p[m,n] * v_n^h  (into head slice)
-                float* arow = attn.data() + static_cast<size_t>(m) * H + h * hd;
-                for (int d = 0; d < hd; ++d) arow[d] = 0.0f;
-                for (int n = 0; n < N; ++n) {
-                    const float* v = qkv.data() + n * 3 * H + 2 * H + h * hd;
-                    float p = srow[n];
-                    for (int d = 0; d < hd; ++d) arow[d] += p * v[d];
-                }
+                // attn[sb + m][head] = sum_n p[m, n] * v_n   (v rows are strided in qkv)
+                linear_f32(scores.data() + static_cast<size_t>(sb) * seg_len, L,
+                           qkv.data() + static_cast<size_t>(sb) * 3 * H + 2 * H + h * hd, nullptr, L, hd,
+                           attn.data() + static_cast<size_t>(sb) * H + h * hd, seg_len, 3 * H, H);
             }
         }
         // proj + residual
@@ -288,11 +462,11 @@ std::vector<float> VisionTower::embed(const PreprocessedClip& pp) const {
         // Sublayer B: MLP.
         layernorm_f32(x.data(), b.norm2_w.data(), b.norm2_b.data(), N, H, normed.data());
         linear_f32(normed.data(), N, b.fc1_w.data(), b.fc1_b.data(),
-                   cfg_.intermediate_size, H, mlp_mid.data());
+                   H, cfg_.intermediate_size, mlp_mid.data());
         gelu_inplace(mlp_mid.data(), static_cast<size_t>(N) * cfg_.intermediate_size);
         // fc2 then residual
-        linear_f32(mlp_mid.data(), N, b.fc2_w.data(), b.fc2_b.data(), H,
-                   cfg_.intermediate_size, mlp_out.data());
+        linear_f32(mlp_mid.data(), N, b.fc2_w.data(), b.fc2_b.data(), cfg_.intermediate_size,
+                   H, mlp_out.data());
         for (size_t i = 0; i < x.size(); ++i) x[i] += mlp_out[i];
     }
 
@@ -322,10 +496,10 @@ std::vector<float> VisionTower::embed(const PreprocessedClip& pp) const {
     std::vector<float> fc1_out(static_cast<size_t>(N_out) * M4);
     linear_f32(merged.data(), N_out, merger_fc1_w_.data(), merger_fc1_b_.data(),
                M4, M4, fc1_out.data());
-    gelu_inplace(fc1_out.data(), static_cast<size_t>(N_out) * M4);
+    gelu_exact_inplace(fc1_out.data(), static_cast<size_t>(N_out) * M4); // nn.GELU() in the merger
     std::vector<float> out(static_cast<size_t>(N_out) * cfg_.out_hidden_size);
     linear_f32(fc1_out.data(), N_out, merger_fc2_w_.data(), merger_fc2_b_.data(),
-               cfg_.out_hidden_size, M4, out.data());
+               M4, cfg_.out_hidden_size, out.data());
     return out;
 }
 

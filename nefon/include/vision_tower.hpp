@@ -11,12 +11,14 @@ namespace hf {
 // CPU reference implementation of the Qwen4 vision tower (model.visual.*).
 // Architecture (verified against the EXL3 export's safetensors index):
 //   patch_embed : Conv3d 3 x temporal_patch(2) x 16 x 16 -> 1152 (+bias)
-//   pos_embed   : [2304, 1152] (48x48 grid), bilinearly interpolated to each
-//                 frame's (H/16 x W/16) patch grid and added per patch
-//   blocks[27]  : pre-LayerNorm transformer, full bidirectional attention
-//                 (16 heads x 72), GELU-tanh MLP 1152 -> 4304 -> 1152
+//   pos_embed   : [2304, 1152] (48x48 grid), bilinearly interpolated (align_corners)
+//                 to each frame's (H/16 x W/16) patch grid and added per patch
+//   blocks[27]  : pre-LayerNorm transformer; attention is bidirectional within each
+//                 temporal patch (frame pair) and applies an axial 2D RoPE (h in the
+//                 first half of each 72-dim head, w in the second) to q and k;
+//                 GELU-tanh MLP 1152 -> 4304 -> 1152
 //   merger      : LayerNorm(1152) -> 2x2 spatial concat (4608)
-//                 -> fc1 4608->4608 -> GELU -> fc2 4608->2048
+//                 -> fc1 4608->4608 -> GELU (erf) -> fc2 4608->2048
 // Output: [T * (H/32) * (W/32), 2048] FP32 row-major — one row per
 // <|video_pad|> / <|image_pad|> token produced by the chat encoder plan.
 class VisionTower {
@@ -32,12 +34,15 @@ public:
         int temporal_patch_size = 2;
         int in_channels = 3;
         int pos_grid = 48; // sqrt(num_position_embeddings=2304)
+        float rope_theta = 10000.0f; // vision rope_parameters.rope_theta (axial 2D RoPE)
     };
 
     VisionTower() = default;
 
     // Load model.visual.* tensors from a safetensors model directory
-    // (BF16 weights are converted to FP32 host copies).
+    // (BF16 weights are converted to FP32 host copies). The architecture is read
+    // from the directory's config.json (vision_config), so the compiled-in
+    // defaults are only a fallback.
     void load_from_model_dir(const std::string& model_dir);
 
     bool loaded() const { return loaded_; }
