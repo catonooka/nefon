@@ -49,6 +49,9 @@ python3 nefon/tests/vision/test_vision_e2e.py --base-url http://127.0.0.1:8370 -
 | `t_optin_sources`, `t_optin_edges` | what `--vision-allow-http` and `--vision-allow-local-files` expose, including symlinks |
 | `t_vision_disabled`, `t_vision_disabled_edges` | `--no-vision`: HTTP 400 `vision_unavailable` before any token, text unaffected |
 
+Videos are sampled at 2 fps (`--vision-video-fps`), at most 16 frames per clip; the vision
+tower's cost grows with the frame count, so a 1 s clip costs 2 frames and a 30 s clip 16.
+
 Checks marked `soft` are known-limitation probes (for example OCR of a 448x448 image under
 the default pixel budget): they are reported, never counted as failures.
 

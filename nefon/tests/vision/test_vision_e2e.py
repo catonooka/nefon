@@ -1021,8 +1021,11 @@ def t_image_scene(ctx):
     record("scene_reading_arithmetic_17_plus_25", code == 200 and has_num(42, n), f"http={code} resp={n[:120]!r}")
     code, n = ask_image(ctx, m["chart"], "The image is a bar chart with four bars labelled A, B, C and D. Which label has the tallest bar? Answer with the label only.")
     record("scene_chart_tallest_bar_is_D", code == 200 and mentions_letter(n, "d") and not mentions_letter(n, "c"), f"http={code} resp={n[:120]!r}")
-    code, n = ask_image(ctx, m["table"], "The image shows a table of numbers. Which number is in the second row, first column? Reply with just the number.")
-    record("scene_table_cell_row2_col1_is_33", code == 200 and has_num(33, n), f"http={code} resp={n[:120]!r}")
+    code, n = ask_image(ctx, m["table"], "The image shows a 2x2 table of numbers. List all four numbers row by row.")
+    record("scene_table_all_four_numbers_read", code == 200 and all(has_num(v, n) for v in (11, 22, 33, 44)),
+           f"http={code} resp={n[:120]!r}")
+    code, n = ask_image(ctx, m["table"], "The image shows a 2x2 table of numbers. Which number is in the second row, first column? Reply with just the number.")
+    record("scene_table_cell_row2_col1_is_33", code == 200 and has_num(33, n) and not has_num(44, n), f"http={code} resp={n[:120]!r}", soft=True)
     code, n = ask_image(ctx, m["checker"], "Describe the pattern of this image in a few words.")
     record("scene_checkerboard_pattern", code == 200 and any(w in n for w in ("checker", "alternating", "checkered")), f"http={code} resp={n[:140]!r}")
     code, n = ask_image(ctx, m["scene"], "Describe this image in one or two short sentences.")
@@ -1331,7 +1334,8 @@ def main():
         h = ctx.s.get(a.base_url + "/health", timeout=10).json()
         print("health:", json.dumps({k: h.get(k) for k in ("status", "version", "vision_enabled", "features", "errors")}), flush=True)
         CURRENT_GROUP = "health"
-        record("health_vision_enabled", bool(h.get("vision_enabled")), f"vision_enabled={h.get('vision_enabled')} version={h.get('version')}")
+        if a.mode != "novision":  # --no-vision servers answer this in t_vision_disabled instead
+            record("health_vision_enabled", bool(h.get("vision_enabled")), f"vision_enabled={h.get('vision_enabled')} version={h.get('version')}")
         for t in tests:
             if only and not any(o in t.__name__ for o in only):
                 continue

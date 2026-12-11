@@ -768,12 +768,14 @@ VideoClip decode_video(const std::string& source,
     clip.duration_seconds = info.duration;
     clip.source_fps = info.fps;
 
-    // Sampling rate: explicit fps wins; else spread max_frames over duration.
+    // Sampling rate: the configured fps, capped at max_frames over the clip's duration;
+    // with fps 0 the cap is spread evenly over the whole clip (legacy behaviour).
     double sample_fps = opts.sample_fps;
-    if (sample_fps <= 0.0) {
-        sample_fps = (clip.duration_seconds > 0.0)
-            ? std::max(0.1, opts.max_frames / clip.duration_seconds)
-            : 1.0;
+    if (clip.duration_seconds > 0.0) {
+        const double cap_rate = static_cast<double>(std::max(1, opts.max_frames)) / clip.duration_seconds;
+        sample_fps = (sample_fps <= 0.0) ? cap_rate : std::min(sample_fps, cap_rate);
+    } else {
+        sample_fps = (sample_fps <= 0.0) ? 1.0 : sample_fps;
     }
     clip.sample_fps = sample_fps;
 

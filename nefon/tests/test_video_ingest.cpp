@@ -404,12 +404,33 @@ int main() {
             VideoClip clip = decode_video(mp4.p, o);
             check(clip.frames.size() == 16, "decode_video: 16 s clip sampled to 16 frames");
             check(std::abs(clip.sample_fps - 1.0) < 0.05 && std::abs(clip.source_fps - 30.0) < 0.1,
-                  "decode_video: sample_fps=1.0 recorded, source_fps=30.0");
+                  "decode_video: 16 s clip: the 2 fps default is capped to 16 frames (sample_fps=1.0), source_fps=30.0");
             bool pts_ok = true;
             for (size_t k = 0; k < clip.frames.size(); ++k) {
                 if (std::abs(clip.frames[k].pts_seconds - static_cast<double>(k)) > 1e-6 || clip.frames[k].rgb.size() != 448u * 352u * 3u) pts_ok = false;
             }
             check(pts_ok, "decode_video: frame k sits at k seconds");
+            // A 3 s clip at the default 2 fps costs 6 frames (was 16 spread over the clip).
+            Tmp mp4_3s{make_tmp(detail::run_capture_timed(
+                {"ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x48:r=30:d=3",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov",
+                 "-f", "mp4", "-"}, 120000, &tail))};
+            {
+                VideoDecodeOptions o3;  // default: 2 fps, at most 16 frames
+                o3.sources.allow_local_file = true;
+                VideoClip c3 = decode_video(mp4_3s.p, o3);
+                bool ok3 = c3.frames.size() == 6 && std::abs(c3.sample_fps - 2.0) < 0.05 &&
+                           std::abs(c3.frames[1].pts_seconds - 0.5) < 1e-6;
+                VideoDecodeOptions o0 = o3;
+                o0.sample_fps = 0.0;    // legacy: spread the cap over the clip
+                VideoClip c0 = decode_video(mp4_3s.p, o0);
+                ok3 = ok3 && c0.frames.size() == 16 && std::abs(c0.sample_fps - 16.0 / 3.0) < 0.05;
+                VideoDecodeOptions o12 = o3;
+                o12.sample_fps = 12.0;   // explicit rates are capped too
+                VideoClip c12 = decode_video(mp4_3s.p, o12);
+                ok3 = ok3 && c12.frames.size() == 16;
+                check(ok3, "decode_video: 3 s clip -> 6 frames at the 2 fps default; fps 0 spreads 16; 12 fps is capped at 16");
+            }
             auto plan = plan_visual_tokens(clip, cfg);
             check(plan.timestamps.size() == 8 && plan.timestamps[0] == "<0.5 seconds>" &&
                       plan.timestamps[7] == "<14.5 seconds>" && plan.n_video_pads == 8 * 14 * 11,

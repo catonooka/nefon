@@ -8,6 +8,10 @@
 
 #include "json.hpp"
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "safetensors_loader.hpp"
 
 namespace hf {
@@ -15,6 +19,32 @@ namespace hf {
 namespace {
 
 constexpr float kLnEps = 1e-6f;
+
+#ifdef _OPENMP
+// OpenMP team size for this compute-bound, memory-streaming kernel.
+//
+// The library default is one thread per logical CPU. On a 16-core / 32-thread Zen 2 that
+// makes embed() for a 448x448 image take 2.7-5.1 s instead of 1.5 s, and erratically: SMT
+// siblings, the HTTP worker threads and the CUDA driver all compete for the same cores.
+// 28 of 32 was both the fastest and the most stable setting there. An explicit
+// OMP_NUM_THREADS (below the CPU count) is respected as is.
+int vit_thread_count() {
+    const int procs = omp_get_num_procs();   // logical CPUs; unaffected by OMP_NUM_THREADS
+    const int want = omp_get_max_threads();  // honours OMP_NUM_THREADS
+    if (want < procs) return want;
+    return std::max(1, procs - std::max(2, procs / 8));
+}
+
+struct OmpThreadGuard {
+    int saved;
+    explicit OmpThreadGuard(int n) : saved(omp_get_max_threads()) { omp_set_num_threads(n); }
+    ~OmpThreadGuard() { omp_set_num_threads(saved); }
+};
+#else
+struct OmpThreadGuard {
+    explicit OmpThreadGuard(int) {}
+};
+#endif
 
 // Exact GELU (torch nn.GELU(), erf form): the merger's activation. The block MLPs
 // use gelu_pytorch_tanh below instead.
@@ -300,6 +330,11 @@ void VisionTower::load_from_model_dir(const std::string& model_dir) {
 // Forward: preprocessed frames -> merged visual embeddings
 // ---------------------------------------------------------------------------
 std::vector<float> VisionTower::embed(const PreprocessedClip& pp) const {
+#ifdef _OPENMP
+    const OmpThreadGuard vit_threads(vit_thread_count());
+#else
+    const OmpThreadGuard vit_threads(0);
+#endif
     if (!loaded_)
         throw std::runtime_error("VisionTower::embed: weights not loaded");
     if (pp.pixels.empty())

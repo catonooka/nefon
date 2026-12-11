@@ -220,6 +220,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             if (n < 128 || n > 4096) throw std::invalid_argument("--vision-video-side must be in [128, 4096]");
             opt.scfg.vision_video_side = n;
         }
+        else if (a == "--vision-video-fps") {
+            double f = std::stod(next());
+            if (!(f >= 0.0) || f > 60.0) throw std::invalid_argument("--vision-video-fps must be in [0, 60]");
+            opt.scfg.vision_video_fps = f;
+        }
         else if (a == "--vision-allow-http") opt.scfg.vision_allow_http = true;
         else if (a == "--vision-allow-local-files") opt.scfg.vision_allow_local_files = true;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
@@ -250,10 +255,12 @@ inline void print_serve_usage() {
                 "[--think-budget <tok>] [--session-resume]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824]\n"
-                "       [--vision-video-side 448] [--vision-allow-http] [--vision-allow-local-files]\n\n"
+                "       [--vision-video-side 448] [--vision-video-fps 2] [--vision-allow-http] [--vision-allow-local-files]\n\n"
                 "       Images are resized with the checkpoint's smart_resize (sides are multiples of\n"
                 "       32, pixel count within [65536, --vision-max-pixels]); larger budgets read\n"
-                "       smaller text but the CPU vision tower's cost grows with the pixel count.\n");
+                "       smaller text but the CPU vision tower's cost grows with the pixel count.\n"
+                "       Videos are sampled at --vision-video-fps (0 = spread 16 frames over the clip),\n"
+                "       at most 16 frames per clip; the vision tower cost grows with the frame count.\n");
 }
 
 } // namespace hf

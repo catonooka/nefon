@@ -82,11 +82,15 @@ struct VisualSourcePolicy {
 
 // Options for ffmpeg frame extraction.
 struct VideoDecodeOptions {
-    int max_frames = 16;             // evenly-sampled frame cap
+    int max_frames = 16;             // frame cap per clip
     int video_target_side = 448;     // videos: longest side a frame is scaled to (aligned)
     int64_t max_pixels = 589824;     // images: pixel budget for smart_resize (~576 tokens)
     int64_t min_pixels = 65536;      // images: floor from the checkpoint preprocessor (256x256)
-    double sample_fps = 0.0;         // >0: sample at this fps instead of max_frames
+    // Sampling rate. >0: the rate Qwen's own examples and processors use for video
+    // (2 fps), so a 1 s clip costs 2 frames instead of a spread-out 16; when the
+    // clip is longer than max_frames / fps the cap is spread over its duration.
+    // 0: legacy behaviour, spread max_frames evenly over the whole clip.
+    double sample_fps = 2.0;
     VisualSourcePolicy sources;      // what `source` may reference
     int subprocess_timeout_ms = 60000; // wall-clock cap for each ffmpeg/ffprobe run
 };
