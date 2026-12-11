@@ -523,7 +523,8 @@ void OpenAiHttpServer::run() {
 #endif
             // What this server can do beyond plain prefill and decode; clients may key off it.
             {"features", [&] {
-                nlohmann::json f = nlohmann::json::array({"prefix_ring_capture", "cancel", "ngram_draft",
+                nlohmann::json f = nlohmann::json::array({"prefix_ring_capture", "cancel",
+                                                          cfg_.ngram_draft ? "ngram_draft" : "no_ngram_draft",
                                                           "pin_system_prefix", "think_budget"});
                 if (engine_.session_resume_enabled()) {
                     f.push_back("session_resume");

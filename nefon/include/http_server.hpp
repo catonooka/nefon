@@ -26,6 +26,7 @@ struct ServerConfig {
     // or video block then fails with HTTP 400 instead of silently running the
     // placeholder tokens through a text-only model.
     bool vision_enabled = true;
+    bool ngram_draft = true;                // --no-ngram-draft: prompt-lookup drafting off (bit-reproducible greedy)
     int vision_max_attachments = 16;       // --vision-max-attachments (per request)
     bool vision_allow_http = false;        // --vision-allow-http: ffmpeg fetches http(s) URLs (SSRF risk)
     bool vision_allow_local_files = false; // --vision-allow-local-files: ffmpeg opens host paths

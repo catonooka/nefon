@@ -210,6 +210,7 @@ public:
     bool has_mtp() const { return weights_.mtp.loaded; }
     bool has_spec_drafter() const { return dfly2_.loaded || weights_.mtp.loaded; }
     bool has_ngram_lookup_match(int64_t pending_token) const {
+        if (!cfg_.ngram_draft) return false;
         int64_t tmp[4];
         return lookup_ngram_draft(pending_token, 4, tmp) >= 2;
     }
@@ -230,7 +231,7 @@ public:
         int64_t lookup_draft[4] = {};
         const int max_lk = std::min({4, std::max(draft_k, 2),
                                      std::max(0, total_context_capacity() - kv_.seq_len - 1)});
-        const int lk = (max_lk >= 2) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
+        const int lk = (max_lk >= 2 && cfg_.ngram_draft) ? lookup_ngram_draft(pending_token, max_lk, lookup_draft) : 0;
         if (lk >= 2 && (!weights_.mtp.loaded || dfly2_.loaded || lk <= mtp_remaining_slots() - 1)) {
             return decode_step_speculative_external(pending_token, lookup_draft, lk, params, step_counter);
         }
