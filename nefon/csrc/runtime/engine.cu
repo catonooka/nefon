@@ -2177,27 +2177,25 @@ void HyperFoldEngine::remember_session_refinement(bool resumed) {
 }
 
 bool HyperFoldEngine::begin_guest(const int64_t* tokens, int M, int footprint) {
-      constexpr int GUEST_MAX_TOKENS = 8192; // <= 4 KV chunks = ~90 MiB of host RAM
-      constexpr int B = PrefixRingCache::BLOCK_TOKENS;
-      if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || !cfg_.session_resume || session_prompt_.empty() ||
-          ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
-      if (footprint > GUEST_MAX_TOKENS || M >= cfg_.photon_threshold) return false;
+    constexpr int B = PrefixRingCache::BLOCK_TOKENS;
+    if (!initialized_ || guest_ || cfg_.photon_mode_b || tier2_kv_.enabled || !cfg_.session_resume || session_prompt_.empty() ||
+        ckpt_last_.len <= 0 || ckpt_sys_.len <= 0) return false;
 
-      const int sess_len = static_cast<int>(session_prompt_.size());
-      const int n = std::min<int>(M, sess_len);
-      const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
-                                       session_prompt_.begin());
-      if (lcp >= ckpt_sys_.len) {
-          consecutive_guests_ = 0;
-          return false; // same agent: this request continues the session
-      }
+    const int sess_len = static_cast<int>(session_prompt_.size());
+    const int n = std::min<int>(M, sess_len);
+    const int lcp = static_cast<int>(std::mismatch(session_prompt_.begin(), session_prompt_.begin() + n, tokens).first -
+                                     session_prompt_.begin());
+    if (lcp >= ckpt_sys_.len) {
+        consecutive_guests_ = 0;
+        return false; // same agent: this request continues the session
+    }
 
-      if (!should_run_as_guest(sess_len, M, footprint, cfg_.photon_threshold, consecutive_guests_)) {
-          consecutive_guests_ = 0;
-          return false; // incoming request takes over the session slot
-      }
+    if (!should_run_as_guest(sess_len, M, footprint, cfg_.photon_threshold, consecutive_guests_)) {
+        consecutive_guests_ = 0;
+        return false; // incoming request takes over the session slot
+    }
 
-      const int protect = std::min(footprint, static_cast<int>(session_prompt_.size()));
+    const int protect = std::min(footprint, sess_len);
     const int chunks = (protect + B - 1) / B;
     if (chunks * B > kv_.max_tokens) return false;
 
@@ -2269,7 +2267,10 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     // A guest request must leave the stashed session untouched, so it neither resumes nor checkpoints.
     // With Tier-2 spillover the prefix a resume rolls back to may sit outside VRAM, and a guest
     // packs KV pages out of VRAM: neither path has been exercised there, so both stay off.
-    const bool resumable = !cfg_.photon_mode_b && !guest_ && !tier2_kv_.enabled && cfg_.session_resume;
+    // When `use_prefix_cache` is false (multimodal visual requests), skip both ring cache AND
+    // session resume/checkpointing so visual embeddings never collide with cached text KV and
+    // always consume `visual_override_cursor_` strictly from token 0.
+    const bool resumable = use_prefix_cache && !cfg_.photon_mode_b && !guest_ && !tier2_kv_.enabled && cfg_.session_resume;
 
     // Two things can stand in for a re-prefill: a recurrent checkpoint of the live
     // session (no DMA) and a ring leaf (host -> GPU). Take the one that reaches deeper.
@@ -2278,10 +2279,10 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     const int resume_len = resumable ? session_resume_len(tokens, M) : 0;
     Hash128 hit_hash{};
     int ring_len = 0;
-    if (prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS && resume_len < M - 1) {
+    if (use_prefix_cache && prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS && resume_len < M - 1) {
         ring_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
     }
-    const bool use_ring = ring_len > resume_len;
+    const bool use_ring = use_prefix_cache && (ring_len > resume_len);
 
     int restored = 0;
     Hash128 cur_hash{};
@@ -2483,7 +2484,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
         pos = pinned_prefix;
     }
 
-    if (photon_.loaded && (M - pos) >= cfg_.photon_threshold) {
+    if (use_prefix_cache && photon_.loaded && (M - pos) >= cfg_.photon_threshold) {
         // PHOTON tiling assumes a 4-token-aligned start; resume/pin points are arbitrary.
         const int aligned = (pos + 7) & ~7;
         if (aligned > pos) {
@@ -2498,20 +2499,11 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     if (resumable) {
         remember_session_refinement(resumed);
         session_prompt_.assign(tokens, tokens + M);
-          // The end of a prompt that left a compressed middle behind is not a safe point to
-          // resume from. The live KV is the cold prefill's compressed middle plus whatever
-          // the decode-time bursts got to, and a short follow-up gives LazyPHOTON too few
-          // queries to find what the new question needs: at 134K tokens the agent test's
-          // last turn kept missing all three passkeys. Only the pinned exact prefix stays a
-          // resume point for such a session; a longer one comes from the ring, whose restore
-          // replays the cold span refresh, or from a PHOTON run over the rest.
-          // Save end-of-prompt recurrent checkpoint for both exact and PHOTON sessions.
-          // For PHOTON sessions, resume_session() re-arms LazyPHOTON over the live KV (preserving
-          // every previously exacted span with 0 DMA and 0 span replay) and exact_range() runs
-          // probe_refresh_for_question() on the new turn's suffix before decoding.
-          if (sess_comp_end_ == sess_comp_start_) {
-              save_checkpoint(ckpt_last_, M);
-          }
+        // Save end-of-prompt recurrent checkpoint for both exact and PHOTON sessions.
+        // For PHOTON sessions, resume_session() re-arms LazyPHOTON over the live KV (preserving
+        // every previously exacted span with 0 DMA and 0 span replay) and exact_range() runs
+        // PHOTON-DSA / probe_refresh_for_question() on the new turn's suffix before decoding.
+        save_checkpoint(ckpt_last_, M);
     }
     return restored;
 }
