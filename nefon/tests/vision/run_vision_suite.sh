@@ -97,10 +97,10 @@ FAIL=0
 # ---- 1. unit tests -------------------------------------------------------------
 if [ "$SKIP_CTEST" = 0 ]; then
   say "ctest (vision / multimodal targets)"
-  line "## Unit tests (ctest)"
+  line "## Unit tests (ctest - the whole build tree, GPU tests included)"
   line ""
   if CUDA_VISIBLE_DEVICES=$GPU ctest --test-dir "$BUILD" --output-on-failure \
-        -R "vision|video_ingest|multimodal|server_helpers|no_fork" > "$OUT/ctest.log" 2>&1; then
+        > "$OUT/ctest.log" 2>&1; then
     line "\`\`\`"; line "$(grep -E "tests passed" "$OUT/ctest.log")"; line "\`\`\`"
   else
     FAIL=1
