@@ -59,6 +59,15 @@ public:
                                        std::vector<float> rows);
     void clear_visual_embedding_override();
 
+    // --- Multimodal: Interleaved-MRoPE positions ---------------------------------
+    // `pos3` is [M][3] = (t, h, w) for every token of the prompt about to be
+    // prefilled from slot 0 (a visual request never resumes or reuses a cached
+    // prefix). Tokens generated afterwards continue at slot + (max(pos) + 1 - M),
+    // the same delta the reference processor reports for decoding. Clear with
+    // clear_mrope_positions() once the request is done.
+    void set_mrope_positions(const std::vector<int32_t>& pos3);
+    void clear_mrope_positions();
+
     // Exact forward pass for `tokens` (length M >= 1), updating committed state/KV.
     // Computes full 248,320-vocab FP32 logits for the LAST token.
     // Returns pointer to GPU FP32 logits buffer `[1, 248320]` (valid until next forward call).
@@ -406,6 +415,9 @@ private:
                          const std::vector<int>& tiles, bool replay_spans);
 
     // Hybrid Prompt-Lookup / N-gram suffix ring (recent prompt + generated tokens)
+    // Device table behind the MRoPE override ([mrope_cap_] = 3 * prompt length).
+    int32_t* d_mrope_table_ = nullptr;
+    size_t mrope_cap_ = 0;
     std::vector<int64_t> recent_tokens_;
     void append_recent_tokens(const int64_t* toks, int n);
 

@@ -296,6 +296,11 @@ void launch_commit_recurrent_state(
 // ============================================================================
 // QSA Full Sparse Attention (10 layers) + Paged INT8 KV + FP16 Block Indexer
 // ============================================================================
+// Install / clear the Interleaved-MRoPE position override read by the QSA RoPE kernels
+// (see qsa_paged_int8.cu). d_table: [count][3] = (t, h, w) per prompt slot in device
+// memory (must stay valid until cleared); nullptr restores plain text behaviour.
+void qsa_set_rope_override(const int32_t* d_table, int32_t count, int32_t delta);
+
 void launch_qsa_forward(
     const half* x_f16,                   // [M, 2048]
     const QSAWeights& qsa,

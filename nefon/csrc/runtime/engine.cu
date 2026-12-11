@@ -1549,6 +1549,36 @@ void HyperFoldEngine::clear_visual_embedding_override() {
     host_dma_.clear_visual_embedding_override();
 }
 
+void HyperFoldEngine::set_mrope_positions(const std::vector<int32_t>& pos3) {
+    if (pos3.empty() || pos3.size() % 3 != 0)
+        throw std::runtime_error("set_mrope_positions: expected [M][3] positions");
+    const size_t n = pos3.size();
+    if (n > mrope_cap_) {
+        if (d_mrope_table_) HF_CUDA_CHECK(cudaFree(d_mrope_table_));
+        d_mrope_table_ = nullptr;
+        mrope_cap_ = 0;
+        void* p = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&p, n * sizeof(int32_t)));
+        d_mrope_table_ = static_cast<int32_t*>(p);
+        mrope_cap_ = n;
+    }
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_mrope_table_, pos3.data(), n * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream_compute_));
+    int32_t max_pos = 0;
+    for (int32_t v : pos3) {
+        if (v > max_pos) max_pos = v;
+    }
+    const int32_t count = static_cast<int32_t>(n / 3);
+    // The answer continues where the reference processor would: max(position) + 1.
+    const int32_t delta = max_pos + 1 - count;
+    qsa_set_rope_override(d_mrope_table_, count, delta);
+}
+
+void HyperFoldEngine::clear_mrope_positions() {
+    if (d_mrope_table_ == nullptr) return;
+    qsa_set_rope_override(nullptr, 0, 0);
+}
+
 void HyperFoldEngine::append_recent_tokens(const int64_t* toks, int n) {
     if (toks == nullptr || n <= 0) return;
     constexpr size_t MAX_KEEP = 65536;
