@@ -600,10 +600,29 @@ static size_t find_tool_call_close(const std::string& s, size_t start) {
     return first_any;
 }
 
-static size_t find_parameter_close(const std::string& body, size_t start, const nlohmann::json& props) {
+static size_t find_parameter_close(
+    const std::string& body,
+    size_t start,
+    const nlohmann::json& props,
+    const nlohmann::json& cur_prop_schema = nlohmann::json()
+) {
     static const std::string PCLOSE = "</parameter>";
     static const std::string POPEN  = "<parameter=";
     const bool has_schema = props.is_object() && !props.empty();
+    const std::string cur_kind = infer_schema_type(cur_prop_schema);
+
+    auto prefix_matches_structured_schema = [&](size_t pc) -> bool {
+        if (cur_kind != "array" && cur_kind != "object") return false;
+        std::string cand = strip_ws(body.substr(start, pc - start));
+        if (cand.empty()) return false;
+        try {
+            auto parsed = nlohmann::json::parse(cand);
+            return (cur_kind == "array" && parsed.is_array()) ||
+                   (cur_kind == "object" && parsed.is_object());
+        } catch (...) {
+            return false;
+        }
+    };
 
     size_t first_any = std::string::npos;
     size_t fallback_unschemed = std::string::npos;
@@ -629,7 +648,7 @@ static size_t find_parameter_close(const std::string& body, size_t start, const 
                                   next_name.find('\n') == std::string::npos &&
                                   next_name.find('<') == std::string::npos;
                 if (clean_name) {
-                    if (!has_schema || props.contains(next_name)) {
+                    if (!has_schema || props.contains(next_name) || prefix_matches_structured_schema(pc)) {
                         return pc;
                     }
                     if (fallback_unschemed == std::string::npos) fallback_unschemed = pc;
@@ -719,7 +738,9 @@ void Qwen4ChatEncoder::parse_tool_calls(
                     break;
                 }
                 std::string pname = strip_ws(body.substr(ps + 11, pe - (ps + 11)));
-                size_t pc = find_parameter_close(body, pe + 1, props);
+                const nlohmann::json prop_schema =
+                    (props.is_object() && props.contains(pname)) ? props[pname] : nlohmann::json();
+                size_t pc = find_parameter_close(body, pe + 1, props, prop_schema);
                 std::string pval;
                 if (pc == std::string::npos) {
                     if (fn_close != std::string::npos) {
@@ -737,8 +758,6 @@ void Qwen4ChatEncoder::parse_tool_calls(
                 // Strip single leading/trailing newline from XML wrapper
                 if (!pval.empty() && pval.front() == '\n') pval.erase(0, 1);
                 if (!pval.empty() && pval.back() == '\n') pval.pop_back();
-                const nlohmann::json prop_schema =
-                    (props.is_object() && props.contains(pname)) ? props[pname] : nlohmann::json();
                 args[pname] = decode_tool_param_value(pval, prop_schema);
                 if (pc == std::string::npos) break;
             }
