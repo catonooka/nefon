@@ -72,6 +72,7 @@ set(NEFON_GPU_SOURCES
 
 set(NEFON_HOST_SOURCES
     csrc/runtime/safetensors_loader.cpp
+    csrc/runtime/prefix_disk_spill.cpp
     csrc/tokenizer/qwen4_tokenizer.cpp
     csrc/tokenizer/qwen4_chat_encoder.cpp
       csrc/multimodal/video_ingest.cpp
@@ -151,6 +152,10 @@ if(BUILD_TESTING)
     add_executable(test_tool_call_params tests/test_tool_call_params.cpp)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
+
+    add_executable(test_prefix_disk_spill tests/test_prefix_disk_spill.cpp)
+    target_link_libraries(test_prefix_disk_spill PRIVATE nefon_core)
+    add_test(NAME prefix_disk_spill COMMAND test_prefix_disk_spill)
 
     # Video/image ingestion: source policy, sniffing, base64, token planning, placeholders (CPU).
     add_executable(test_video_ingest tests/test_video_ingest.cpp)

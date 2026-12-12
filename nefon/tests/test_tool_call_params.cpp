@@ -328,6 +328,27 @@ int main() {
         const json r = args_of(call("write_file", {{"content", multi_nl}}));
         check(r["content"] == multi_nl, "leading/trailing intentional blank lines inside parameter preserved");
     }
+    {
+        // 9. Extra unschemed parameter emitted after a valid array/object JSON parameter must not
+        //    swallow `</parameter>\n<parameter=name>...` into the JSON parameter and break it.
+        const std::string raw = call("write_file", {
+            {"tags", "[\"alpha\", \"beta\"]"},
+            {"hallucinated_name", "terminal"}
+        });
+        const json r = args_of(raw);
+        check(r["tags"].is_array() && r["tags"].size() == 2 && r["tags"][0] == "alpha" && r["tags"][1] == "beta",
+              "extra unschemed parameter after valid JSON array keeps array intact");
+        check(r.contains("hallucinated_name") && r["hallucinated_name"] == "terminal",
+              "extra unschemed parameter parsed separately instead of corrupting array");
+
+        const std::string raw_obj = call("write_file", {
+            {"meta", "{\"cmd\":\"echo ok\"}"},
+            {"name", "tool_call"}
+        });
+        const json ro = args_of(raw_obj);
+        check(ro["meta"].is_object() && ro["meta"]["cmd"] == "echo ok",
+              "extra unschemed parameter after valid JSON object keeps object intact");
+    }
 
     std::printf("== tool call params: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;

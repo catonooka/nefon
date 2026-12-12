@@ -244,6 +244,7 @@ public:
     size_t vram_dfly2_mib() const { return dfly2_.total_vram_bytes >> 20; }
     bool has_photon() const { return photon_.loaded; }
     size_t vram_photon_mib() const { return photon_.total_vram_bytes >> 20; }
+    const PrefixRingCache& prefix_ring() const { return prefix_ring_; }
     bool has_tier2_kv() const { return tier2_kv_.enabled; }
     int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
 
@@ -378,11 +379,37 @@ private:
     void maybe_lazy_refresh_decode();
     // Re-arm LazyPHOTON over the compressed range of a restored PHOTON leaf
     // (see prefill_with_prefix_cache).
-    void arm_lazy_photon_from_leaf(const int64_t* tokens, int total_M, const PrefixRingCache::LeafInfo& leaf);
+    void arm_lazy_photon_from_leaf(
+        const int64_t* tokens, int total_M, const PrefixRingCache::LeafInfo& leaf,
+        const std::vector<uint8_t>* restored_exact_mask = nullptr
+    );
+    // Write back dirty 2,048-token KV chunks touched by span_starts_64 into PrefixRing (L2 + L3).
+    void writeback_dirty_photon_chunks(
+        const int64_t* full_tokens, const int32_t* span_starts_64, int num_spans
+    );
     // GDN anchor (state right after the exact front) for a restored leaf's span refreshes.
     // Runs before the leaf restore; leaves the compute stream synchronized.
     void resolve_photon_anchor(const int64_t* tokens, int comp_start);
     static constexpr int kMaxFrontRebuild = 4096; // largest exact front re-run for an anchor
+
+    // Per-prefix PHOTON-DSA FP16 GDN checkpoints (replaces global static vector; spills to L3 NVMe when enabled).
+    struct GdnCkptItem {
+        int pos = 0;
+        bool on_disk = false;
+        std::vector<half> f16;
+    };
+    struct GdnCkptBucket {
+        Hash128 root{};
+        uint64_t epoch = 0;
+        std::vector<GdnCkptItem> items;
+    };
+    std::vector<GdnCkptBucket> gdn_ckpt_buckets_;
+    uint64_t gdn_ckpt_epoch_ = 0;
+    std::vector<half> gdn_ckpt_io_buf_; // reusable 30 MiB staging buffer for L3 disk I/O
+    Hash128 active_gdn_ckpt_root_{};
+    static Hash128 compute_gdn_ckpt_root(const int64_t* full_tokens, int n_tokens);
+    GdnCkptBucket* find_gdn_ckpt_bucket(Hash128 root);
+    GdnCkptBucket& reset_gdn_ckpt_bucket(Hash128 root);
 
     // Stationary 30-layer GDN anchor snapshot [30, 32, 128, 128] FP16 (30 MiB static arena) captured after Exact Front Anchor!
     half* d_photon_gdn_anchor_f16_ = nullptr;
