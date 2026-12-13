@@ -11,6 +11,8 @@
 #include "tokenizer.hpp"
 #include "chat_encoder.hpp"
 #include "vision_tower.hpp"
+#include "lsa_auth.hpp"
+#include "lsa_memory_bank.hpp"
 
 namespace hf {
 
@@ -43,6 +45,9 @@ struct ServerConfig {
     // request sends no explicit budget. Off by default for the same reason as think_budget.
     bool think_budget_from_effort = false;
     int photon_threshold = 8192;
+    // Phase-1 Multi-Tenant PHOTON-LSA Memory Bank
+    std::string memory_dir;  // --memory-dir <dir>: enables /v1/memory/* endpoints
+    std::string memory_acl;  // --memory-acl <path>: enables Bearer auth + KVGov Boundary Salting
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).
@@ -96,6 +101,8 @@ private:
     Qwen4ChatEncoder chat_;
     ServerConfig cfg_;
     std::unique_ptr<VisionTower> vision_;
+    std::unique_ptr<LsaMemoryBank> lsa_memory_;
+    LsaAuthRegistry lsa_auth_;
     std::mutex gen_mtx_;
     std::atomic<uint64_t> req_count_{0};
     std::atomic<uint64_t> err_count_{0};

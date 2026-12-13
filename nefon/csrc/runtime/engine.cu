@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "lsa_rope_utils.hpp"
 #include "photon_prefix_layout.hpp"
 #include "prefix_ring_cache.cuh"
 #include "session_policy.hpp"
@@ -2043,6 +2044,13 @@ const float* HyperFoldEngine::forward_tokens(
                     chunk_probe.probe_m_start       = std::max(0, qsa_probe_hooks->probe_m_start - offset);
                     qh_ptr = &chunk_probe;
                 }
+                if (qsa_probe_hooks && qsa_probe_hooks->dump_idx_q_nope_out != nullptr) {
+                    const int qsa_ord = ModelConfig::qsa_layer_ordinal(l);
+                    chunk_probe.dump_idx_q_nope_out = qsa_probe_hooks->dump_idx_q_nope_out
+                        + static_cast<size_t>(qsa_ord) * qsa_probe_hooks->dump_idx_q_layer_stride
+                        + static_cast<size_t>(offset) * ModelConfig::QSA_IDX_Q_HEADS * ModelConfig::QSA_IDX_HEAD_DIM;
+                    qh_ptr = &chunk_probe;
+                }
                 prof_begin();
                 launch_qsa_forward(
                     d_mixed_, lw.qsa, ModelConfig::qsa_layer_ordinal(l),
@@ -2554,7 +2562,8 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     bool compute_logits,
     bool save_imprints,
     bool use_prefix_cache,
-    int pinned_prefix
+    int pinned_prefix,
+    Hash128 tenant_salt
 ) {
     if (!initialized_ || M <= 0) return 0;
 
@@ -2575,7 +2584,7 @@ int HyperFoldEngine::prefill_with_prefix_cache(
     Hash128 hit_hash{};
     int ring_len = 0;
     if (use_prefix_cache && prefix_ring_.enabled() && M > PrefixRingCache::BLOCK_TOKENS && resume_len < M - 1) {
-        ring_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash);
+        ring_len = prefix_ring_.lookup_longest_prefix(tokens, M, hit_hash, pinned_prefix, tenant_salt);
     }
     const bool use_ring = use_prefix_cache && (ring_len > resume_len);
 
@@ -2780,7 +2789,13 @@ int HyperFoldEngine::prefill_with_prefix_cache(
             }
             if (ring_capture && end_pos == next_boundary && end_pos < M) {
                 Hash128 parent_h = cur_hash;
-                cur_hash = blake3_128_chain(parent_h, tokens + (end_pos - PrefixRingCache::BLOCK_TOKENS),
+                Hash128 eff_parent = parent_h;
+                const int blk_start = end_pos - PrefixRingCache::BLOCK_TOKENS;
+                if (!tenant_salt.is_zero() && blk_start <= pinned_prefix && pinned_prefix < end_pos) {
+                    eff_parent.hi ^= tenant_salt.hi;
+                    eff_parent.lo ^= tenant_salt.lo;
+                }
+                cur_hash = blake3_128_chain(eff_parent, tokens + blk_start,
                                             PrefixRingCache::BLOCK_TOKENS);
                 // A leaf written on top of a restored PHOTON leaf inherits its compressed
                 // middle, so it must carry the same range. Supersede parent's unpinned intermediate
@@ -5202,6 +5217,90 @@ void HyperFoldEngine::copy_last_logits_to_host(std::vector<float>& out_logits) c
                                   ModelConfig::VOCAB_SIZE * sizeof(float),
                                   cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+}
+
+void HyperFoldEngine::extract_qsa_indexer_nope(
+    const int64_t* tokens,
+    int M,
+    bool extract_keys,
+    bool extract_queries,
+    bool use_photon,
+    std::vector<uint16_t>& out_k_blks_f16,
+    std::vector<uint16_t>& out_q_f16
+) {
+    if (!initialized_ || M <= 0) {
+        throw std::runtime_error("extract_qsa_indexer_nope: engine not initialized or M <= 0");
+    }
+    out_k_blks_f16.clear();
+    out_q_f16.clear();
+    reset_state();
+
+    half* d_q_nope = nullptr;
+    const size_t q_layer_stride = static_cast<size_t>(M) * ModelConfig::QSA_IDX_Q_HEADS * ModelConfig::QSA_IDX_HEAD_DIM;
+    const size_t q_total_elems  = static_cast<size_t>(ModelConfig::NUM_QSA_LAYERS) * q_layer_stride;
+    if (extract_queries) {
+        HF_CUDA_CHECK(cudaMalloc(&d_q_nope, q_total_elems * sizeof(half)));
+    }
+
+    try {
+        if (extract_queries) {
+            QsaPhotonCoarseHooks qh{};
+            qh.dump_idx_q_nope_out     = d_q_nope;
+            qh.dump_idx_q_layer_stride = q_layer_stride;
+            forward_tokens(tokens, M, /*compute_logits=*/false, /*hooks=*/nullptr, &qh);
+        } else if (use_photon && has_photon() && M >= cfg_.photon_threshold) {
+            prefill_photon_post_l2(tokens, M, /*compute_logits=*/false);
+        } else {
+            forward_tokens(tokens, M, /*compute_logits=*/false);
+        }
+
+        if (extract_queries) {
+            out_q_f16.resize(q_total_elems);
+            HF_CUDA_CHECK(cudaMemcpyAsync(out_q_f16.data(), d_q_nope,
+                                          q_total_elems * sizeof(half),
+                                          cudaMemcpyDeviceToHost, stream_compute_));
+        }
+
+        if (extract_keys) {
+            const int n_blks = M / ModelConfig::QSA_IDX_COMPRESS;
+            if (n_blks > 0) {
+                constexpr int L = ModelConfig::NUM_QSA_LAYERS;
+                constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM;
+                const int vram_blocks = kv_.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+                const int n_vram = std::min(n_blks, vram_blocks);
+                const int n_t2   = std::max(0, n_blks - vram_blocks);
+                out_k_blks_f16.resize(static_cast<size_t>(L) * n_blks * D);
+                for (int l = 0; l < L; ++l) {
+                    uint16_t* dst = out_k_blks_f16.data() + static_cast<size_t>(l) * n_blks * D;
+                    const half* src_vram = kv_.idx_pool + static_cast<size_t>(l) * vram_blocks * D;
+                    HF_CUDA_CHECK(cudaMemcpyAsync(dst, src_vram,
+                                                  static_cast<size_t>(n_vram) * D * sizeof(half),
+                                                  cudaMemcpyDeviceToHost, stream_compute_));
+                    if (n_t2 > 0 && tier2_kv_.enabled && tier2_kv_.d_idx_pool != nullptr) {
+                        const int t2_blocks = tier2_kv_.cold_max_tokens / ModelConfig::QSA_IDX_COMPRESS;
+                        const half* src_t2 = tier2_kv_.d_idx_pool + static_cast<size_t>(l) * t2_blocks * D;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(dst + static_cast<size_t>(n_vram) * D, src_t2,
+                                                      static_cast<size_t>(n_t2) * D * sizeof(half),
+                                                      cudaMemcpyDeviceToHost, stream_compute_));
+                    }
+                }
+            }
+        }
+
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    } catch (...) {
+        if (d_q_nope) cudaFree(d_q_nope);
+        throw;
+    }
+
+    if (d_q_nope) {
+        HF_CUDA_CHECK(cudaFree(d_q_nope));
+    }
+
+    if (extract_keys && !out_k_blks_f16.empty()) {
+        const int n_blks = M / ModelConfig::QSA_IDX_COMPRESS;
+        unrotate_qsa_idx_pool_f16(out_k_blks_f16.data(), ModelConfig::NUM_QSA_LAYERS, n_blks, /*start_blk_id=*/0);
+    }
 }
 
 } // namespace hf

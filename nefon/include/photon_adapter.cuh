@@ -108,6 +108,11 @@ struct QsaPhotonCoarseHooks {
     int            max_span_end_pos= 0;             // max(p0 + 64) across all chunks
     int            span_halo_tokens= 0;             // causal warm-up prefix on island-start chunks (e.g. 16)
     uint32_t       span_reset_mask = 0xFFFFFFFFu;   // bit c = 1 => chunk c starts a new disjoint island; 0 => contiguous!
+    // Optional LSA pre-RoPE indexer query capture (zero overhead when nullptr):
+    //   In launch_qsa_forward: [M, 4, 128] FP16 pre-RoPE RMSNorm(q) * idx_q_norm_p1
+    //   In forward_tokens:     [10, total_M, 4, 128] FP16 (per-layer stride = dump_idx_q_layer_stride elems)
+    half*          dump_idx_q_nope_out     = nullptr;
+    size_t         dump_idx_q_layer_stride = 0;
 };
 
 // ============================================================================

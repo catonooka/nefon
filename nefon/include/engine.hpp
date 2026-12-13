@@ -98,7 +98,8 @@ public:
         bool compute_logits = true,
         bool save_imprints = true,
         bool use_prefix_cache = true,
-        int pinned_prefix = 0
+        int pinned_prefix = 0,
+        Hash128 tenant_salt = {}
     );
 
     // Guest mode: lets a small unrelated request (title generation, prediction, ...) run without evicting the
@@ -158,6 +159,19 @@ public:
         uint16_t* h_out_coarse_qsa_f16,     // [10, N_pre/8, 1152] FP16
         uint16_t* h_out_exact_gdn_s_f16,    // [27, 32, 128, 128] FP16 (gdn_ord 3..29 at t=N_pre)
         uint16_t* h_out_coarse_gdn_s_f16    // [27, 32, 128, 128] FP16 (with default 8x decay)
+    );
+
+    // LSA Stage-0 extractor: runs prefill on `tokens[0..M-1]` (after reset_state()) and returns:
+    //   - `out_k_blks_f16`: [10, M/4, 128] FP16 pre-RoPE pooled normalized QSA indexer keys
+    //   - `out_q_f16`:      [10, M, 4, 128] FP16 pre-RoPE normalized QSA indexer queries
+    void extract_qsa_indexer_nope(
+        const int64_t* tokens,
+        int M,
+        bool extract_keys,
+        bool extract_queries,
+        bool use_photon,
+        std::vector<uint16_t>& out_k_blks_f16,
+        std::vector<uint16_t>& out_q_f16
     );
 
     // Speculative Verify pass for M in [1..8] candidate tokens:

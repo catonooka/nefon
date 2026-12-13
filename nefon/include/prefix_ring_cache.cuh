@@ -118,7 +118,8 @@ public:
     // Hash of the first `n_blocks` 2,048-token blocks of `tokens`: the key of that boundary.
     static Hash128 chain_hash(const int64_t* tokens, int n_blocks);
 
-    int lookup_longest_prefix(const int64_t* tokens, int total_len, Hash128& out_hash) const;
+    int lookup_longest_prefix(const int64_t* tokens, int total_len, Hash128& out_hash,
+                              int pinned_prefix = 0, Hash128 tenant_salt = {}) const;
 
     // Restore matched prefix (`out_hash`) from Host HugePages (or L3 NVMe spillover) -> GPU VRAM.
     // Returns restored prefix length in tokens (0 if entry was invalidated).

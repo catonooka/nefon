@@ -264,6 +264,8 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--vision-allow-http") opt.scfg.vision_allow_http = true;
         else if (a == "--vision-allow-local-files") opt.scfg.vision_allow_local_files = true;
         else if (a == "--session-resume") opt.ecfg.session_resume = true;
+        else if (a == "--memory-dir") opt.scfg.memory_dir = next();
+        else if (a == "--memory-acl") opt.scfg.memory_acl = next();
         else if (a == "--help" || a == "-h") {
             opt.show_help = true;
             return opt;

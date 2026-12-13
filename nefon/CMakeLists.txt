@@ -87,6 +87,7 @@ set(NEFON_HOST_SOURCES
       csrc/multimodal/video_ingest.cpp
       csrc/multimodal/vision_tower.cpp
     csrc/server/http_server.cpp
+    csrc/memory/lsa_memory_bank.cpp
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
 )
@@ -138,6 +139,9 @@ endif()
 
 add_executable(nefon-serve csrc/server/main_serve.cpp)
 target_link_libraries(nefon-serve PRIVATE nefon_core)
+
+add_executable(nefon-lsa-dump csrc/tools/lsa_dump.cpp)
+target_link_libraries(nefon-lsa-dump PRIVATE nefon_core)
 
 # ---------------------------------------------------------------------------
 # Tests. `ctest` in the build dir runs every test that needs no model weights.
@@ -217,6 +221,16 @@ if(BUILD_TESTING)
     add_executable(test_think_budget tests/test_think_budget.cpp)
     target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME think_budget COMMAND test_think_budget)
+
+    # CPU-only: LSA pre-RoPE NEOX inverse rotation roundtrip.
+    add_executable(test_lsa_rope_utils tests/test_lsa_rope_utils.cpp)
+    target_include_directories(test_lsa_rope_utils PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME lsa_rope_utils COMMAND test_lsa_rope_utils)
+
+    # CPU-only: Phase-1 Multi-Tenant PHOTON-LSA Memory Bank + KVGov Boundary Salting + Auth/ACL.
+    add_executable(test_lsa_memory_bank tests/test_lsa_memory_bank.cpp)
+    target_link_libraries(test_lsa_memory_bank PRIVATE nefon_core)
+    add_test(NAME lsa_memory_bank COMMAND test_lsa_memory_bank)
 
     # Inkling-2 config schedule + NVFP4 / MXFP8 dequant primitives (GPU).
     if(NEFON_USE_HIP)

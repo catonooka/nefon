@@ -2986,6 +2986,36 @@ void qsa_dump_raw_kv_idx_f16_kernel(
     }
 }
 
+// LSA Stage-0 Indexer Query Extractor: RMSNorm(idx_q) * q_norm_p1 WITHOUT RoPE -> [M, 4, 128] FP16
+__global__ __launch_bounds__(128)
+void qsa_dump_idx_q_nope_f16_kernel(
+    const float* __restrict__ qk_in,     // [M, 640] (4*128 Q | 128 raw_K)
+    const float* __restrict__ q_norm_p1, // [128]
+    half* __restrict__ out_q_nope,       // [M, 4, 128] FP16
+    int M
+) {
+    constexpr int D = ModelConfig::QSA_IDX_HEAD_DIM; // 128
+    const int m = blockIdx.x;
+    const int h = blockIdx.y; // 0..3
+    if (m >= M) return;
+    const int d = threadIdx.x; // 0..127
+
+    const float v = qk_in[static_cast<size_t>(m) * ModelConfig::QSA_IDX_OUT_DIM + h * D + d];
+    float sq = v * v;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    __shared__ float s_red[4];
+    if ((d & 31) == 0) s_red[d >> 5] = sq;
+    __syncthreads();
+    if (d == 0) {
+        s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(D) + ModelConfig::RMS_NORM_EPS);
+    }
+    __syncthreads();
+
+    const float qn = v * s_red[0] * q_norm_p1[d];
+    out_q_nope[(static_cast<size_t>(m) * 4 + h) * D + d] = __float2half(qn);
+}
+
 // Replay exact QSA idx_raw_tail across all 10 layers on partial speculative accept!
 __global__ __launch_bounds__(128)
 void qsa_commit_idx_raw_replay_kernel(
@@ -3248,6 +3278,12 @@ void launch_qsa_forward(
         qsa_dump_raw_kv_idx_f16_kernel<<<M, 256, 0, stream>>>(
             k_f32, v_f32, idx_qk_f32,
             photon->dump_k_raw_out, photon->dump_v_out, photon->dump_idx_k_raw_out, M);
+    }
+
+    // Optional LSA pre-RoPE normalized indexer query capture ([M, 4, 128] FP16)
+    if (photon && photon->dump_idx_q_nope_out != nullptr) {
+        qsa_dump_idx_q_nope_f16_kernel<<<dim3(M, 4), 128, 0, stream>>>(
+            idx_qk_f32, qsa.idx_q_norm_p1, photon->dump_idx_q_nope_out, M);
     }
 
     // Layer slice pointers inside QSA KV arena (+ optional Tier-2 HugePage spillover)
