@@ -2314,6 +2314,20 @@ void OpenAiHttpServer::run() {
         res.set_content(nlohmann::json({{"forgotten", true}, {"episode_id", ep_id}, {"scope", pol->write_scope}}).dump(), "application/json");
     });
 
+    svr.Post("/v1/memory/compact", [&](const httplib::Request& req, httplib::Response& res) {
+        PrincipalPolicy fb{};
+        const auto* pol = auth_memory_req(req, res, fb);
+        if (!pol) return;
+        auto t0 = std::chrono::steady_clock::now();
+        const bool ok = lsa_memory_->compact_scope(pol->write_scope);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        res.set_content(nlohmann::json({
+            {"compacted", ok},
+            {"scope", pol->write_scope},
+            {"compact_ms", std::round(ms * 100.0) / 100.0}
+        }).dump(), "application/json");
+    });
+
     svr.Get("/v1/memory/stats", [&](const httplib::Request& req, httplib::Response& res) {
         PrincipalPolicy fb{};
         const auto* pol = auth_memory_req(req, res, fb);

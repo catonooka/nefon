@@ -550,7 +550,7 @@ void LsaMemoryBank::rebuild_level1_hierarchy(LayerWardTree& tree) {
     }
 }
 
-void LsaMemoryBank::update_ward_trees(ScopeState& st) {
+void LsaMemoryBank::update_ward_trees(ScopeState& st, bool force_rebuild) {
     const int n_blks = static_cast<int>(st.total_blks);
     const int target_closed = (n_blks / CLUSTER_BLK_SIZE) * CLUSTER_BLK_SIZE;
     if (target_closed <= 0) return;
@@ -558,12 +558,32 @@ void LsaMemoryBank::update_ward_trees(ScopeState& st) {
     std::vector<float> buf(static_cast<size_t>(CLUSTER_BLK_SIZE) * NOPE_DIM);
     for (int l = 0; l < NUM_RET_LAYERS; ++l) {
         auto& tree = st.trees[l];
+        // Amortized O(1) exponential-doubling re-centering: when total_blks doubles since
+        // the tree was last centered, rebuild all closed macro-blocks with the true global mean
+        // so early episodes don't suffer mean-key drift!
+        const bool need_recenter = force_rebuild ||
+            (tree.closed_blks > 0 && tree.built_with_mean_blks > 0 &&
+             st.total_blks >= tree.built_with_mean_blks * 2);
+        if (need_recenter) {
+            tree.num_buckets = 0;
+            tree.centroids.clear();
+            tree.shape_vecs.clear();
+            tree.shape_scales.clear();
+            tree.members.clear();
+            tree.num_nodes = 0;
+            tree.node_centroids.clear();
+            tree.node_children.clear();
+            tree.closed_blks = 0;
+        }
         if (tree.closed_blks >= target_closed) continue;
 
         float mean[NOPE_DIM];
         const double inv_n = 1.0 / static_cast<double>(std::max<int64_t>(1, st.total_blks));
         for (int d = 0; d < NOPE_DIM; ++d) {
             mean[d] = static_cast<float>(st.key_sum[l][d] * inv_n);
+        }
+        if (tree.closed_blks == 0) {
+            tree.built_with_mean_blks = st.total_blks;
         }
 
         while (tree.closed_blks + CLUSTER_BLK_SIZE <= target_closed) {
@@ -973,6 +993,18 @@ bool LsaMemoryBank::forget_episode(const std::string& write_scope, const std::st
 
     std::ofstream ft(st->dir / "tombstones.jsonl", std::ios::app);
     ft << nlohmann::json({{"episode_id", episode_id}}).dump() << "\n";
+    return true;
+}
+
+bool LsaMemoryBank::compact_scope(const std::string& write_scope) {
+    ScopeState* st = nullptr;
+    {
+        std::shared_lock blk(bank_mtx_);
+        st = find_scope_locked(write_scope);
+    }
+    if (!st) return false;
+    std::unique_lock slk(st->mtx);
+    update_ward_trees(*st, /*force_rebuild=*/true);
     return true;
 }
 

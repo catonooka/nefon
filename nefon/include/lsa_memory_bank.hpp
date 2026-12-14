@@ -145,6 +145,9 @@ public:
     // Tombstone (soft-delete) an episode strictly inside `write_scope`.
     bool forget_episode(const std::string& write_scope, const std::string& episode_id);
 
+    // Force exact global re-centering & Ward Tree rebuild for `write_scope` (useful after bulk import).
+    bool compact_scope(const std::string& write_scope);
+
     // Stats strictly for `allowed_scopes`.
     std::vector<LsaScopeStats> stats(const std::vector<std::string>& allowed_scopes) const;
 
@@ -161,6 +164,7 @@ private:
         std::vector<float> node_centroids; // [num_nodes, 64]
         std::vector<int32_t> node_children; // [num_nodes, NODE_BUCKET_SIZE]
         int closed_blks = 0;              // how many blocks are already clustered into Ward buckets
+        int64_t built_with_mean_blks = 0; // total_blks when tree was last centered (exponential doubling rebuild)
     };
 
     struct ScopeState {
@@ -194,7 +198,7 @@ private:
     void load_existing_scopes();
     void load_scope_from_disk(ScopeState& st);
     static void index_episode_bm25(ScopeState& st, int32_t ep_idx);
-    static void update_ward_trees(ScopeState& st);
+    static void update_ward_trees(ScopeState& st, bool force_rebuild = false);
     static void cluster_macro_block_ward(
         const float* norm_keys_256x64,
         int base_blk,
