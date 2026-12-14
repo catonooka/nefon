@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -99,6 +100,41 @@ def _load_profile_config(hermes_home: str) -> dict[str, Any]:
     cfg["top_buckets"] = max(8, min(512, int(cfg.get("top_buckets", 96))))
     cfg["timeout_s"] = max(0.5, float(cfg.get("timeout_s", 5.0)))
     return cfg
+
+
+_MEM_CTX_RE = re.compile(r"<memory-context>.*?</memory-context>", re.DOTALL)
+_NOISE_PREFIXES = (
+    "[INTERNAL NOTIFICATION",
+    "[IMPORTANT: Background process",
+    "[IMPORTANT: You are running as a scheduled cron job",
+    "[CONTEXT COMPACTION",
+    "Review the conversation above and update the skill library",
+    "Cronjob Response:",
+)
+_TRIVIAL_PINGS = frozenset({
+    "hi", "hello", "hey", "ok", "okay", "yes", "no", "thanks", "thx", "ping", "test",
+    "привет", "ок", "окей", "да", "нет", "спасибо", "ага", "угу", "тут?", "ты тут?",
+    "ты тут", "на связи?", "прием", "тест",
+})
+
+
+def _clean_user_turn(text: str) -> str:
+    cleaned = _MEM_CTX_RE.sub("", text or "").strip()
+    return cleaned
+
+
+def _is_noisy_turn(user_clean: str, assistant_clean: str, min_chars: int) -> bool:
+    if not user_clean and not assistant_clean:
+        return True
+    for pfx in _NOISE_PREFIXES:
+        if pfx in user_clean:
+            return True
+    u_norm = re.sub(r"[.!?,…\s]+", " ", user_clean.lower()).strip()
+    if u_norm in _TRIVIAL_PINGS and len(assistant_clean) < 400:
+        return True
+    if len(user_clean) + len(assistant_clean) < min_chars:
+        return True
+    return False
 
 
 class LsaMemoryProvider(MemoryProvider):
@@ -251,9 +287,9 @@ class LsaMemoryProvider(MemoryProvider):
             return
         if self._agent_context != "primary":
             return
-        u_txt = (user_content or "").strip()
+        u_txt = _clean_user_turn(user_content or "")
         a_txt = (assistant_content or "").strip()
-        if len(u_txt) + len(a_txt) < int(self._cfg.get("min_turn_chars", 24)):
+        if _is_noisy_turn(u_txt, a_txt, int(self._cfg.get("min_turn_chars", 24))):
             return
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")

@@ -96,6 +96,7 @@ def main() -> None:
     ap.add_argument("--mode", default="hybrid", choices=["hybrid", "lsa", "bm25"])
     ap.add_argument("--top-k", type=int, default=5)
     ap.add_argument("--keep-existing", action="store_true", help="Preserve existing tokens from --acl-out if present")
+    ap.add_argument("--preserve-token-from", default="", help="Optional previous default principal ID whose token should be carried over to --default-id")
     ap.add_argument("--link-plugin", action="store_true", help="Symlink lsa_memory plugin into each discovered profile")
     ap.add_argument("--wire-hermes-config", action="store_true", help="Update each profile's config.yaml to use lsa_memory + per-profile Bearer api_key")
     ap.add_argument("--replace-provider", default="", help="Optional previous memory provider plugin name to remove from plugins.enabled")
@@ -119,6 +120,8 @@ def main() -> None:
     for ent in discovered:
         pid = ent["id"]
         old_tok = (old_principals.get(pid) or {}).get("token")
+        if not old_tok and pid == args.default_id and args.preserve_token_from:
+            old_tok = (old_principals.get(args.preserve_token_from) or {}).get("token")
         tok = old_tok if (args.keep_existing and old_tok) else f"lsa_{secrets.token_urlsafe(24)}"
         principals[pid] = {
             "token": tok,
