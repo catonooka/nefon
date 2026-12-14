@@ -138,7 +138,7 @@ class SessionOffloadStore:
         with self._lock:
             return len(self._chunks)
 
-    def list_recent_Metadata(self, limit: int = 6) -> list[dict[str, Any]]:
+    def list_recent_metadata(self, limit: int = 6) -> list[dict[str, Any]]:
         with self._lock:
             out = []
             for rec in self._chunks[-limit:]:

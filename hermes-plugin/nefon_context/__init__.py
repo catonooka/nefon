@@ -48,6 +48,31 @@ _FOLDED_MARKER = "[nefon_context folded "
 
 
 def _load_engine_settings(hermes_home: str) -> dict[str, Any]:
+    """Load engine tuning from ``<hermes_home>/nefon_context.json`` (a JSON object).
+
+    Any key omitted from the file falls back to the built-in default below, so a
+    minimal config can override just what matters for a given profile:
+
+    - ``target_model_substrings``: model-name substrings (case-insensitive) that
+      mark a model as a local target, e.g. ``["qwen4", "qwen3"]``.
+    - ``target_base_urls``: base-URL substrings that also mark a model as a local
+      target regardless of its name, e.g. ``["127.0.0.1:8082"]``.
+    - ``active_window_tokens``: sweet-spot context cap applied to local targets.
+    - ``proactive_prune_tokens``: prompt-token estimate above which stale tool
+      outputs get folded even without a compaction pass.
+    - ``protect_last_n_local``: how many trailing messages stay untouched for
+      local targets (keeps the PrefixRing cache warm).
+    - ``keep_recent_tool_results``: number of most-recent tool results kept
+      verbatim before older ones are folded into reversible stubs.
+    - ``fold_min_chars``: minimum tool-output length worth folding.
+    - ``loop_collapse_threshold``: identical consecutive rounds (or 2-step cycle
+      laps) before the circuit breaker collapses repeats.
+    - ``recitation_after_tool_rounds``: tool rounds after which a tail anchor
+      (goal + verified dead-ends) is recited onto the last message.
+    - ``enable_remote_lsa``: mirror folded chunks into PHOTON-LSA persistent
+      memory when available.
+    - ``session_ttl_hours``: age after which session offload stores expire.
+    """
     defaults: dict[str, Any] = {
         "target_model_substrings": ["qwen4", "qwen3", "nefon", "hyperfold"],
         "target_base_urls": ["127.0.0.1:8082", "localhost:8082"],
@@ -306,7 +331,7 @@ class NefonContextEngine(ContextCompressor):
         return (
             f"{_FOLDED_MARKER}{chunk_id} | tool={tool_name} ({len(raw_content):,} chars{exit_tag}) "
             f"| args={args_preview[:80]} | {preview_bits} "
-            f"| Full lossless output saved: call nefon_session_recall(chunk_id='{chunk_id}') or query]"
+            f"| Full lossless output saved: call nefon_session_recall(chunk_id='{chunk_id}') or query"
         )
 
     def prune_tool_results_only(
@@ -581,7 +606,7 @@ class NefonContextEngine(ContextCompressor):
             if dead_ends:
                 anchor_lines.append("Verified dead-ends (do NOT repeat): " + "; ".join(dead_ends[-4:]))
             if store.chunk_count > 0:
-                recent_meta = store.list_recent_Metadata(limit=3)
+                recent_meta = store.list_recent_metadata(limit=3)
                 ids_str = ", ".join(f"{c['chunk_id']}({c['chars']}c)" for c in recent_meta)
                 anchor_lines.append(
                     f"Session archive: {store.chunk_count} lossless chunks available via `nefon_session_recall` (latest: {ids_str})."
@@ -666,7 +691,7 @@ class NefonContextEngine(ContextCompressor):
         return json.dumps(
             {
                 "total_session_chunks": store.chunk_count,
-                "recent_chunks": store.list_recent_Metadata(limit=10),
+                "recent_chunks": store.list_recent_metadata(limit=10),
                 "hint": "Provide `chunk_id` (e.g. 'chk_0001') or `query` to retrieve archived session content.",
             },
             ensure_ascii=False,
