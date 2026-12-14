@@ -148,6 +148,9 @@ public:
     // Force exact global re-centering & Ward Tree rebuild for `write_scope` (useful after bulk import).
     bool compact_scope(const std::string& write_scope);
 
+    // Permanently drop an ephemeral scope from L2 RAM and L3 NVMe (caller must enforce can_drop_scope!).
+    bool drop_scope(const std::string& scope);
+
     // Stats strictly for `allowed_scopes`.
     std::vector<LsaScopeStats> stats(const std::vector<std::string>& allowed_scopes) const;
 

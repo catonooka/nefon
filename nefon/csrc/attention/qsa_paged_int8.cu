@@ -3464,6 +3464,7 @@ void launch_compact_qsa_branch_b(
         has_t2 ? tier2->cold_max_tokens : 0,
         has_t2 ? (tier2->cold_max_tokens / 4) : 0);
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
 
 // ============================================================================
 // GPU-Native CLOCK-1 VRAM Hot Block Cache for Tier-2 Cold KV (100% CUDA-Graph safe!)

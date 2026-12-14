@@ -1,0 +1,5 @@
+name: nefon_context
+version: 1.0.0
+description: "Model-aware ContextEngine for local Qwen/Nefon: reversible PHOTON-LSA session offload, observation masking, 4K tail recitation & loop-tail circuit breaker."
+author: Hermes + Nefon Engineering
+kind: exclusive

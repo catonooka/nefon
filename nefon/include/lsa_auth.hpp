@@ -146,12 +146,36 @@ public:
         return matched;
     }
 
+    // Check whether `scope` is an ephemeral session scope owned by `p`:
+    //   format: "session:<principal_id>:<session_slug>" where session_slug is [A-Za-z0-9_.-]{1,128}.
+    static bool is_owned_session_scope(const PrincipalPolicy& p, std::string_view scope) noexcept {
+        if (p.principal_id.empty()) return false;
+        constexpr std::string_view kPrefix = "session:";
+        if (scope.size() <= kPrefix.size() + p.principal_id.size() + 1) return false;
+        if (scope.substr(0, kPrefix.size()) != kPrefix) return false;
+        if (scope.substr(kPrefix.size(), p.principal_id.size()) != p.principal_id) return false;
+        if (scope[kPrefix.size() + p.principal_id.size()] != ':') return false;
+        std::string_view slug = scope.substr(kPrefix.size() + p.principal_id.size() + 1);
+        if (slug.empty() || slug.size() > 128 || slug == "." || slug == "..") return false;
+        for (char c : slug) {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     static bool can_read(const PrincipalPolicy& p, const std::string& scope) noexcept {
-        return p.read_scope_set.find(scope) != p.read_scope_set.end();
+        return p.read_scope_set.find(scope) != p.read_scope_set.end() || is_owned_session_scope(p, scope);
     }
 
     static bool can_write(const PrincipalPolicy& p, const std::string& scope) noexcept {
-        return p.write_scope == scope;
+        return p.write_scope == scope || is_owned_session_scope(p, scope);
+    }
+
+    // Only ephemeral `session:<principal_id>:*` scopes may ever be dropped; permanent scopes are protected.
+    static bool can_drop_scope(const PrincipalPolicy& p, std::string_view scope) noexcept {
+        return is_owned_session_scope(p, scope);
     }
 
     // Validate requested read scopes against policy; if requested is empty, returns all allowed read_scopes.

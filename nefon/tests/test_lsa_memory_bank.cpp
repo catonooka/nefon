@@ -183,7 +183,48 @@ int main() {
               "Live family episode must persist across restart");
     }
 
+    // ---- 5. Ephemeral Session Scopes (`session:<principal>:<id>`) + `drop_scope` ----
+    {
+        check(LsaAuthRegistry::can_write(*py, "session:yura:sess_20261214_abc"),
+              "owner can write own ephemeral session scope");
+        check(LsaAuthRegistry::can_read(*py, "session:yura:sess_20261214_abc"),
+              "owner can read own ephemeral session scope");
+        check(LsaAuthRegistry::can_drop_scope(*py, "session:yura:sess_20261214_abc"),
+              "owner can drop own ephemeral session scope");
+        check(!LsaAuthRegistry::can_drop_scope(*py, "private:yura"),
+              "owner CANNOT drop permanent private scope");
+        check(!LsaAuthRegistry::can_drop_scope(*py, "shared:family"),
+              "owner CANNOT drop permanent shared scope");
+        check(!LsaAuthRegistry::can_read(*pv, "session:yura:sess_20261214_abc"),
+              "other principal CANNOT read foreign session scope");
+        check(!LsaAuthRegistry::can_write(*pv, "session:yura:sess_20261214_abc"),
+              "other principal CANNOT write foreign session scope");
+        check(!LsaAuthRegistry::can_drop_scope(*pv, "session:yura:sess_20261214_abc"),
+              "other principal CANNOT drop foreign session scope");
+        check(!LsaAuthRegistry::can_write(*py, "session:yura:../escape"),
+              "path traversal slug rejected");
+
+        LsaMemoryBank sbank(tmp_dir.string());
+        auto k_sess = make_directional_keys(16, /*hot_dim=*/12, 2.5f);
+        sbank.ingest("session:yura:sess_20261214_abc", "chk_001", "2026-12-14",
+                     "Traceback line 42: ZeroDivisionError in module alpha_pipeline.py",
+                     64, 16, k_sess.data(), {});
+        auto q_sess = make_directional_query(12);
+        auto hits_s = sbank.recall({"session:yura:sess_20261214_abc"}, "ZeroDivisionError alpha_pipeline",
+                                   q_sess.data(), 8, 5, 64, true, "hybrid");
+        check(hits_s.size() == 1 && hits_s[0].episode_id == "chk_001",
+              "ephemeral session hybrid recall works");
+        check(sbank.drop_scope("session:yura:sess_20261214_abc"),
+              "drop_scope removes active ephemeral scope");
+        auto hits_after_drop = sbank.recall({"session:yura:sess_20261214_abc"}, "ZeroDivisionError",
+                                            q_sess.data(), 8, 5, 64, true, "hybrid");
+        check(hits_after_drop.empty(), "dropped session scope returns zero hits");
+        check(!sbank.drop_scope("session:yura:sess_20261214_abc"),
+              "second drop_scope returns false cleanly");
+        std::printf("  [ok] Ephemeral Session Scopes & drop_scope ACL\n");
+    }
+
     fs::remove_all(tmp_dir);
-    std::printf("PASS test_lsa_memory_bank (all 6 suites passed!)\n");
+    std::printf("PASS test_lsa_memory_bank (all 7 suites passed!)\n");
     return 0;
 }

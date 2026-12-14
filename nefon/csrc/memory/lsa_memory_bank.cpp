@@ -1008,6 +1008,32 @@ bool LsaMemoryBank::compact_scope(const std::string& write_scope) {
     return true;
 }
 
+bool LsaMemoryBank::drop_scope(const std::string& scope) {
+    std::unique_ptr<ScopeState> removed;
+    fs::path target_dir = root_dir_ / sanitize_scope_dir(scope);
+    {
+        std::unique_lock blk(bank_mtx_);
+        auto it = scopes_.find(scope);
+        if (it != scopes_.end()) {
+            target_dir = it->second->dir;
+            removed = std::move(it->second);
+            scopes_.erase(it);
+        }
+    }
+    bool had_mem = (removed != nullptr);
+    if (removed) {
+        std::unique_lock slk(removed->mtx);
+        removed->episodes.clear();
+        removed->keys_f16.clear();
+    }
+    std::error_code ec;
+    const bool had_dir = fs::exists(target_dir, ec);
+    if (had_dir) {
+        fs::remove_all(target_dir, ec);
+    }
+    return had_mem || had_dir;
+}
+
 std::vector<LsaScopeStats> LsaMemoryBank::stats(const std::vector<std::string>& allowed_scopes) const {
     std::vector<LsaScopeStats> out;
     std::vector<ScopeState*> targets;

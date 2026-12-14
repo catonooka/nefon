@@ -2293,8 +2293,19 @@ void OpenAiHttpServer::run() {
         const auto* pol = auth_memory_req(req, res, fb);
         if (!pol) return;
         const std::string ep_id = req.matches[1].str();
+        std::vector<std::string> search_scopes = pol->read_scopes;
+        if (req.has_param("scope")) {
+            const std::string q_scope = req.get_param_value("scope");
+            if (lsa_auth_.enabled() && !LsaAuthRegistry::can_read(*pol, q_scope)) {
+                ++err_count_;
+                res.status = 403;
+                res.set_content(nlohmann::json{{"error", {{"message", "Forbidden: cannot read scope " + q_scope}}}}.dump(), "application/json");
+                return;
+            }
+            search_scopes = {q_scope};
+        }
         LsaEpisodeRecord rec;
-        if (!lsa_memory_->get_episode(pol->read_scopes, ep_id, rec)) {
+        if (!lsa_memory_->get_episode(search_scopes, ep_id, rec)) {
             res.status = 404;
             res.set_content(nlohmann::json{{"error", {{"message", "Episode not found"}}}}.dump(), "application/json");
             return;
@@ -2308,6 +2319,35 @@ void OpenAiHttpServer::run() {
             {"text", rec.text},
             {"metadata", rec.metadata}
         }).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), "application/json");
+    });
+
+    svr.Post("/v1/memory/drop_scope", [&](const httplib::Request& req, httplib::Response& res) {
+        PrincipalPolicy fb{};
+        const auto* pol = auth_memory_req(req, res, fb);
+        if (!pol) return;
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+            return;
+        }
+        const std::string target_scope = body.value("scope", std::string());
+        if (target_scope.empty()) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "'scope' is required"}}}}.dump(), "application/json");
+            return;
+        }
+        if (!LsaAuthRegistry::can_drop_scope(*pol, target_scope)) {
+            ++err_count_;
+            res.status = 403;
+            res.set_content(nlohmann::json{{"error", {{"message", "Forbidden: only owned session:<principal>:<id> scopes can be dropped"}}}}.dump(), "application/json");
+            return;
+        }
+        const bool dropped = lsa_memory_->drop_scope(target_scope);
+        res.set_content(nlohmann::json({{"dropped", dropped}, {"scope", target_scope}}).dump(), "application/json");
     });
 
     svr.Post(R"(/v1/memory/forget/(.+))", [&](const httplib::Request& req, httplib::Response& res) {
