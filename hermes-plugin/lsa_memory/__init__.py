@@ -434,14 +434,4 @@ def register(ctx: Any) -> None:
     """Register a fresh LsaMemoryProvider instance per agent/profile."""
     provider = LsaMemoryProvider()
     ctx.register_memory_provider(provider)
-    for schema in provider.get_tool_schemas():
-        tname = schema["name"]
-        ctx.register_tool(
-            name=tname,
-            description=schema["description"],
-            input_schema=schema["parameters"],
-            handler=lambda tool_name=tname, args=None, **kw: provider.handle_tool_call(
-                tool_name, args or {}, **kw
-            ),
-        )
     logger.info("lsa_memory provider registered with %d tools.", len(provider.get_tool_schemas()))

@@ -2,4 +2,4 @@ name: lsa_memory
 version: 1.0.0
 description: "Isolated 3-tier PHOTON-LSA persistent memory via nefon-serve (/v1/memory/*)."
 author: Hermes Community
-kind: standalone
+kind: exclusive
