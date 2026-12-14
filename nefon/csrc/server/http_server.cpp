@@ -561,6 +561,11 @@ void OpenAiHttpServer::stop() {
 
 void OpenAiHttpServer::run() {
     std::signal(SIGPIPE, SIG_IGN);
+#if defined(SIGHUP)
+    std::signal(SIGHUP, [](int) {
+        g_lsa_acl_reload_requested.store(true, std::memory_order_release);
+    });
+#endif
     httplib::Server svr;
     svr_ptr_ = &svr;
     svr.set_read_timeout(600, 0);
@@ -607,11 +612,14 @@ void OpenAiHttpServer::run() {
                 }
                 if (lsa_auth_.enabled()) {
                     f.push_back("kvgov_boundary_salting");
+                    f.push_back("lsa_acl_hot_reload");
                 }
                 return f;
             }()},
             {"lsa_memory_enabled", static_cast<bool>(lsa_memory_)},
             {"lsa_auth_enabled", lsa_auth_.enabled()},
+            {"lsa_auth_principals", lsa_auth_.num_principals()},
+            {"lsa_auth_generation", lsa_auth_.generation()},
             {"vision_enabled", vision_ && vision_->loaded()},
             {"vision_max_attachments", cfg_.vision_max_attachments},
             {"vision_max_pixels", cfg_.vision_max_pixels},
@@ -734,7 +742,7 @@ void OpenAiHttpServer::run() {
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
         Hash128 req_tenant_salt{};
         if (lsa_auth_.enabled()) {
-            const auto* pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
+            const auto pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
             if (pol) {
                 req_tenant_salt = pol->tenant_salt;
             } else if (cfg_.memory_acl_strict_chat) {
@@ -1406,7 +1414,7 @@ void OpenAiHttpServer::run() {
     svr.Post("/v1/messages", [&](const httplib::Request& req, httplib::Response& res) {
         Hash128 req_tenant_salt{};
         if (lsa_auth_.enabled()) {
-            const auto* pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
+            const auto pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
             if (pol) {
                 req_tenant_salt = pol->tenant_salt;
             } else if (cfg_.memory_acl_strict_chat) {
@@ -2067,15 +2075,14 @@ void OpenAiHttpServer::run() {
     // =========================================================================
     // Phase-1 Multi-Tenant PHOTON-LSA 3-Tier Memory API (/v1/memory/*)
     // =========================================================================
-    auto auth_memory_req = [&](const httplib::Request& req, httplib::Response& res,
-                               PrincipalPolicy& fallback_out) -> const PrincipalPolicy* {
+    auto auth_memory_req = [&](const httplib::Request& req, httplib::Response& res) -> std::shared_ptr<const PrincipalPolicy> {
         if (!lsa_memory_) {
             res.status = 503;
             res.set_content(nlohmann::json{{"error", {{"message", "LSA memory disabled (start with --memory-dir)"}}}}.dump(), "application/json");
             return nullptr;
         }
         if (lsa_auth_.enabled()) {
-            const auto* pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
+            auto pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
             if (!pol) {
                 ++err_count_;
                 res.status = 401;
@@ -2084,16 +2091,16 @@ void OpenAiHttpServer::run() {
             }
             return pol;
         }
-        fallback_out.principal_id = "default";
-        fallback_out.write_scope  = "private:default";
-        fallback_out.read_scopes  = {"private:default"};
-        fallback_out.read_scope_set = {"private:default"};
-        return &fallback_out;
+        auto fallback_out = std::make_shared<PrincipalPolicy>();
+        fallback_out->principal_id = "default";
+        fallback_out->write_scope  = "private:default";
+        fallback_out->read_scopes  = {"private:default"};
+        fallback_out->read_scope_set = {"private:default"};
+        return fallback_out;
     };
 
     svr.Post("/v1/memory/ingest", [&](const httplib::Request& req, httplib::Response& res) {
-        PrincipalPolicy fb{};
-        const auto* pol = auth_memory_req(req, res, fb);
+        const auto pol = auth_memory_req(req, res);
         if (!pol) return;
 
         nlohmann::json body;
@@ -2185,8 +2192,7 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Post("/v1/memory/recall", [&](const httplib::Request& req, httplib::Response& res) {
-        PrincipalPolicy fb{};
-        const auto* pol = auth_memory_req(req, res, fb);
+        const auto pol = auth_memory_req(req, res);
         if (!pol) return;
 
         nlohmann::json body;
@@ -2289,8 +2295,7 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Get(R"(/v1/memory/episode/(.+))", [&](const httplib::Request& req, httplib::Response& res) {
-        PrincipalPolicy fb{};
-        const auto* pol = auth_memory_req(req, res, fb);
+        const auto pol = auth_memory_req(req, res);
         if (!pol) return;
         const std::string ep_id = req.matches[1].str();
         std::vector<std::string> search_scopes = pol->read_scopes;
@@ -2322,8 +2327,7 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Post("/v1/memory/drop_scope", [&](const httplib::Request& req, httplib::Response& res) {
-        PrincipalPolicy fb{};
-        const auto* pol = auth_memory_req(req, res, fb);
+        const auto pol = auth_memory_req(req, res);
         if (!pol) return;
         nlohmann::json body;
         try {
@@ -2343,7 +2347,7 @@ void OpenAiHttpServer::run() {
         if (!LsaAuthRegistry::can_drop_scope(*pol, target_scope)) {
             ++err_count_;
             res.status = 403;
-            res.set_content(nlohmann::json{{"error", {{"message", "Forbidden: only owned session:<principal>:<id> scopes can be dropped"}}}}.dump(), "application/json");
+            res.set_content(nlohmann::json{{"error", {{"message", "Forbidden: only owned session:<principal>:<id> or ephemeral scopes can be dropped"}}}}.dump(), "application/json");
             return;
         }
         const bool dropped = lsa_memory_->drop_scope(target_scope);
@@ -2351,8 +2355,7 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Post(R"(/v1/memory/forget/(.+))", [&](const httplib::Request& req, httplib::Response& res) {
-        PrincipalPolicy fb{};
-        const auto* pol = auth_memory_req(req, res, fb);
+        const auto pol = auth_memory_req(req, res);
         if (!pol) return;
         const std::string ep_id = req.matches[1].str();
         if (!lsa_memory_->forget_episode(pol->write_scope, ep_id)) {
@@ -2364,8 +2367,7 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Post("/v1/memory/compact", [&](const httplib::Request& req, httplib::Response& res) {
-        PrincipalPolicy fb{};
-        const auto* pol = auth_memory_req(req, res, fb);
+        const auto pol = auth_memory_req(req, res);
         if (!pol) return;
         auto t0 = std::chrono::steady_clock::now();
         const bool ok = lsa_memory_->compact_scope(pol->write_scope);
@@ -2378,8 +2380,7 @@ void OpenAiHttpServer::run() {
     });
 
     svr.Get("/v1/memory/stats", [&](const httplib::Request& req, httplib::Response& res) {
-        PrincipalPolicy fb{};
-        const auto* pol = auth_memory_req(req, res, fb);
+        const auto pol = auth_memory_req(req, res);
         if (!pol) return;
         auto st_list = lsa_memory_->stats(pol->read_scopes);
         nlohmann::json arr = nlohmann::json::array();
@@ -2396,6 +2397,33 @@ void OpenAiHttpServer::run() {
             });
         }
         res.set_content(nlohmann::json({{"principal", pol->principal_id}, {"scopes", arr}}).dump(), "application/json");
+    });
+
+    svr.Post("/v1/memory/reload_acl", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!lsa_auth_.enabled() || !lsa_auth_.has_acl_file()) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "LSA auth ACL file is not configured (start with --memory-acl)"}}}}.dump(), "application/json");
+            return;
+        }
+        const auto pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
+        if (!pol) {
+            ++err_count_;
+            res.status = 401;
+            res.set_content(nlohmann::json{{"error", {{"message", "Unauthorized: valid Bearer token required"}}}}.dump(), "application/json");
+            return;
+        }
+        try {
+            const size_t count = lsa_auth_.reload_from_file();
+            res.set_content(nlohmann::json({
+                {"reloaded", true},
+                {"principals", count},
+                {"generation", lsa_auth_.generation()}
+            }).dump(), "application/json");
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+        }
     });
 
     std::fprintf(stderr, "[Server] HyperFold-3090 (100%% C++20/CUDA) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, model=%s)\n",

@@ -1,11 +1,16 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -16,6 +21,9 @@
 
 namespace hf {
 
+// Async-signal-safe flag set by SIGHUP handler to force ACL reload on next check.
+inline std::atomic<bool> g_lsa_acl_reload_requested{false};
+
 struct PrincipalPolicy {
     std::string principal_id;
     std::string token;
@@ -23,6 +31,7 @@ struct PrincipalPolicy {
     std::vector<std::string> read_scopes;
     std::unordered_set<std::string> read_scope_set;
     Hash128 tenant_salt{};
+    bool ephemeral = false;  // true => temporary benchmark/test principal allowed to drop its own write_scope
 };
 
 // Constant-time string comparison for Bearer tokens (prevents timing oracle).
@@ -72,9 +81,16 @@ inline Hash128 blake3_128_chain_salted(
 }
 
 // Multi-tenant Bearer token registry & scope ACL (uniformly enforced across all memory & chat routes).
+// Supports thread-safe live hot-reload via immutable Snapshot swap:
+//   - Automatic stat-based reload on (inode, size, mtime_ns) change or SIGHUP
+//   - Explicit reload_from_file() for POST /v1/memory/reload_acl
+//   - Malformed auto-reloads preserve the last-known-good Snapshot without dropping live traffic.
 class LsaAuthRegistry {
 public:
-    bool enabled() const noexcept { return enabled_; }
+    bool enabled() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return static_cast<bool>(snap_);
+    }
 
     void load_from_file(const std::string& path) {
         std::ifstream fin(path);
@@ -82,47 +98,131 @@ public:
             throw std::runtime_error("LsaAuthRegistry: failed to open ACL file: " + path);
         }
         nlohmann::json j = nlohmann::json::parse(fin);
-        load_from_json(j);
+        auto next_snap = build_snapshot(j);
+        FileStamp st = stat_file(path);
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        acl_path_ = path;
+        snap_ = std::move(next_snap);
+        last_stamp_ = st;
+        last_bad_stamp_ = FileStamp{};
+        ++generation_;
     }
 
     void load_from_json(const nlohmann::json& j) {
-        principals_.clear();
-        by_id_.clear();
-        server_secret_ = j.value("server_secret", std::string("nefon-lsa-default-secret"));
-        const auto& pmap = j.at("principals");
-        if (!pmap.is_object() || pmap.empty()) {
-            throw std::runtime_error("LsaAuthRegistry: 'principals' must be a non-empty object");
-        }
-        principals_.reserve(pmap.size());
-        for (auto it = pmap.begin(); it != pmap.end(); ++it) {
-            PrincipalPolicy pol;
-            pol.principal_id = it.key();
-            pol.token        = it.value().at("token").get<std::string>();
-            pol.write_scope  = it.value().at("write_scope").get<std::string>();
-            for (const auto& rs : it.value().at("read_scopes")) {
-                std::string s = rs.get<std::string>();
-                if (pol.read_scope_set.insert(s).second) {
-                    pol.read_scopes.push_back(std::move(s));
-                }
-            }
-            if (pol.token.empty() || pol.write_scope.empty()) {
-                throw std::runtime_error("LsaAuthRegistry: empty token or write_scope for " + pol.principal_id);
-            }
-            pol.tenant_salt = derive_tenant_salt(server_secret_, pol.principal_id);
-            principals_.push_back(std::move(pol));
-        }
-        for (size_t i = 0; i < principals_.size(); ++i) {
-            by_id_[principals_[i].principal_id] = i;
-        }
-        unauth_salt_ = derive_tenant_salt(server_secret_, "__unauth__");
-        enabled_ = true;
+        auto next_snap = build_snapshot(j);
+        std::lock_guard<std::mutex> lk(mtx_);
+        acl_path_.clear();
+        snap_ = std::move(next_snap);
+        last_stamp_ = FileStamp{};
+        last_bad_stamp_ = FileStamp{};
+        ++generation_;
     }
 
-    Hash128 unauth_salt() const noexcept { return unauth_salt_; }
+    // Force an explicit reload from the configured ACL file path.
+    // Throws std::runtime_error if no file path is configured or if the new JSON is invalid
+    // (preserving the currently active Snapshot untouched on error).
+    size_t reload_from_file() {
+        std::string path;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            path = acl_path_;
+        }
+        if (path.empty()) {
+            throw std::runtime_error("LsaAuthRegistry: no --memory-acl file path configured");
+        }
+        std::ifstream fin(path);
+        if (!fin) {
+            throw std::runtime_error("LsaAuthRegistry: failed to open ACL file: " + path);
+        }
+        nlohmann::json j = nlohmann::json::parse(fin);
+        auto next_snap = build_snapshot(j);
+        FileStamp st = stat_file(path);
 
-    // Parse "Authorization: Bearer <token>" and return matching PrincipalPolicy or nullptr.
-    const PrincipalPolicy* authenticate_header(std::string_view auth_header) const noexcept {
-        if (!enabled_) return nullptr;
+        size_t count = next_snap->principals.size();
+        uint64_t gen = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            snap_ = std::move(next_snap);
+            last_stamp_ = st;
+            last_bad_stamp_ = FileStamp{};
+            gen = ++generation_;
+        }
+        std::fprintf(stderr, "[nefon-serve] LSA auth ACL reloaded (%zu principals, gen=%llu) from %s\n",
+                     count, static_cast<unsigned long long>(gen), path.c_str());
+        return count;
+    }
+
+    // Non-throwing automatic hot-reload when the on-disk ACL file's (inode, size, mtime_ns) changes
+    // or SIGHUP sets g_lsa_acl_reload_requested. Keeps last-known-good Snapshot on parse/validation errors.
+    bool maybe_reload_if_changed() const noexcept {
+        try {
+            const bool sighup = g_lsa_acl_reload_requested.exchange(false, std::memory_order_acq_rel);
+            std::string path;
+            FileStamp prev_stamp;
+            FileStamp prev_bad;
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (acl_path_.empty()) return false;
+                path = acl_path_;
+                prev_stamp = last_stamp_;
+                prev_bad = last_bad_stamp_;
+            }
+
+            const FileStamp cur = stat_file(path);
+            if (!sighup) {
+                if (!cur.valid || cur == prev_stamp || cur == prev_bad) {
+                    return false;
+                }
+            } else if (!cur.valid) {
+                return false;
+            }
+
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!sighup && (cur == last_stamp_ || cur == last_bad_stamp_)) {
+                return false;
+            }
+            try {
+                std::ifstream fin(acl_path_);
+                if (!fin) {
+                    throw std::runtime_error("failed to open " + acl_path_);
+                }
+                nlohmann::json j = nlohmann::json::parse(fin);
+                auto next_snap = build_snapshot(j);
+                const size_t count = next_snap->principals.size();
+                snap_ = std::move(next_snap);
+                last_stamp_ = stat_file(acl_path_);
+                last_bad_stamp_ = FileStamp{};
+                const uint64_t gen = ++generation_;
+                std::fprintf(stderr, "[nefon-serve] LSA auth ACL hot-reloaded (%zu principals, gen=%llu) from %s\n",
+                             count, static_cast<unsigned long long>(gen), acl_path_.c_str());
+                return true;
+            } catch (const std::exception& e) {
+                last_bad_stamp_ = cur;
+                std::fprintf(stderr, "[nefon-serve] WARNING: LSA auth ACL hot-reload skipped (keeping active ACL): %s\n",
+                             e.what());
+                return false;
+            }
+        } catch (...) {
+            return false;
+        }
+    }
+
+    Hash128 unauth_salt() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return snap_ ? snap_->unauth_salt : Hash128{};
+    }
+
+    // Parse "Authorization: Bearer <token>" and return an aliasing shared_ptr to the matching
+    // immutable PrincipalPolicy (keeping its Snapshot alive across concurrent reloads), or nullptr.
+    std::shared_ptr<const PrincipalPolicy> authenticate_header(std::string_view auth_header) const noexcept {
+        maybe_reload_if_changed();
+        std::shared_ptr<const Snapshot> snap;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            snap = snap_;
+        }
+        if (!snap) return nullptr;
         constexpr std::string_view kPrefix = "Bearer ";
         if (auth_header.size() <= kPrefix.size()) return nullptr;
         // Case-insensitive "bearer " check
@@ -138,12 +238,13 @@ public:
             tok.remove_suffix(1);
         }
         const PrincipalPolicy* matched = nullptr;
-        for (const auto& p : principals_) {
+        for (const auto& p : snap->principals) {
             if (lsa_ct_equal(tok, p.token)) {
                 matched = &p;
             }
         }
-        return matched;
+        if (!matched) return nullptr;
+        return std::shared_ptr<const PrincipalPolicy>(snap, matched);
     }
 
     // Check whether `scope` is an ephemeral session scope owned by `p`:
@@ -173,9 +274,10 @@ public:
         return p.write_scope == scope || is_owned_session_scope(p, scope);
     }
 
-    // Only ephemeral `session:<principal_id>:*` scopes may ever be dropped; permanent scopes are protected.
+    // Ephemeral `session:<principal_id>:*` scopes (and explicitly `ephemeral: true` benchmark principal
+    // write_scopes) may be dropped; permanent private/shared scopes are strictly protected.
     static bool can_drop_scope(const PrincipalPolicy& p, std::string_view scope) noexcept {
-        return is_owned_session_scope(p, scope);
+        return is_owned_session_scope(p, scope) || (p.ephemeral && p.write_scope == scope);
     }
 
     // Validate requested read scopes against policy; if requested is empty, returns all allowed read_scopes.
@@ -197,14 +299,104 @@ public:
         return true;
     }
 
-    size_t num_principals() const noexcept { return principals_.size(); }
+    size_t num_principals() const noexcept {
+        maybe_reload_if_changed();
+        std::lock_guard<std::mutex> lk(mtx_);
+        return snap_ ? snap_->principals.size() : 0;
+    }
+
+    uint64_t generation() const noexcept {
+        maybe_reload_if_changed();
+        std::lock_guard<std::mutex> lk(mtx_);
+        return generation_;
+    }
+
+    bool has_acl_file() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return !acl_path_.empty();
+    }
 
 private:
-    bool enabled_ = false;
-    std::string server_secret_;
-    Hash128 unauth_salt_{};
-    std::vector<PrincipalPolicy> principals_;
-    std::unordered_map<std::string, size_t> by_id_;
+    struct Snapshot {
+        std::string server_secret;
+        Hash128 unauth_salt{};
+        std::vector<PrincipalPolicy> principals;
+        std::unordered_map<std::string, size_t> by_id;
+    };
+
+    struct FileStamp {
+        bool valid = false;
+        uint64_t dev = 0;
+        uint64_t ino = 0;
+        int64_t size = 0;
+        int64_t mtime_sec = 0;
+        int64_t mtime_nsec = 0;
+
+        bool operator==(const FileStamp& o) const noexcept {
+            return valid == o.valid && dev == o.dev && ino == o.ino &&
+                   size == o.size && mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec;
+        }
+        bool operator!=(const FileStamp& o) const noexcept { return !(*this == o); }
+    };
+
+    static FileStamp stat_file(const std::string& path) noexcept {
+        FileStamp fs{};
+        struct stat st{};
+        if (::stat(path.c_str(), &st) == 0) {
+            fs.valid = true;
+            fs.dev = static_cast<uint64_t>(st.st_dev);
+            fs.ino = static_cast<uint64_t>(st.st_ino);
+            fs.size = static_cast<int64_t>(st.st_size);
+#if defined(__APPLE__)
+            fs.mtime_sec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+            fs.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+            fs.mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+            fs.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+        }
+        return fs;
+    }
+
+    static std::shared_ptr<Snapshot> build_snapshot(const nlohmann::json& j) {
+        auto snap = std::make_shared<Snapshot>();
+        snap->server_secret = j.value("server_secret", std::string("nefon-lsa-default-secret"));
+        const auto& pmap = j.at("principals");
+        if (!pmap.is_object() || pmap.empty()) {
+            throw std::runtime_error("LsaAuthRegistry: 'principals' must be a non-empty object");
+        }
+        snap->principals.reserve(pmap.size());
+        for (auto it = pmap.begin(); it != pmap.end(); ++it) {
+            PrincipalPolicy pol;
+            pol.principal_id = it.key();
+            pol.token        = it.value().at("token").get<std::string>();
+            pol.write_scope  = it.value().at("write_scope").get<std::string>();
+            pol.ephemeral    = it.value().value("ephemeral", false);
+            for (const auto& rs : it.value().at("read_scopes")) {
+                std::string s = rs.get<std::string>();
+                if (pol.read_scope_set.insert(s).second) {
+                    pol.read_scopes.push_back(std::move(s));
+                }
+            }
+            if (pol.token.empty() || pol.write_scope.empty()) {
+                throw std::runtime_error("LsaAuthRegistry: empty token or write_scope for " + pol.principal_id);
+            }
+            pol.tenant_salt = derive_tenant_salt(snap->server_secret, pol.principal_id);
+            snap->principals.push_back(std::move(pol));
+        }
+        for (size_t i = 0; i < snap->principals.size(); ++i) {
+            snap->by_id[snap->principals[i].principal_id] = i;
+        }
+        snap->unauth_salt = derive_tenant_salt(snap->server_secret, "__unauth__");
+        return snap;
+    }
+
+    mutable std::mutex mtx_;
+    std::string acl_path_;
+    mutable std::shared_ptr<const Snapshot> snap_;
+    mutable FileStamp last_stamp_{};
+    mutable FileStamp last_bad_stamp_{};
+    mutable uint64_t generation_ = 0;
 };
 
 } // namespace hf

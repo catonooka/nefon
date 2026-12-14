@@ -76,10 +76,10 @@ def _load_engine_settings(hermes_home: str) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "target_model_substrings": ["qwen4", "qwen3", "nefon", "hyperfold"],
         "target_base_urls": ["127.0.0.1:8082", "localhost:8082"],
-        "active_window_tokens": 45_056,
-        "proactive_prune_tokens": 20_480,
+        "active_window_tokens": 131_072,
+        "proactive_prune_tokens": 32_768,
         "protect_last_n_local": 8,
-        "keep_recent_tool_results": 6,
+        "keep_recent_tool_results": 10,
         "fold_min_chars": 1_200,
         "loop_collapse_threshold": 3,
         "recitation_after_tool_rounds": 4,
@@ -240,13 +240,16 @@ class NefonContextEngine(ContextCompressor):
     def _refresh_target_mode(self) -> None:
         self._local_target_active = self._is_target_local_model()
         if self._local_target_active:
-            cap = int(self._settings.get("active_window_tokens", 45_056))
+            cap = int(self._settings.get("active_window_tokens", 131_072))
             if self.context_length > 0:
-                self.threshold_tokens = min(self.threshold_tokens or cap, cap)
+                # Honor explicit active_window_tokens directly (instead of clamping to 50% threshold_percent),
+                # while keeping at least 32K tokens of headroom below context_length for <think> + completion.
+                safe_ceiling = max(16_384, self.context_length - 32_768)
+                self.threshold_tokens = min(cap, safe_ceiling)
             else:
                 self.threshold_tokens = cap
             self.protect_last_n = int(self._settings.get("protect_last_n_local", 8))
-            self._proactive_prune_tokens = int(self._settings.get("proactive_prune_tokens", 20_480))
+            self._proactive_prune_tokens = int(self._settings.get("proactive_prune_tokens", 32_768))
             self._tail_token_budget = None
         else:
             self.protect_last_n = self._cloud_protect_last_n

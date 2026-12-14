@@ -92,8 +92,8 @@ int main() {
     })"));
     check(auth.authenticate_header("") == nullptr, "empty auth rejected");
     check(auth.authenticate_header("Bearer wrong") == nullptr, "wrong token rejected");
-    const auto* py = auth.authenticate_header("Bearer tok_yura_111");
-    const auto* pv = auth.authenticate_header("Bearer tok_vanya_222");
+    const auto py = auth.authenticate_header("Bearer tok_yura_111");
+    const auto pv = auth.authenticate_header("Bearer tok_vanya_222");
     check(py != nullptr && py->principal_id == "yura", "yura authenticated");
     check(pv != nullptr && pv->principal_id == "vanya", "vanya authenticated");
     check(LsaAuthRegistry::can_write(*py, "private:yura"), "yura can write private:yura");
@@ -224,7 +224,86 @@ int main() {
         std::printf("  [ok] Ephemeral Session Scopes & drop_scope ACL\n");
     }
 
+    // ---- 6. Hot-Reload ACL (atomic swap, bad-JSON resilience, SIGHUP, ephemeral bench drop) ----
+    {
+        const fs::path acl_file = tmp_dir / "lsa_acl_live.json";
+        const fs::path acl_tmp  = tmp_dir / "lsa_acl_live.json.tmp";
+        fs::create_directories(tmp_dir);
+
+        auto write_atomic = [&](const std::string& content) {
+            {
+                std::ofstream out(acl_tmp);
+                out << content;
+            }
+            fs::rename(acl_tmp, acl_file);
+        };
+
+        write_atomic(R"({
+            "server_secret": "hot-secret-1",
+            "principals": {
+                "yura": {"token": "tok_live_yura", "write_scope": "private:yura", "read_scopes": ["private:yura"]}
+            }
+        })");
+
+        LsaAuthRegistry hot_auth;
+        hot_auth.load_from_file(acl_file.string());
+        check(hot_auth.num_principals() == 1 && hot_auth.generation() == 1, "initial ACL gen=1");
+        auto held_old = hot_auth.authenticate_header("Bearer tok_live_yura");
+        check(held_old != nullptr && held_old->principal_id == "yura", "initial principal ok");
+        check(hot_auth.authenticate_header("Bearer tok_bench_01") == nullptr, "bench not yet present");
+
+        // Atomic os.replace (inode changes immediately even within same millisecond!)
+        write_atomic(R"({
+            "server_secret": "hot-secret-1",
+            "principals": {
+                "yura":  {"token": "tok_live_yura", "write_scope": "private:yura",  "read_scopes": ["private:yura"]},
+                "bench": {"token": "tok_bench_01",  "write_scope": "private:bench", "read_scopes": ["private:bench"], "ephemeral": true}
+            }
+        })");
+
+        // Auto hot-reload on next authenticate_header — zero manual reload call needed!
+        auto p_bench = hot_auth.authenticate_header("Bearer tok_bench_01");
+        check(p_bench != nullptr && p_bench->principal_id == "bench" && p_bench->ephemeral,
+              "new bench principal hot-reloaded automatically");
+        check(hot_auth.num_principals() == 2 && hot_auth.generation() == 2, "ACL gen=2 after auto hot-reload");
+        // Verify old in-flight shared_ptr is still 100% valid (no use-after-free!)
+        check(held_old->principal_id == "yura" && !LsaAuthRegistry::can_drop_scope(*held_old, "private:yura"),
+              "in-flight shared_ptr from gen=1 remains valid and non-droppable");
+        check(LsaAuthRegistry::can_drop_scope(*p_bench, "private:bench"),
+              "ephemeral bench principal CAN drop its own write_scope");
+        check(!LsaAuthRegistry::can_drop_scope(*p_bench, "private:yura"),
+              "ephemeral bench principal CANNOT drop another principal's scope");
+
+        // Write broken JSON -> auto-reload keeps gen=2 active; explicit reload throws cleanly without clobbering
+        write_atomic("{ broken json !!!");
+        check(hot_auth.authenticate_header("Bearer tok_live_yura") != nullptr,
+              "malformed ACL file on disk must preserve last-known-good Snapshot");
+        bool threw = false;
+        try {
+            hot_auth.reload_from_file();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "explicit reload_from_file throws on malformed JSON");
+        check(hot_auth.authenticate_header("Bearer tok_bench_01") != nullptr,
+              "active principals survive failed explicit reload");
+
+        // Restore 1-principal file and trigger via SIGHUP atomic flag -> bench token immediately revoked!
+        write_atomic(R"({
+            "server_secret": "hot-secret-1",
+            "principals": {
+                "yura": {"token": "tok_live_yura", "write_scope": "private:yura", "read_scopes": ["private:yura"]}
+            }
+        })");
+        g_lsa_acl_reload_requested.store(true, std::memory_order_release);
+        check(hot_auth.authenticate_header("Bearer tok_bench_01") == nullptr,
+              "removed bench token immediately revoked on hot-reload");
+        check(hot_auth.authenticate_header("Bearer tok_live_yura") != nullptr && hot_auth.num_principals() == 1,
+              "permanent token remains active after bench removal");
+        std::printf("  [ok] Thread-Safe ACL Hot-Reload (auto stat, bad-JSON guard, SIGHUP, ephemeral drop)\n");
+    }
+
     fs::remove_all(tmp_dir);
-    std::printf("PASS test_lsa_memory_bank (all 7 suites passed!)\n");
+    std::printf("PASS test_lsa_memory_bank (all 8 suites passed!)\n");
     return 0;
 }
