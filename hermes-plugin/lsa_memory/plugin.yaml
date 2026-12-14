@@ -1,5 +1,5 @@
 name: lsa_memory
 version: 1.0.0
 description: "Isolated 3-tier PHOTON-LSA persistent memory via nefon-serve (/v1/memory/*)."
-author: Yuriy Filatov & Hermes
+author: Hermes Community
 kind: standalone

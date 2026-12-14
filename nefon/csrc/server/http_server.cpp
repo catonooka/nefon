@@ -734,13 +734,18 @@ void OpenAiHttpServer::run() {
         Hash128 req_tenant_salt{};
         if (lsa_auth_.enabled()) {
             const auto* pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
-            if (!pol) {
+            if (pol) {
+                req_tenant_salt = pol->tenant_salt;
+            } else if (cfg_.memory_acl_strict_chat) {
                 ++err_count_;
                 res.status = 401;
                 res.set_content(nlohmann::json{{"error", {{"message", "Unauthorized: valid Bearer token required"}}}}.dump(), "application/json");
                 return;
+            } else {
+                // Localhost non-strict chat fallback: isolate unauthenticated callers into
+                // their own KVGov salt so they can never collide with any authenticated tenant!
+                req_tenant_salt = lsa_auth_.unauth_salt();
             }
-            req_tenant_salt = pol->tenant_salt;
         }
         nlohmann::json body;
         try {
@@ -1401,13 +1406,16 @@ void OpenAiHttpServer::run() {
         Hash128 req_tenant_salt{};
         if (lsa_auth_.enabled()) {
             const auto* pol = lsa_auth_.authenticate_header(req.get_header_value("Authorization"));
-            if (!pol) {
+            if (pol) {
+                req_tenant_salt = pol->tenant_salt;
+            } else if (cfg_.memory_acl_strict_chat) {
                 ++err_count_;
                 res.status = 401;
                 res.set_content(nlohmann::json{{"type", "error"}, {"error", {{"type", "authentication_error"}, {"message", "Unauthorized"}}}}.dump(), "application/json");
                 return;
+            } else {
+                req_tenant_salt = lsa_auth_.unauth_salt();
             }
-            req_tenant_salt = pol->tenant_salt;
         }
         nlohmann::json body;
         try {

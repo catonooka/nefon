@@ -114,8 +114,11 @@ public:
         for (size_t i = 0; i < principals_.size(); ++i) {
             by_id_[principals_[i].principal_id] = i;
         }
+        unauth_salt_ = derive_tenant_salt(server_secret_, "__unauth__");
         enabled_ = true;
     }
+
+    Hash128 unauth_salt() const noexcept { return unauth_salt_; }
 
     // Parse "Authorization: Bearer <token>" and return matching PrincipalPolicy or nullptr.
     const PrincipalPolicy* authenticate_header(std::string_view auth_header) const noexcept {
@@ -175,6 +178,7 @@ public:
 private:
     bool enabled_ = false;
     std::string server_secret_;
+    Hash128 unauth_salt_{};
     std::vector<PrincipalPolicy> principals_;
     std::unordered_map<std::string, size_t> by_id_;
 };

@@ -19,7 +19,7 @@ namespace hf {
 // Per-Scope Isolated PHOTON-LSA 3-Tier Memory Bank (Phase 1)
 //
 // Structural isolation guarantee (LinkedIn HLTM arXiv:2604.26197 + KVGov arXiv:2608.09225):
-//   - Every scope (e.g. "private:yura", "private:vanya", "shared:family") owns its own
+//   - Every scope (e.g. "private:alice", "private:bob", "shared:team") owns its own
 //     independent directory on L3 NVMe, its own Ward Tree + Rank-2 Shape index in L2 RAM,
 //     and its own BM25 inverted index.
 //   - Keys/centroids/buckets are NEVER merged or clustered across scopes.
@@ -73,7 +73,7 @@ struct LsaScopeStats {
     double index_kib_fp32 = 0.0;
 };
 
-// Sanitize a scope name (e.g. "private:yura" -> "private__yura") into a safe directory name.
+// Sanitize a scope name (e.g. "private:alice" -> "private__alice") into a safe directory name.
 std::string sanitize_scope_dir(const std::string& scope);
 
 // Extract pure NoPE 64d keys for retrieval layers L0..L5 from full `[10, n_blks, 128]` FP16 QSA pool.

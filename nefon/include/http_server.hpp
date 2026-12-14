@@ -48,6 +48,7 @@ struct ServerConfig {
     // Phase-1 Multi-Tenant PHOTON-LSA Memory Bank
     std::string memory_dir;  // --memory-dir <dir>: enables /v1/memory/* endpoints
     std::string memory_acl;  // --memory-acl <path>: enables Bearer auth + KVGov Boundary Salting
+    bool memory_acl_strict_chat = false;  // --memory-acl-strict-chat: require Bearer token on /v1/chat/completions & /v1/messages too
 };
 
 // 100% Standalone C++20 OpenAI-Compatible HTTP/1.1 + SSE Server (zero Python at runtime).
