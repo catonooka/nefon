@@ -1,0 +1,24 @@
+# arXiv Submission Metadata (Ready to Paste into https://arxiv.org/submit)
+
+Title:
+Tri-Tier LSA: A Software Architecture Unifying Three-Tier KV Caching and Inherent Latent Episodic Memory for Multi-Tenant Coding and DevOps Agents
+
+Authors:
+Yuriy Filatov
+
+Primary Category:
+cs.SE (Software Engineering)
+
+Cross-List Categories:
+cs.DC (Distributed, Parallel, and Cluster Computing), cs.LG (Machine Learning), cs.AI (Artificial Intelligence), cs.CR (Cryptography and Security)
+
+Comments:
+18 pages, 4 figures, 5 tables. Open-science repository with raw benchmark traces, reproduction scripts, and osaudit.toml at https://github.com/yf/nefon (tag v1.0-paper)
+
+Recommended License:
+CC BY 4.0 (Creative Commons Attribution 4.0 International)
+
+Plain-Text Abstract:
+Autonomous coding, debugging, and DevOps agents built on Large Language Models (LLMs) face a severe software-architecture memory wall when deployed on local developer workstations: raw terminal traces, repository diffs, and multi-session maintenance histories rapidly exhaust GPU VRAM, while external retrieval stacks (separate embedding servers, vector databases, and LLM-curated knowledge graphs) add operational deployment complexity, high ingestion latency, and multi-tenant security boundaries outside the serving engine. Existing work addresses these concerns in separate silos: systems engines optimize hardware KV-cache offloading without semantic episodic indexing, whereas agent memory frameworks add external application layers without cache-aware prefix engineering.
+
+We present Tri-Tier LSA, an end-to-end software architecture implemented in C++20/CUDA (nefon-serve) and integrated with an agent ContextEngine plugin (nefon_context) that co-designs a physical three-tier KV-cache hierarchy (VRAM <-> HugePage DRAM <-> NVMe SSD) with an inherent, zero-extra-model multi-tenant episodic memory subsystem on a single 24 GiB consumer GPU (NVIDIA RTX 3090 running Qwen4-35B-A3B EXL3 4 bpw). On the serving-engine axis, Tri-Tier LSA introduces a GPU-native 256-thread 4-pass exponential-decay scan-resistant CLOCK-LFU cache inside Static CUDA Graphs, a 4K-token VRAM Local-Tail Ring Buffer, INT8 Tensor-Core indexer scoring, and smart leaf + 16K checkpoint NVMe spilling, scaling live context to 1.23M tokens with 100% needle recall (61.7 tok/s warm decode, 11.09 s resume vs. 202.16 s cold prefill) and 0.74 s post-reboot cold NVMe resume (66.9x speedup at 101K tokens). On the episodic-memory axis, Tri-Tier LSA repurposes the model's own position-invariant L0--L5 64-dim NoPE QSA keys into physically isolated per-scope hierarchical Ward trees with Rank-2 residual shape sketches, amortized O(1) re-centering, UTF-8 BM25 Hybrid RRF, and scope-invariant prompts, ingesting 1.095M LongMemEval tokens at 5,248 tok/s (52.9x faster than a Neo4j+LLM knowledge-graph baseline) with 30.6 ms recall latency and 212 MiB disk footprint. For multi-tenant security engineering, cryptographic KVGov BLAKE3-128 Boundary Salting (across single-stream and continuous-batching schedulers) and lock-free ACL hot-reload enforce zero cross-tenant leakage. Evaluated via automated C++20/CUDA verification (20/20 ctest) and four end-to-end agentic suites---Terminal-Bench 2.1 CLI/DevOps tasks (5/5, -14.6% runtime), tau^2-bench (15/15, 100% write actions), BFCL v4 tool calling (-21.0% runtime), and AgentDojo prompt-injection defense (95% blocked)---Tri-Tier LSA preserves or improves software-agent reliability while cutting runtime and memory latency by 14.6%--31.1%. All source code, raw benchmark traces, and mechanically audited results (osaudit.toml) are publicly released at https://github.com/yf/nefon.

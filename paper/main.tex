@@ -1,0 +1,52 @@
+\ifx\XeTeXrevision\undefined
+\pdfoutput=1
+\fi
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.92in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{placeins}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=teal!60!black,urlcolor=blue!70!black]{hyperref}
+
+\emergencystretch=3em
+\brokenpenalty=10000
+\newcommand{\dd}{\texttt{-\kern0pt-}}
+\newcommand{\artifact}[2]{\href{https://github.com/yf/nefon/blob/v1.0-paper/#1}{#2}}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{invariant}{Security Invariant}
+
+\title{\textbf{Tri-Tier LSA: A Software Architecture Unifying Three-Tier KV Caching and Inherent Latent Episodic Memory for Multi-Tenant Coding and DevOps Agents}}
+
+\author{
+  Yuriy Filatov \\
+  Independent Researcher \\
+  \href{mailto:yuriy.filatov@gmail.com}{\texttt{yuriy.filatov@gmail.com}} \\
+  \href{https://github.com/yf/nefon}{\texttt{https://github.com/yf/nefon}}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\input{sections/01_abstract_intro}
+\input{sections/02_architecture}
+\input{sections/03_security_agent}
+\input{sections/04_experiments}
+\input{sections/05_related_work_conclusion}
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

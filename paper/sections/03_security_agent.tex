@@ -1,0 +1,44 @@
+\section{Multi-Tenant Governance and Agent Context Integration}
+\label{sec:security_agent}
+
+Local and enterprise LLM servers increasingly multiplex distinct users (e.g., family or team profiles sharing a single workstation GPU) alongside ephemeral benchmark and tool-subagent sessions. Tri-Tier LSA enforces defense-in-depth across both the physical KV cache and the episodic memory bank.
+
+\subsection{KVGov BLAKE3-128 Boundary Salting}
+Prefix caching across tenants exposes timing side channels (PROMPTPEEK, EarlyBird, InputSnatch) whereby an adversary probes TTFT differences to reconstruct another tenant's private prompt~\citep{addagada2026kvgov}. Conversely, disabling prefix sharing globally forfeits cache reuse on large identical system prompts and tool schemas ($8\text{K}$--$16\text{K}$ tokens).
+
+Following KVGov~\citep{addagada2026kvgov}, for each authenticated principal $p$ we derive a 128-bit domain-separated tenant boundary salt from a server secret $K_s$:
+\begin{equation}
+  \sigma_p = \mathrm{BLAKE3}_{128}\!\left(\texttt{"KVGOVSAL"} \,\|\, K_s \,\|\, \texttt{0x1F} \,\|\, p\right).
+  \label{eq:tenant_salt}
+\end{equation}
+During rolling 2,048-token prefix hashing with pinned public system-prompt boundary $P_{\text{pub}}$ (\texttt{pinned\_prefix}), each block $i$ spanning $[t_i, t_{i+1})$ computes:
+\begin{equation}
+  H_{i+1} = \mathrm{BLAKE3}_{128}\!\left(H'_i \,\|\, \text{tokens}[t_i : t_{i+1}]\right), \quad
+  H'_i = \begin{cases}
+    H_i \oplus \sigma_p & \text{if } t_i \le P_{\text{pub}} < t_{i+1}, \\
+    H_i & \text{otherwise.}
+  \end{cases}
+  \label{eq:kvgov_chain}
+\end{equation}
+\begin{invariant}[Public Sharing, Private Disjointness]
+  All blocks strictly inside $[0, P_{\text{pub}})$ hash identically across principals (retaining 100\% shared system+tools KV reuse), while the first block crossing $P_{\text{pub}}$ and every subsequent block in the chain diverge cryptographically per tenant. Unauthenticated requests under non-strict chat mode receive a dedicated \texttt{unauth\_salt}, isolating benchmark/anonymous callers from registered principals.
+\end{invariant}
+
+\paragraph{Continuous Batching Integration ($B=1..8$).}
+Integrating with upstream \texttt{nefon v0.4.7}'s continuous-batching scheduler (\texttt{BatchScheduler}), we propagate \texttt{tenant\_salt} directly into every \texttt{BatchJob} so multi-tenant KVGov isolation holds under both single-stream and batched serving. Memory endpoints (\texttt{/v1/memory/ingest} and \texttt{/v1/memory/recall}) acquire the GPU mutex via \texttt{ExclusiveGuard} so episodic indexing never starves behind active batch-decode loops.
+
+\subsection{Structural Scope Isolation and Lock-Free ACL Hot-Reload}
+Inspired by LinkedIn HLTM's structural isolation requirements~\citep{xu2026hltm}, \texttt{LsaMemoryBank} enforces three hard invariants:
+\begin{enumerate}
+  \item \textbf{Zero Cross-Scope Clustering:} Every scope (\texttt{private:<id>}, \texttt{shared:<group>}, or ephemeral \texttt{session:<id>:<slug>}) owns a physically separate L3 directory (\texttt{private\_\_<id>/}), independent L2 Ward tree, and independent BM25 posting table. Keys and centroids are never merged across scopes, eliminating cross-tenant semantic leakage by construction.
+  \item \textbf{Uniform Auth \& Non-Existence Oracle Defense:} Constant-time Bearer token comparison (\texttt{lsa\_ct\_equal}) gates all \texttt{/v1/memory/*} routes (and optionally \texttt{/v1/chat/\allowbreak completions} and \texttt{/v1/messages} under \texttt{-\kern0pt-memory-acl-\allowbreak strict-chat}). Direct \texttt{GET /v1/memory/\allowbreak episode/:id} strictly filters by the caller's \texttt{read\_scopes} and returns \texttt{HTTP 404} (never \texttt{403}) for foreign IDs, closing existence-oracle bypasses. Soft-deletes (\texttt{POST /v1/memory/\allowbreak forget/:id}) write persistent tombstones strictly within the caller's \texttt{write\_scope}.
+  \item \textbf{Zero-Downtime Immutable Snapshot Hot-Reload:} \texttt{LsaAuthRegistry} serves requests from an immutable \texttt{std::shared\_ptr<Snapshot>} refreshed atomically on file \texttt{(inode, size, mtime\_ns)} changes, \texttt{SIGHUP}, or \texttt{POST /v1/memory/\allowbreak reload\_acl} with monotonic \texttt{lsa\_auth\_\allowbreak generation}. Malformed JSON preserves the last-known-good snapshot without dropping live traffic. Temporary benchmark/subagent principals marked \texttt{ephemeral: true} can cleanly wipe their own scopes from both RAM and NVMe via \texttt{POST /v1/memory/\allowbreak drop\_scope}, while permanent scopes remain non-droppable.
+\end{enumerate}
+
+\subsection{Model-Aware Agent Context Engine (\texttt{nefon\_context})}
+To bridge low-level three-tier KV serving with autonomous agents (Hermes Agent), we implement \texttt{nefon\_context} as a model-aware ContextEngine plugin activating automatically for local MoE endpoints (\texttt{qwen4}/\texttt{nefon}) while remaining transparent for cloud models:
+\begin{itemize}
+  \item \textbf{Active Window Cap within Extended Context:} Operates a 128K-token active window (\texttt{active\_window\_tokens=131072}) inside a 256K-token context budget, keeping the model in its high-precision zone while avoiding unnecessary compaction stalls.
+  \item \textbf{Lossless Reversible Observation Masking:} When prompt size exceeds \texttt{proactive\_\allowbreak prune\_tokens} (32K), stale heavy tool outputs (over 1,200 chars, older than the 10 most recent tool results) are archived verbatim into an ephemeral \texttt{session:<user>:<id>} LSA scope and replaced in-place by one-line stubs (\texttt{[nefon\_context folded chk\_XXXX ...]}). The agent can recover any exact chunk losslessly by ID or hybrid/BM25 query via \texttt{nefon\_session\_\allowbreak recall} without polluting permanent \texttt{private:*} user memory.
+  \item \textbf{PrefixRing-Safe Tail Controller:} Leaves historical prefix messages (\texttt{api\_messages[\allowbreak :-tail]}) byte-identical so \texttt{PrefixRingCache} sustains high hit rates, collapses consecutive identical tool-call streaks ($\ge 3$) or 2-step cycles to break induction-head lock-in, and appends a compact \texttt{<nefon-tail-anchor>} (pinned goal + verified dead-ends) strictly onto the final message---placing it inside Tier-1's 4K VRAM Local-Tail Ring.
+\end{itemize}

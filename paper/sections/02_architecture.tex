@@ -1,0 +1,164 @@
+\section{Unified Three-Tier Architecture}
+\label{sec:architecture}
+
+Figure~\ref{fig:architecture} illustrates the two coupled axes of \textbf{Tri-Tier LSA}: \emph{Axis~A} manages live KV-cache tensors and recurrent state imprints across GDDR6X VRAM (Tier~1), pinned 2\,MiB HugePage host DRAM (Tier~2), and NVMe SSD (Tier~3); \emph{Axis~B} taps the model's early-layer QSA indexer directly on GPU to populate and query physically isolated, multi-tenant episodic memory banks backed by L2 RAM Ward trees and L3 NVMe append-only logs. Both axes sit behind a unified multi-tenant HTTP/ACL governance layer and an agent ContextEngine (\texttt{nefon\_context}).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_architecture.pdf}
+  \caption{\textbf{Unified Tri-Tier LSA Architecture on a single 24\,GiB consumer GPU.} Axis~A extends live KV context beyond 2.15M tokens across VRAM, HugePage DRAM, and NVMe SSD using GPU-native CLOCK-LFU inside Static CUDA Graphs and smart leaf\,+\,16K checkpoint spilling. Axis~B taps Qwen4's own L0--L5 64-dim NoPE QSA keys to provide zero-extra-model episodic retrieval via per-scope Ward trees, Rank-2 shape sketches, and UTF-8 BM25 Hybrid RRF. KVGov BLAKE3-128 Boundary Salting enforces tenant isolation across shared public system prefixes.}
+  \label{fig:architecture}
+\end{figure}
+
+\subsection{Target Hybrid Backbone and Memory Geometry}
+We instantiate Tri-Tier LSA on \texttt{Qwen4-35B-A3B} quantized to EXL3 4.0\,bpw ($17.63\,\text{GiB}$ static weights) with a \texttt{DFly2-130M} speculative drafter ($116\,\text{MiB}$) and \texttt{PHOTON Post-L2 v3} prefill adapter ($112\,\text{MiB}$). The backbone interleaves 30 Gated DeltaNet (GDN) recurrent layers~\citep{yang2024gateddeltanet} with 10 Query-Sparse Attention (QSA) layers ($H_{\text{kv}}=2$, $D=256$, partial NEOX RoPE~\citep{su2021roformer} on dimensions $0..63$ with $\theta=10^7$, pure NoPE on dimensions $64..127$). Each QSA layer maintains INT8 per-group quantized KV pages (256 tokens/page, 8 scale groups/head) and a 4-token block-pooled 128-dim indexer key pool (\texttt{idx\_pool}), yielding exact storage geometry:
+\begin{equation}
+  B_{\text{page}} = 10 \cdot \bigl(2 \cdot 256 \cdot 2 \cdot 256 \cdot 1 + 2 \cdot 256 \cdot 2 \cdot 8 \cdot 2 + 64 \cdot 128 \cdot 2\bigr) = 2,949,120\;\text{B} = 11.25\,\text{KiB/tok}.
+  \label{eq:page_bytes}
+\end{equation}
+Equivalently, one 2,048-token prefix chunk occupies exactly $22.50\,\text{MiB}$, and a complete recurrent boundary imprint (30 GDN FP32 states, 30 GDN conv buffers, 1 PLE conv buffer, and 10 QSA indexer tail buffers) occupies $61.56\,\text{MiB}$.
+
+% ------------------------------------------------------------------------------
+\subsection{Axis A: Physical Three-Tier KV Hierarchy}
+\label{sec:physical_tiers}
+
+\subsubsection{Tier 1: GDDR6X VRAM Hot Tier}
+On an RTX~3090 (24\,GiB VRAM, 936\,GB/s), the static pre-allocated \texttt{StaticGpuArena} ($23.2\,\text{GiB}$, zero runtime \texttt{cudaMalloc}) leaves $\sim 3.5\,\text{GiB}$ for live KV cache, naturally holding $\sim 292\text{K}$--$328\text{K}$ exact tokens when uncapped (or a tight $2\text{K}$--$8\text{K}$ cap under \texttt{-\kern0pt-min-vram} for 512K--1.23M+ contexts). Beyond the exact VRAM KV pool, Tier~1 embeds four specialized structures:
+
+\paragraph{1. 4K VRAM Local-Tail Ring Buffer ($42.5\,\text{MiB}$).}
+When context exceeds the Tier-1 capacity $C_{\text{VRAM}}$, naive offloading forces both the DFly2 drafter (15 cross-attention passes per draft step) and QSA's sliding local-tail attention to traverse PCIe Gen4 ($\sim 25\,\text{GB/s}$), collapsing decode throughput. Mirroring the most recent $W_{\text{ring}} = 4,096$ tokens in a dedicated circular VRAM buffer guarantees 100\% VRAM hits on local attention and speculative verification while keeping transient speculative tokens out of the hot-block cache.
+
+\paragraph{2. GPU-Native 4-Pass Exponential-Decay Scan-Resistant CLOCK-LFU.}
+To serve sparse top-512 attention blocks residing in Tier-2 HugePage DRAM without breaking Static CUDA Graph capture (which forbids host-device synchronization), we implement a lock-free 256-thread GPU cache resolver (\texttt{qsa\_tier2\_clock\_resolve\_kernel}, Algorithm~\ref{alg:clock_lfu}) paired with a DMA fetch kernel (\texttt{qsa\_tier2\_cache\_fetch\_kernel}). Each cache slot $s \in [0, S)$ maintains a 3-bit reference counter $r_s \in \{0,\dots,7\}$ and a 32-bit step-generation tag $g_s$.
+\begin{itemize}
+  \item \textbf{Lock-Free Hit/Miss Collection:} All 256 threads inspect selected cold block indices $c_b = b - B_{\text{VRAM}}$. Cache hits saturate-increment $r_s \leftarrow \min(7, r_s + 1)$ and stamp $g_s \leftarrow g_{\text{cur}}$. Misses are deduplicated via \texttt{atomicCAS}$(\text{blk2slot}[c_b], -1, -2)$ into shared memory.
+  \item \textbf{Scan-Resistant 4-Pass Decay Eviction:} Starting from a persistent clock hand $h_0$, threads sweep up to $4S$ positions in lock-step chunks of 256. Slots pinned to the current step ($g_s = g_{\text{cur}}$) are skipped. Any unpinned slot with $r_s = 0$ is claimed atomically and inserted with \emph{initial counter $r_s \leftarrow 0$} (scan-resistance: one-hit-wonder prefill blocks are evicted first unless re-referenced). Slots with $r_s > 0$ undergo exponential decay:
+  \begin{equation}
+    r_s \leftarrow \left\lfloor \frac{r_s}{2} \right\rfloor \quad (\text{bit-shift } \texttt{r >>= 1}).
+    \label{eq:clock_decay}
+  \end{equation}
+  Because $r_s \le 7$, any non-pinned recurrent hot block survives up to three sweeps ($7 \to 3 \to 1 \to 0$) while worst-case allocation terminates in strictly $\le 4$ passes.
+\end{itemize}
+
+\begin{algorithm}[t]
+\caption{GPU-Native 256-Thread 4-Pass Exp-Decay CLOCK-LFU Resolve (CUDA Graph Safe)}
+\label{alg:clock_lfu}
+\begin{algorithmic}[1]
+\Require Selected block list $\mathcal{B}[0..M-1][0..511]$, VRAM block count $B_{\text{VRAM}}$, cache slots $S$, clock hand $h$, generation $g$
+\State \textbf{if} $\text{tid}=0$ \textbf{then} $g_{\text{cur}} \leftarrow \max(1, g+1)$; $g \leftarrow g_{\text{cur}}$; $\text{raw\_cnt} \leftarrow 0$; $\text{alloc\_cnt} \leftarrow 0$ \textbf{end if}; \textsc{SyncThreads}
+\ForAll{selected blocks $b \in \mathcal{B}$ in parallel across 256 threads}
+  \State $c_b \leftarrow b - B_{\text{VRAM}}$
+  \If{$0 \le c_b < \text{limit\_cb}$}
+    \State $s \leftarrow \text{blk2slot}[c_b]$
+    \If{$s \ge 0$} \Comment{Cache HIT}
+      \State $\text{ref}[s] \leftarrow \min(7, \text{ref}[s] + 1)$; $\text{gen}[s] \leftarrow g_{\text{cur}}$
+    \ElsIf{$s = -1$ \textbf{and} $\textsc{AtomicCAS}(\text{blk2slot}[c_b], -1, -2) = -1$} \Comment{Deduplicated MISS}
+      \State $p \leftarrow \textsc{AtomicAdd}(\text{raw\_cnt}, 1)$; \textbf{if} $p < \text{cap}$ \textbf{then} $\text{raw\_miss}[p] \leftarrow c_b$ \textbf{else} $\text{blk2slot}[c_b] \leftarrow -1$
+    \EndIf
+  \EndIf
+\EndFor
+\State \textsc{SyncThreads}; $N_{\text{miss}} \leftarrow \min(\text{raw\_cnt}, \text{cap})$; \textbf{if} $N_{\text{miss}} = 0$ \textbf{then return}
+\For{$\text{off} = 0, 256, \dots, 4S - 1$} \Comment{$\le 4$ sweeps guaranteed since $\text{ref}[s] \le 7$}
+  \State $s \leftarrow (h + \text{off} + \text{tid}) \bmod S$
+  \If{$\text{gen}[s] \ne g_{\text{cur}}$}
+    \If{$\text{ref}[s] = 0$}
+      \State $k \leftarrow \textsc{AtomicAdd}(\text{alloc\_cnt}, 1)$
+      \If{$k < N_{\text{miss}}$}
+        \State Evict $\text{old} \leftarrow \text{slot2blk}[s]$ ($\text{blk2slot}[\text{old}] \leftarrow -1$); bind $\text{cb} \leftarrow \text{raw\_miss}[k]$ to slot $s$
+        \State $\text{ref}[s] \leftarrow 0$ \Comment{Scan-resistant insertion}; $\text{gen}[s] \leftarrow g_{\text{cur}}$; record $(\text{cb}, s)$ for DMA fetch
+      \EndIf
+    \Else
+      \State $\text{ref}[s] \leftarrow \text{ref}[s] \gg 1$ \Comment{Exponential decay: $7 \to 3 \to 1 \to 0$}
+    \EndIf
+  \EndIf
+  \State \textsc{SyncThreads}; \textbf{if} $\text{alloc\_cnt} \ge N_{\text{miss}}$ \textbf{then break}
+\EndFor
+\State Revert any unallocated claims ($k \ge \text{alloc\_cnt}$) from $-2 \to -1$; advance $h \leftarrow (h + \text{final\_off}) \bmod S$
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{3. VRAM-Resident FP16/INT8 Indexer \& PHOTON Coherency.}
+Keeping \texttt{idx\_pool} ($0.625\,\text{KiB/tok}$ in FP16, or half in symmetric per-block INT8 with FP16 scales under \texttt{-\kern0pt-t2-idx-int8} / \texttt{-\kern0pt-min-vram}) resident in VRAM eliminates PCIe reads during top-512 block scoring via 284-TOPS INT8 Tensor-Core GEMMs (\texttt{CUDA\_R\_8I} $\to$ \texttt{CUDA\_R\_32I}, dequantized on-the-fly inside \texttt{qsa\_indexer\_relu\_\allowbreak sum\_mask\_kernel}). Whenever PHOTON exact 1$\times$ span replay (\texttt{refresh\_compressed\_\allowbreak spans\_exact}) updates coarse blocks in Tier-2 DRAM, \texttt{qsa\_tier2\_\allowbreak invalidate\_spans\_kernel} invalidates any stale cached copies in CLOCK-LFU so refreshed KV blocks are never shadowed.
+
+\subsubsection{Tier 2: Pinned 2\,MiB HugePage Host DRAM Warm Tier}
+Tier~2 consists of two pinned host regions allocated via \texttt{mmap} (\texttt{MAP\_HUGETLB}) and registered with \texttt{cudaHostRegister\allowbreak Mapped}:
+\begin{itemize}
+  \item \textbf{Tier-2 Cold KV Pool ($20\,\text{GiB}$ HugePages):} Seamless overflow past $C_{\text{VRAM}}$ holding $+1,863,680$ cold tokens ($>2.15\text{M}$ total live tokens on one 24\,GiB GPU) with zero-copy GPU virtual addressing.
+  \item \textbf{Multi-Session \texttt{PrefixRingCache} ($16\,\text{GiB}$ HugePages, \texttt{-\kern0pt-prefix-kv-pct 85}):} Content-addressed rolling BLAKE3-128 chain over 2,048-token chunks (618 KV chunks $= 1.26\text{M}$ cached tokens $+$ 39 recurrent state slots), managed by 2Q-LRU~\citep{johnson19942q} with system-prefix pinning ($\le 20\%$ KV / $\le 25\%$ state), leaf supersede, per-chunk 512-bit \texttt{exact\_mask} write-back, and a \texttt{capture\_guard\_epoch\_} anti-self-eviction barrier preventing $>250\text{K}$-token cold prefills from evicting their own earlier chunks. On restore, \texttt{PrefixRingCache} unpacks seamlessly across Tier-1 VRAM and Tier-2 Cold KV while mirroring the trailing two chunks into the 4K VRAM Local-Tail Ring.
+\end{itemize}
+
+\subsubsection{Tier 3: NVMe SSD Persistent Archive}
+When Tier-2 \texttt{PrefixRingCache} slots wrap, two asynchronous writer threads spill evicted chunks to NVMe with bounded backpressure (\texttt{cv\_space\_.wait}, preventing burst-eviction drops) and \texttt{POSIX\_FADV\_DONTNEED} (preventing OS page-cache bloat). Two empirical findings govern Tier-3 storage:
+\begin{enumerate}
+  \item \textbf{Raw INT8 Storage (No CPU Compression):} Measuring Shannon entropy on real Qwen4 INT8 KV chunks yields $H = 7.60\,\text{bits/byte}$: lossless \texttt{zstd} achieves only $1.06\times$ reduction at $\sim 420\,\text{MiB/s}$---over $15\times$ slower than raw NVMe reads. Storing raw $22.50\,\text{MiB}$ chunks enables 4-thread parallel \texttt{pread} restoration at \textbf{3.53--5.68\,GB/s} directly from cold NAND.
+  \item \textbf{Smart Leaf\,+\,16K Checkpoint State Spilling:} While all 2K KV chunks spill, the $61.56\,\text{MiB}$ recurrent imprint is spilled only at conversation leaves (\texttt{!has\_child}) and 16K coarse boundaries, cutting SSD write volume by \textbf{2.73$\times$} ($11.57\,\text{GiB} \to 4.24\,\text{GiB}$ across 5 sessions totaling 288K tokens, or $\sim 15.1\,\text{KiB/tok} \approx 8.9\text{M}$ archived tokens per $128\,\text{GiB}$ NVMe). On graceful shutdown, \texttt{spill\_all\_live\_to\_disk()} flushes active protected leaves for sub-second post-reboot recovery.
+\end{enumerate}
+
+% ------------------------------------------------------------------------------
+\subsection{Axis B: Inherent Zero-Extra-Model PHOTON-LSA Episodic Memory Bank}
+\label{sec:lsa_bank}
+
+Rather than running an external embedding model and vector database, \texttt{LsaMemoryBank} extracts episodic neural indices directly from Qwen4's own QSA indexer during a single prefill pass (optionally accelerated by PHOTON Mode-A compression).
+
+\subsubsection{Position-Invariant NoPE-64 Key Extraction}
+In Qwen4's 128-dim QSA indexer, dimensions $0..63$ carry partial NEOX RoPE (removable via exact inverse rotation when needed, \texttt{lsa\_rope\_utils.hpp}), while dimensions $64..127$ form a \emph{pure position-invariant NoPE subspace}. Empirical layer ablation shows that retrieval layers $L_0..L_5$ ($N_L = 6$, $d = 64$) capture semantic content without late-layer token-prediction specialization. Packing block-major FP16 keys $[N_{\text{blk}}, 6, 64]$ costs strictly:
+\begin{equation}
+  6 \times 64 \times 2\,\text{B} = 768\,\text{B / 4-tok block} = 192\,\text{B/tok} \quad (1.79\,\text{GiB keys} \,/\, 1.89\,\text{GiB L3 per 10M tok}).
+  \label{eq:lsa_footprint}
+\end{equation}
+For query extraction, we run a single forward pass on the query prompt and retain the last $T_{\text{tail}} = 2$ tokens across all 4 indexer heads per layer ($n_q = 4 T_{\text{tail}} = 8$ vectors in $\mathbb{R}^{64}$ per layer).
+
+\subsubsection{Amortized $O(1)$ Global Centering and Hierarchical Ward Trees}
+Raw transformer keys exhibit strong common-mode attention sinks. Each scope maintains an FP64 running sum $\mathbf{S}_l = \sum_{b=1}^{N} \mathbf{k}_{b,l}$ and global mean $\boldsymbol{\mu}_l = \mathbf{S}_l / N$. Centered unit keys $\hat{\mathbf{k}}_{b,l} = (\mathbf{k}_{b,l} - \boldsymbol{\mu}_l)/\|\mathbf{k}_{b,l} - \boldsymbol{\mu}_l\|_2$ are clustered in closed macro-blocks of $M = 256$ QSA blocks ($1{,}024$ tokens):
+\begin{enumerate}
+  \item \textbf{Pre-Pooling:} Every $4$ consecutive blocks form $P = 64$ initial pools.
+  \item \textbf{Bounded Ward Merging~\citep{ward1963hierarchical}:} Pairs $(a,b)$ with $|a|+|b| \le C_{\max}=32$ are agglomeratively merged by minimizing the exact Ward increase in sum-of-squared error:
+  \begin{equation}
+    \Delta\mathrm{SSE}(a, b) = \frac{n_a n_b}{n_a + n_b}\,\|\boldsymbol{\mu}_a - \boldsymbol{\mu}_b\|_2^2,
+    \label{eq:ward_cost}
+  \end{equation}
+  until $M / 16 = 16$ Level-0 buckets remain (the $64\times 64$ cost matrix fits completely inside L1 CPU cache).
+  \item \textbf{Rank-2 Residual Shape Sketch:} Following LSA~\citep{kubicek2026lsa}, for each Level-0 bucket $B$ with unit centroid $\mathbf{c}_B$, we compute residuals $\mathbf{r}_i = \hat{\mathbf{k}}_i - (\hat{\mathbf{k}}_i \cdot \mathbf{c}_B)\mathbf{c}_B$ and extract the top-2 principal residual directions $(\mathbf{v}_{B,1}, \sigma_{B,1})$ and $(\mathbf{v}_{B,2}, \sigma_{B,2})$ via 6-step deflated power iteration ($\sigma_{B,r} = \sqrt{\lambda_r}$).
+  \item \textbf{Level-1 Hierarchy \& Exponential-Doubling Re-Centering:} Every 16 Level-0 buckets are grouped by greedy cosine affinity into 4 Level-1 parent nodes ($G=4$). To prevent early-episode mean-key drift without $O(N^2)$ rebuilds, whenever $N \ge 2 N_{\text{built}}$ (or on explicit \texttt{POST /v1/memory/compact}), closed macro-blocks are re-centered against the updated global mean $\boldsymbol{\mu}_l$, yielding \emph{amortized $O(1)$ per-block indexing cost}.
+\end{enumerate}
+
+\subsubsection{Hierarchical Recall, Hybrid RRF, and Scope-Invariant Prompts}
+During recall (Algorithm~\ref{alg:lsa_recall}), each layer performs beam descent over Level-1 nodes, scores candidate Level-0 buckets with the Rank-2 shape upper-bound spread:
+\begin{equation}
+  S_{\text{bucket}}(\hat{\mathbf{Q}}_l, B) = \sum_{j=1}^{n_q} \mathrm{ReLU}\!\left(\hat{\mathbf{q}}_{l,j} \cdot \mathbf{c}_B + \sqrt{(\sigma_{B,1}\, \hat{\mathbf{q}}_{l,j}\cdot \mathbf{v}_{B,1})^2 + (\sigma_{B,2}\, \hat{\mathbf{q}}_{l,j}\cdot \mathbf{v}_{B,2})^2}\right),
+  \label{eq:shape_score}
+\end{equation}
+and evaluates exact centered ReLU-sum scores strictly on the top-$K_b$ (default 96) candidate buckets plus trailing open blocks:
+\begin{equation}
+  s_{\text{blk}}(b) = \frac{1}{\sqrt{d}\, T_{\text{tail}}} \sum_{l=0}^{N_L - 1} \sum_{j=1}^{n_q} \mathrm{ReLU}\!\left(\mathbf{q}_{l,j} \cdot (\mathbf{k}_{b,l} - \boldsymbol{\mu}_l)\right).
+  \label{eq:exact_relu}
+\end{equation}
+Each episode's neural score $S_{\text{LSA}}(e)$ aggregates the sum of its \textbf{top-4} block scores. In parallel, a per-scope Unicode/UTF-8 (Latin + Cyrillic) inverted index computes Okapi BM25~\citep{robertson2009bm25} ($k_1 = 1.5, b = 0.75$). In \texttt{hybrid} mode, rankings are fused via Reciprocal Rank Fusion~\citep{cormack2009rrf}:
+\begin{equation}
+  S_{\text{RRF}}(e) = \frac{\mathbb{I}[S_{\text{LSA}}(e)>0]}{k_{\text{rrf}} + \mathrm{rank}_{\text{LSA}}(e)} + \frac{\mathbb{I}[S_{\text{BM25}}(e)>0]}{k_{\text{rrf}} + \mathrm{rank}_{\text{BM25}}(e)}, \quad k_{\text{rrf}} = 10.
+  \label{eq:rrf}
+\end{equation}
+
+\paragraph{Scope-Invariant Prompt Discovery.}
+During multi-tenant testing, we observed that embedding raw scope or principal identifiers inside the ingest/query prompt (e.g., \texttt{[Query | user: lme\_bench\_5f327e87\_<qid>]}) injects $+11$ random hexadecimal BPE tokens into a short query prefix, perturbing early GDN recurrent states and collapsing pure-LSA R@5 from 70\% to 30\%. Because tenant isolation is already enforced structurally by disjoint Ward trees, replacing the raw identifier with a fixed canonical header (\texttt{[Episode <ts> | user: default]} and \texttt{[Query | user: default]}) makes neural retrieval strictly invariant to scope length/entropy and cuts recall latency by 26\%--29\% (Section~\ref{sec:exp_lme}).
+
+\begin{algorithm}[t]
+\caption{Per-Scope Hybrid PHOTON-LSA + UTF-8 BM25 Recall}
+\label{alg:lsa_recall}
+\begin{algorithmic}[1]
+\Require Authorized scopes $\mathcal{S}$, query text $q$, extracted tail queries $\mathbf{Q} \in \mathbb{R}^{6 \times n_q \times 64}$, budget $K_b=96$, top-$K$
+\ForAll{scope $s \in \mathcal{S}$ under \texttt{shared\_lock}($s$)}
+  \State Initialize $\text{blk\_scores}[0..N_s-1] \leftarrow 0$
+  \For{$l = 0$ \textbf{to} $5$}
+    \State Unit-normalize $\hat{\mathbf{Q}}_l$; compute global mean $\boldsymbol{\mu}_l = \mathbf{S}_l / N_s$
+    \State \textbf{Level-1 Beam Descent:} Score Level-1 node centroids with $\sum_j \mathrm{ReLU}(\hat{\mathbf{q}}_{l,j}\cdot \mathbf{c}_{\text{node}})$; retain top $\max(K_b/2, 48)$ nodes
+    \State \textbf{Level-0 Shape Scoring:} Score child buckets using Eq.~\eqref{eq:shape_score}; retain top $K_b$ buckets $\to$ candidate blocks $\mathcal{C}_l$ (+ open tail blocks)
+    \State \textbf{Exact ReLU Scoring:} For $b \in \mathcal{C}_l$, accumulate Eq.~\eqref{eq:exact_relu} into $\text{blk\_scores}[b]$
+  \EndFor
+  \State Aggregate $S_{\text{LSA}}(e) \leftarrow$ sum of top-4 $\text{blk\_scores}[b]$ per non-tombstoned episode $e$; record best local block for $\sim$256-tok snippet
+  \State Compute per-scope UTF-8 BM25 score $S_{\text{BM25}}(e)$ ($k_1=1.5, b=0.75$) over non-tombstoned episodes
+  \State Fuse via RRF Eq.~\eqref{eq:rrf} ($k_{\text{rrf}}=10$) in \texttt{hybrid} mode (or direct score in \texttt{lsa}/\texttt{bm25})
+\EndFor
+\State Merge across authorized scopes $\mathcal{S}$ and return top-$K$ hits with snippets and provenance metadata
+\end{algorithmic}
+\end{algorithm}

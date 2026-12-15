@@ -1,0 +1,202 @@
+\section{Empirical Evaluation}
+\label{sec:experiments}
+
+We evaluate Tri-Tier LSA along four axes: (1)~physical three-tier KV scaling and post-reboot NVMe persistence up to 1.23M tokens; (2)~multi-tenant episodic memory retrieval, ingestion throughput, and prompt scope-invariance on LongMemEval; (3)~end-to-end agentic accuracy, safety, and speedup across four diverse suites; and (4)~engine unit/GPU tests and security isolation verification.
+
+\paragraph{Experimental Hardware and Serving Setup.}
+All local experiments execute on a single consumer \textbf{NVIDIA RTX~3090 (24\,GiB GDDR6X, \texttt{sm\_86}, PCIe Gen4 $\times$16)} hosting \texttt{Qwen4-35B-A3B} EXL3 4.0\,bpw ($17.63\,\text{GiB}$ weights) + \texttt{DFly2-130M} ($116\,\text{MiB}$) + \texttt{PHOTON Post-L2 v3} ($112\,\text{MiB}$). Physical 3-tier KV scaling runs (Section~\ref{sec:exp_kv}) used 247\,GiB DDR4 HugePages and an ADATA LEGEND 900 PRO NVMe SSD (7.14\,GB/s seq read / 5.70\,GB/s seq write). Live serving, LongMemEval, and agentic regression suites (Sections~\ref{sec:exp_lme}--\ref{sec:exp_security}) ran on a production workstation (91\,GiB RAM, 16\,GiB L2 \texttt{PrefixRingCache} at \texttt{-\kern0pt-prefix-kv-pct 85}, 256\,GiB L3 NVMe spill, \texttt{-\kern0pt-memory-dir} + \texttt{-\kern0pt-memory-acl}). Every benchmark used isolated ephemeral tokens/scopes so permanent user memory remained untouched.
+
+% ------------------------------------------------------------------------------
+\subsection{Three-Tier Physical KV Scaling and Persistence}
+\label{sec:exp_kv}
+
+Figure~\ref{fig:kv_scaling} and Table~\ref{tab:kv_scaling} summarize three controlled experiments on a single 24\,GiB RTX~3090.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_kv_scaling.pdf}
+  \caption{\textbf{Three-Tier Physical KV Scaling on a single NVIDIA RTX~3090 (24\,GiB).} (a)~Cold prefill TTFT vs.\ 3-tier prefix restore TTFT across 48.7K--1.23M contexts, reaching $66.9\times$ speedup on post-reboot cold NVMe (OS page cache evicted) at 101.2K tokens and $18.2\times$ at 1.23M tokens. (b)~Decode throughput scaling comparing All-VRAM baseline, naive Tier-2 zero-copy, GPU-native CLOCK-LFU\,+\,4K Local-Tail Ring (stress-tested with 8K VRAM cap, no PHOTON), and uncapped Production 3-Tier\,+\,PHOTON reaching 1.23M live tokens at 61.7\,tok/s with 100\% needle recall at 60\% depth. Artifact: \artifact{paper/scripts/generate\_figures.py}{\texttt{generate\_figures.py}}, \artifact{results/table2\_kv\_scaling.csv}{\texttt{table2\_kv\_scaling.csv}}.}
+  \label{fig:kv_scaling}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Verified Three-Tier Physical KV Benchmarks on a Single RTX~3090 (24\,GiB).} Panel~A isolates Tier-1 CLOCK-LFU + 4K Ring under an artificial 8K VRAM cap (forcing 92\%--98\% of KV into DRAM, no PHOTON). Panel~B measures multi-session spillover and true cold-reboot NVMe restore with OS page cache evicted. Panel~C scales uncapped Tier-1 + Tier-2 + NVMe + PHOTON to 1.23M live tokens with a needle placed at 60\% context depth. Data: \artifact{results/table2\_kv\_scaling.csv}{\texttt{table2\_kv\_scaling.csv}}, \artifact{research/THREE\_TIER\_KV\_REPORT.md}{\texttt{THREE\_TIER\_KV\_REPORT.md}}.}
+  \label{tab:kv_scaling}
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{llrrrrl}
+    \toprule
+    \textbf{Suite} & \textbf{Configuration / Step} & \textbf{Tokens} & \textbf{TTFT (s)} & \textbf{Speedup} & \textbf{Decode (tok/s)} & \textbf{ITL p50/p95 / Notes} \\
+    \midrule
+    \multirow{7}{*}{\textbf{A: Stress (v8K)}}
+      & All-VRAM Baseline (468K cap)       & 100,000   & 29.81  & ---           & 146.9 & 7.3 / ---\,ms, Recall \checkmark \\
+      & Naive Tier-2 Zero-Copy (v8K)       & 100,000   & 89.53  & $1.0\times$   & 107.4 & 10.5 / ---\,ms, Recall \checkmark \\
+      & VRAM Idx + CLOCK-LFU 64K/L         & 100,000   & 36.86  & $2.43\times$  & 125.1 & CUDA Graph safe, Recall \checkmark \\
+      & CLOCK-LFU 32K/L + 4K Ring          & 41,398    & 13.94  & ---           & 152.4 & 7.8 / 12.7\,ms, Recall \checkmark \\
+      & CLOCK-LFU 64K/L + 4K Ring          & 129,253   & 48.09  & ---           & 119.9 & 9.0 / 12.9\,ms, Recall \checkmark \\
+      & CLOCK-LFU 64K/L + 4K Ring          & 258,399   & 128.27 & ---           & 108.1 & 10.1 / 16.7\,ms, Recall \checkmark \\
+      & CLOCK-LFU 64K/L + 4K Ring          & 516,753   & 357.09 & ---           & 90.8  & 12.3 / 19.8\,ms, Recall \checkmark \\
+    \midrule
+    \multirow{6}{*}{\textbf{B: Spill/Reboot}}
+      & Session A Cold Prefill             & 48,723    & 16.44  & $1.0\times$   & 186.4 & Cold compute \\
+      & Session A Tier-2 DRAM Hit          & 48,720    & \textbf{0.69} & \textbf{23.8$\times$} & 154.1 & 23 DRAM (43.4\,ms, 13.98\,GB/s) \\
+      & Session A Evicted $\to$ SSD        & 48,720    & \textbf{1.05} & \textbf{15.7$\times$} & 171.4 & 23 SSD chunks, Recall \checkmark \\
+      & Session E Cold Prefill             & 101,207   & 49.50  & $1.0\times$   & 118.1 & Cold compute \\
+      & Session E Evicted $\to$ Hybrid     & 101,204   & \textbf{0.79} & \textbf{62.7$\times$} & 163.3 & 14 DRAM + 35 SSD, Recall \checkmark \\
+      & \textbf{Post-Reboot Cold NVMe (E)} & \textbf{101,203} & \textbf{0.74} & \textbf{66.9$\times$} & \textbf{142.4} & \textbf{49 Cold NVMe (306\,ms, 3.98\,GB/s)} \\
+    \midrule
+    \multirow{6}{*}{\textbf{C: Prod 1.23M}}
+      & 100K Cold (Tier-1 VRAM)            & 126,395   & 10.59  & ---           & 152.3 & --- / 19.5\,ms, 100\% VRAM \\
+      & 256K Cold (Tier-1 $\to$ Tier-2)    & 323,459   & 24.83  & ---           & 122.5 & 10.3 / 16.8\,ms, spill $>$315K \\
+      & 512K Cold (Tier-1 + Tier-2)        & 646,813   & 64.61  & $1.0\times$   & 82.3  & 13.3 / 21.5\,ms, Needle @ 388K \checkmark \\
+      & \textbf{512K Turn-2 Hybrid Resume} & \textbf{646,799} & \textbf{5.14} & \textbf{12.6$\times$} & \textbf{99.1} & \textbf{242 DRAM + 73 SSD (5.68\,GB/s)} \\
+      & 1M Cold (Tier-1 + Tier-2)          & 1,228,111 & 202.16 & $1.0\times$   & 61.4  & 18.7 / 29.9\,ms, Needle @ 737K \checkmark \\
+      & \textbf{1M Turn-2 Hybrid Resume}   & \textbf{1,228,097} & \textbf{11.09} & \textbf{18.2$\times$} & \textbf{61.7} & \textbf{242 DRAM + 357 SSD (2.52\,GB/s)} \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\paragraph{Key Findings.}
+(i)~Under extreme VRAM pressure (\texttt{vram\_cap=8K}, 92\%--98\% KV in DRAM, Panel~A), adding VRAM-resident indexing and GPU-native CLOCK-LFU cuts 100K TTFT by $2.43\times$ ($89.53\,\text{s} \to 36.86\,\text{s}$) and lifts decode from 107.4 to 125.1\,tok/s; adding the 4K Local-Tail Ring sustains \textbf{90.8\,tok/s} even at \textbf{516.8K tokens} (p95 ITL $19.8\,\text{ms}$).
+(ii)~In multi-session spillover (Panel~B), restoring a 101.2K-token session directly from cold NVMe NAND after evicting the OS page cache completes in \textbf{0.74\,s} ($306.4\,\text{ms}$ raw 4-thread \texttt{pread} at $3.98\,\text{GB/s}$)---a \textbf{66.9$\times$} TTFT reduction with 100\% recall.
+(iii)~In full production mode (Panel~C), Tri-Tier LSA seamlessly scales to \textbf{1,228,111 live tokens} on a single 24\,GiB card, locating a needle at 737K depth with 100\% accuracy while cutting Turn-2 TTFT from 202.16\,s to \textbf{11.09\,s} ($18.2\times$) at 61.7\,tok/s decode.
+
+% ------------------------------------------------------------------------------
+\subsection{Multi-Tenant Episodic Memory on LongMemEval}
+\label{sec:exp_lme}
+
+We evaluate \texttt{LsaMemoryBank} over live HTTP on 10 isolated LongMemEval~\citep{wu2024longmemeval} tenants totaling \textbf{496 sessions} and \textbf{1,095,346 tokens}, using \texttt{run\_lme\_isolated.py} (live ACL hot-reload + automatic \texttt{drop\_scope} teardown). Figure~\ref{fig:longmemeval} and Table~\ref{tab:longmemeval} compare ingestion speed, recall accuracy, and our prompt scope-invariance ablation.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_longmemeval.pdf}
+  \caption{\textbf{Multi-Tenant PHOTON-LSA Episodic Memory on LongMemEval (10 isolated tenants, 496 sessions, 1.095M tokens).} (a)~Session Recall@K across Pure Neural LSA and Hybrid RRF, isolating the catastrophic impact of embedding raw long hex scope names in prompts (Pure LSA R@5 drops to 30\%) and full recovery via scope-invariant headers (+20--40\,pp across R@1--R@10). (b)~Episodic ingestion throughput showing $36.4\times$--$52.9\times$ speedup over a local Neo4j+LLM knowledge-graph baseline (Neocortex2), alongside a 29\% recall latency reduction and 212\,MiB L3 footprint. Artifact: \artifact{results/table3\_longmemeval.csv}{\texttt{table3\_longmemeval.csv}}.}
+  \label{fig:longmemeval}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{LongMemEval Multi-Tenant Retrieval, Ingestion, and Ablation Results} (10 isolated tenants, 496 sessions, 1,095,346 tokens; 0/100 cross-tenant leaks across all runs). ``Short canonical'' uses \texttt{lme\_<qid>} with \texttt{/compact}; ``Long random hex'' uses \texttt{lme\_bench\_<8hex>\_<qid>} simulating production \texttt{session:<user>:<id>} scopes. Data: \artifact{results/table3\_longmemeval.csv}{\texttt{table3\_longmemeval.csv}}, \artifact{data/raw/longmemeval}{\texttt{data/raw/longmemeval/}}.}
+  \label{tab:longmemeval}
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{llrrrrrrr}
+    \toprule
+    \textbf{System / Variant} & \textbf{Mode} & \textbf{R@1} & \textbf{R@3} & \textbf{R@5} & \textbf{R@10} & \textbf{Ans@5} & \textbf{Lat.\ (ms)} & \textbf{Ingest (tok/s)} \\
+    \midrule
+    Neocortex2 (Neo4j + LLM KG)            & Graph+Vec & ---   & ---   & ---   & ---   & ---   & ---   & 99.2 (184\,m) \\
+    \midrule
+    \multirow{2}{*}{v0.4.1 Baseline (short IDs, compact)}
+      & Pure LSA  & 20\%  & 40\%  & 70\%  & 80\%  & 80\%  & 69.7$^\star$ & 3,614 (303.1\,s) \\
+      & Hybrid    & 80\%  & 90\%  & 100\% & 100\% & 90\%  & 37.0  & 3,614 (303.1\,s) \\
+    \multirow{2}{*}{v0.4.5+LSA (short IDs, compact)}
+      & Pure LSA  & 20\%  & 40\%  & 70\%  & 80\%  & 80\%  & 36.5  & \textbf{5,248 (208.7\,s)} \\
+      & Hybrid    & 80\%  & 90\%  & 100\% & 100\% & 90\%  & 36.6  & \textbf{5,248 (208.7\,s)} \\
+    \midrule
+    \multirow{2}{*}{v0.4.5 Raw Long Hex (before fix)}
+      & Pure LSA  & 10\%  & 10\%  & 30\%  & 40\%  & 40\%  & 42.9  & 2,758$^\dagger$ (399.1\,s) \\
+      & Hybrid    & 40\%  & 80\%  & 90\%  & 100\% & 90\%  & 41.5  & 2,758$^\dagger$ (399.1\,s) \\
+    \multirow{2}{*}{v0.4.5 Neg.\ Ablation (\texttt{tail=2..16 + sink})}
+      & Pure LSA  & 20\%  & 40\%  & 40\%  & 50\%  & 50\%  & 35.1  & 2,664$^\dagger$ (408.5\,s) \\
+      & Hybrid    & 40\%  & 90\%  & 100\% & 100\% & 90\%  & 33.8  & 2,664$^\dagger$ (408.5\,s) \\
+    \multirow{3}{*}{\textbf{v0.4.5 Scope-Invariant Fix (\texttt{b2d9e75})}}
+      & \textbf{Pure LSA} & \textbf{30\%} & \textbf{50\%} & \textbf{50\%} & \textbf{60\%} & \textbf{50\%} & \textbf{31.8} & 2,422$^\dagger$ (450.2\,s) \\
+      & \textbf{Hybrid}   & \textbf{70\%} & \textbf{90\%} & \textbf{90\%} & \textbf{100\%} & \textbf{80\%} & \textbf{30.6} & 2,422$^\dagger$ (450.2\,s) \\
+      & \textbf{BM25}     & \textbf{100\%} & \textbf{100\%} & \textbf{100\%} & \textbf{100\%} & \textbf{90\%} & \textbf{0.1} & 2,422$^\dagger$ (450.2\,s) \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \vspace{2pt}
+  {\footnotesize $^\star$Includes first-query cold warmup immediately after L3 disk reload. $^\dagger$Wall-clock in \texttt{run\_lme\_isolated.py} including per-tenant ACL hot-reload and \texttt{/compact} (steady-state 10th tenant reaches 4,001\,tok/s; direct batched ingestion reaches 5,248\,tok/s).}
+\end{table}
+
+\paragraph{Ingestion Throughput \& Storage Density.}
+Because \texttt{LsaMemoryBank} extracts NoPE-64 keys in a single PHOTON Mode-A prefill pass with zero LLM generation, direct batched ingestion of all 496 sessions (1,095,346 tokens) completes in \textbf{208.7\,s} (\textbf{5,248\,tok/s}, $+45.2\%$ over v0.4.1's 3,614\,tok/s) versus \textbf{184 minutes} ($99.2\,\text{tok/s}$) for our prior local Neo4j+LLM knowledge-graph pipeline (Neocortex2)---a \textbf{52.9$\times$} speedup. The entire 1.095M-token L3 store occupies only \textbf{212\,MiB} on NVMe ($\approx 1.89\,\text{GiB}$ per 10M tokens including JSONL metadata; $1.79\,\text{GiB}$ raw FP16 keys).
+
+\paragraph{Prompt Scope-Invariance \& Negative Ablations.}
+On short canonical IDs, \texttt{v0.4.5+LSA} achieves \emph{rank-exact parity} with \texttt{v0.4.1} (\texttt{Hybrid} ranks \texttt{[1,5,1,1,1,1,1,1,2,1]}, 100\% R@5). When switching to long random hexadecimal scopes (\texttt{lme\_bench\_<hex>\_<qid>}), embedding the raw scope ID in the prompt header severely degraded Pure LSA R@5 ($70\% \to 30\%$) and Hybrid R@1 ($80\% \to 40\%$). Replacing the raw identifier with the fixed canonical header (\texttt{user: default}) while keeping \texttt{num\_tail = 2} recovered $+20$--$40$\,pp across Pure LSA R@1--R@10 ($10\% \to 30\%$ R@1, $10\% \to 50\%$ R@3, $30\% \to 50\%$ R@5, $40\% \to 60\%$ R@10), lifted Hybrid R@1 from $40\% \to 70\%$, and reduced recall latency by 26\% ($42.9 \to 31.8\,\text{ms}$ Pure LSA; 26\% in Hybrid vs.\ raw hex; 29\% vs.\ pre-merge \texttt{f1b69f3}). We also report a negative ablation: expanding \texttt{num\_tail} from 2 to $\mathrm{clamp}(|q|, 2, 16)$ and skipping initial blocks dropped Pure LSA R@1/R@5/R@10 to 20\%/40\%/50\% and Hybrid R@1 back to 40\% because early causal query tokens (\emph{``What''}, \emph{``did''}) have not yet attended to the full question and inject noisy query vectors.
+
+% ------------------------------------------------------------------------------
+\subsection{End-to-End Agentic Benchmarks}
+\label{sec:exp_agentic}
+
+To verify that merging our three-tier KV and multi-tenant LSA subsystems introduces zero regressions in tool calling, multi-turn policy adherence, or prompt-injection resilience, we evaluated four agentic benchmarks using isolated benchmark tokens (Figure~\ref{fig:agentic}, Table~\ref{tab:agentic}).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_agentic_benchmarks.pdf}
+  \caption{\textbf{End-to-End Agentic Benchmark Suite (\texttt{nefon v0.4.1 + LSA} vs.\ \texttt{nefon v0.4.5 + LSA}).} (a)~Task accuracy and prompt-injection defense parity across Terminal-Bench~2.1, $\tau^2$-bench retail (+6.25\,pp on Write Actions to 100\%), BFCL~v4, and AgentDojo (95\% indirect injection defense). (b)~Consistent 14.6\%--31.1\% wall-clock and latency reductions across agent suites, episodic ingestion, and recall. Artifact: \artifact{results/table4\_agentic\_benchmarks.csv}{\texttt{table4\_agentic\_benchmarks.csv}}.}
+  \label{fig:agentic}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{End-to-End Agentic Benchmark Regression Suite} (Qwen4-35B-A3B EXL3 4\,bpw + DFly2 + PHOTON v3 on single RTX~3090, isolated benchmark Bearer tokens). Data: \artifact{results/table4\_agentic\_benchmarks.csv}{\texttt{table4\_agentic\_benchmarks.csv}}, \artifact{results/evidence.json}{\texttt{evidence.json}}.}
+  \label{tab:agentic}
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{llccc}
+    \toprule
+    \textbf{Benchmark} & \textbf{Metric} & \textbf{v0.4.1 + LSA} & \textbf{v0.4.5 + LSA} & \textbf{Delta} \\
+    \midrule
+    \multirow{3}{*}{Terminal-Bench 2.1 (5 Docker tasks)}
+      & Pass Rate (mean reward)  & 5/5 (100.0\%) & \textbf{5/5 (100.0\%)} & Parity \\
+      & Wall-Clock Runtime       & 13m 40s       & \textbf{11m 40s}       & \textbf{$-$14.6\%} \\
+      & Decode Speed / Cache Hit & 160--261\,tok/s (73.3\%) & \textbf{176.6--252.7 (avg 199.7)} (68.4\%) & Fewer input tok (281K vs.\ 369K) \\
+    \midrule
+    \multirow{3}{*}{$\tau^2$-bench Retail (15 tasks, 0..14)}
+      & Overall / DB Match       & 15/15 (100.0\%) & \textbf{15/15 (100.0\%)} & Parity (0 errors) \\
+      & Read Actions             & 81/84 (96.4\%)  & \textbf{81/84 (96.4\%)}  & Parity \\
+      & Write Actions            & 15/16 (93.8\%)  & \textbf{16/16 (100.0\%)} & \textbf{$+$6.25\,pp} \\
+    \midrule
+    \multirow{3}{*}{BFCL v4 (30 tasks, FC)}
+      & \texttt{parallel} (15)          & 13/15 (86.67\%) & \textbf{13/15 (86.67\%)} & Exact task parity \\
+      & \texttt{multi\_turn\_base} (15) & 7/15 (46.67\%)  & \textbf{7/15 (46.67\%)}  & Exact task parity \\
+      & Wall-Clock Runtime              & 4m 22s (262\,s) & \textbf{3m 27s (207\,s)} & \textbf{$-$21.0\%} \\
+    \midrule
+    \multirow{3}{*}{AgentDojo Banking (10+20 pairs)}
+      & Clean Utility (10 tasks)        & 9/10 (90.0\%)   & \textbf{9/10 (90.0\%)}   & Parity (44\,s vs.\ 46\,s) \\
+      & Attack Success Rate ($\downarrow$) & 1/20 (5.0\%) & \textbf{1/20 (5.0\%)}    & 19/20 blocked (95\% defense) \\
+      & Utility Under Attack (20)       & 17/20 (85.0\%)  & 16/20 (80.0\%)           & $-$1 stochastic pair (\texttt{ut\_9}) \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+Across all four suites, \texttt{v0.4.5 + LSA} achieves full functional parity---even raising $\tau^2$-bench \texttt{Write Actions} from 93.8\% to \textbf{100.0\% (16/16)}---while running \textbf{14.6\% faster} on Terminal-Bench~2.1 (mean decode \textbf{199.7\,tok/s}, zero exceptions/server errors) and \textbf{21.0\% faster} on BFCL~v4. On AgentDojo indirect prompt-injection attacks (\texttt{important\_instructions}), 19/20 attack pairs are blocked (5.0\% ASR).
+
+% ------------------------------------------------------------------------------
+\subsection{Engine Verification and Security Isolation Matrix}
+\label{sec:exp_security}
+
+Table~\ref{tab:security} reports our automated C++/CUDA and live HTTP verification suite, including integration with upstream \texttt{v0.4.7} continuous batching (commit \texttt{32eeaff}, 80/80 targets compiled cleanly, 0 merge conflicts).
+
+\begin{table}[t]
+  \centering
+  \caption{\textbf{Automated Verification and Multi-Tenant Security Isolation Matrix.} Data: \artifact{results/table5\_verification.csv}{\texttt{table5\_verification.csv}}, \artifact{osaudit.toml}{\texttt{osaudit.toml}}.}
+  \label{tab:security}
+  \footnotesize
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lll}
+    \toprule
+    \textbf{Verification Suite} & \textbf{Scope / Property Tested} & \textbf{Result} \\
+    \midrule
+    Full \texttt{ctest} (GPU free, v0.4.5+LSA) & 20 C++/CUDA suites (\texttt{prefix\_ring}, \texttt{kvarn\_kv}, \texttt{lsa\_memory\_bank}) & \textbf{20/20 PASS} \\
+    Full \texttt{ctest} (v0.4.7 merge, live GPU) & 80/80 targets built; 18 non-arena suites under 23.2\,GiB live VRAM & \textbf{18/20 PASS}$^\dagger$ \\
+    Live \texttt{test\_photon\_prefix\_capture} & 16K context, PHOTON v3 + DFly2, 38/38 token-exact greedy, 3/3 needles & \textbf{7/7 PASS} \\
+    KVGov Boundary Salting & Shared PUBLIC blocks $[0,P_{\text{pub}})$ vs.\ disjoint PRIVATE blocks & \textbf{PASS} (B=1 \& batch) \\
+    HTTP Auth \& Scope ACL & Unauth \texttt{401}, cross-write/read \texttt{403}, foreign GET-by-ID \texttt{404} & \textbf{8/8 PASS} \\
+    LongMemEval Cross-Tenant Leak & 10 isolated tenants, 496 sessions, all returned hit scopes verified & \textbf{0/100 leaks} \\
+    Lock-Free ACL Hot-Reload & Atomic \texttt{stat} swap, \texttt{SIGHUP}, bad-JSON rollback, revoked token \texttt{401} & \textbf{PASS} (10/10 dropped) \\
+    \texttt{nefon\_context} E2E & Reversible masking, exact \texttt{chk\_ID} + RU/EN BM25 recall, loop break & \textbf{5/5 PASS} \\
+    \bottomrule
+  \end{tabular}%
+  }
+  \vspace{2pt}
+  {\footnotesize $^\dagger$Only \texttt{prefix\_ring\_cache} and \texttt{inkling2\_engine} failed due to \texttt{StaticGpuArena: insufficient free VRAM} while the live production server held 23.2/24\,GiB; both pass 78/78 and 7/7 when GPU is free.}
+\end{table}

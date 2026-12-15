@@ -1,0 +1,70 @@
+\FloatBarrier
+\section{Related Work}
+\label{sec:related}
+
+Table~\ref{tab:related} positions Tri-Tier LSA across the three converging literatures of 2023--2026: multi-tier KV serving systems, latent sparse attention, and long-term agent memory frameworks.
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Comparison of Tri-Tier LSA against Representative Systems across KV Tiering, Sparse Indexing, and Agent Memory.} Symbols: \checkmark~native support, $\circ$~partial/external, ---~absent.}
+  \label{tab:related}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lccccccc}
+    \toprule
+    \textbf{System} & \textbf{3-Tier KV} & \textbf{CUDA-Graph} & \textbf{Zero-Extra} & \textbf{Episodic} & \textbf{KVGov /} & \textbf{Consumer} & \textbf{Agent Ctx} \\
+     & \textbf{(V/D/SSD)} & \textbf{GPU Evict} & \textbf{Embedder} & \textbf{Retrieval} & \textbf{Multi-Tenant} & \textbf{24\,GiB GPU} & \textbf{Engine} \\
+    \midrule
+    vLLM / PagedAttention~\citep{kwon2023vllm}    & ---        & ---        & ---        & ---        & ---        & \checkmark & --- \\
+    Mooncake~\citep{qin2024mooncake}              & \checkmark & ---        & ---        & ---        & $\circ$    & --- (cluster) & --- \\
+    LMCache~\citep{liu2025lmcache,he2026lmcachessd} & \checkmark & ---      & ---        & ---        & $\circ$    & \checkmark & --- \\
+    Tutti~\citep{qiu2026tutti}                    & \checkmark & \checkmark & ---        & ---        & ---        & --- (GDS)  & --- \\
+    KVDrive~\citep{lin2026kvdrive}                & \checkmark & ---        & ---        & ---        & ---        & $\circ$    & --- \\
+    FlatCake~\citep{huang2026flatcake}            & \checkmark & ---        & ---        & ---        & ---        & --- (GDS)  & --- \\
+    TripleKV~\citep{jaiswal2026triplekv}          & \checkmark & ---        & ---        & ---        & ---        & $\circ$    & $\circ$ \\
+    LoomKV~\citep{zhu2026loomkv}                  & \checkmark & ---        & ---        & ---        & ---        & \checkmark & --- \\
+    \midrule
+    LSA~\citep{kubicek2026lsa}                    & ---        & ---        & \checkmark & --- (attn) & ---        & --- (H200) & --- \\
+    Coarse Sem.\ Blks~\citep{kobayashi2026coarse} & ---        & ---        & \checkmark & --- (attn) & ---        & --- (H200) & --- \\
+    \midrule
+    MemGPT~\citep{packer2023memgpt}               & ---        & ---        & ---        & \checkmark & ---        & \checkmark & \checkmark \\
+    Zep / Graphiti~\citep{rasmussen2025zep}       & ---        & ---        & ---        & \checkmark & $\circ$    & \checkmark & $\circ$ \\
+    Mem0~\citep{chhikara2025mem0}                 & ---        & ---        & ---        & \checkmark & $\circ$    & \checkmark & $\circ$ \\
+    MemX~\citep{sun2026memx}                      & ---        & ---        & ---        & \checkmark & ---        & \checkmark & --- \\
+    Cognis~\citep{daftari2026cognis}              & ---        & ---        & ---        & \checkmark & $\circ$    & \checkmark & --- \\
+    LinkedIn HLTM~\citep{xu2026hltm}              & ---        & ---        & ---        & \checkmark & \checkmark & ---        & $\circ$ \\
+    Agent Zero Memory~\citep{wu2026agentzero}     & ---        & ---        & ---        & \checkmark & $\circ$    & --- (3-LLM) & \checkmark \\
+    \midrule
+    \textbf{Tri-Tier LSA (Ours)} & \textbf{\checkmark} & \textbf{\checkmark} & \textbf{\checkmark} & \textbf{\checkmark} & \textbf{\checkmark} & \textbf{\checkmark} & \textbf{\checkmark} \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\paragraph{Multi-Tier KV-Cache Serving.}
+Following PagedAttention~\citep{kwon2023vllm}, disaggregated and tiered KV systems such as Mooncake~\citep{qin2024mooncake} and LMCache~\citep{liu2025lmcache,he2026lmcachessd} extend prefix reuse to DRAM and NVMe. Recent 2026 works push SSD offloading further: \textbf{Tutti}~\citep{qiu2026tutti} introduces GPU-centric \texttt{io\_uring} object I/O; \textbf{KVDrive}~\citep{lin2026kvdrive} overlaps I/O and compute across GPU/DRAM/SSD; \textbf{FlatCake}~\citep{huang2026flatcake} replaces tiered staging with a flat peer 64-bit address space streamed via GPUDirect Storage (GDS); \textbf{TripleKV}~\citep{jaiswal2026triplekv} predicts tool-call durations to prefetch agent KV blocks from SSD into DRAM; and \textbf{LoomKV}~\citep{zhu2026loomkv} applies lossless 3-bit exponent coding to BF16/FP8 KV tiers (complementary to our observation that already-quantized INT8 KV has $H=7.60\,\text{bits/byte}$). Unlike all of the above, Tri-Tier LSA requires no GDS or multi-GPU cluster, embeds a 4-pass scan-resistant CLOCK-LFU resolver directly inside Static CUDA Graphs alongside a 4K VRAM Local-Tail Ring for hybrid GDN+QSA models, and unifies KV tiering with multi-tenant episodic indexing.
+
+\paragraph{Latent Sparse Attention and Training-Free Key Clustering.}
+\textbf{LSA}~\citep{kubicek2026lsa} introduced hierarchical Ward clustering and variance shape sketches in latent key space to achieve subquadratic attention up to 10M tokens on H200 GPUs, while \textbf{Coarse Semantic Blocks}~\citep{kobayashi2026coarse} demonstrated training-free semantic block clustering on Qwen3.5-35B-A3B. Tri-Tier LSA is, to our knowledge, the first system to repurpose LSA's Ward Tree\,+\,Rank-2 Shape machinery over a model's native NoPE QSA subspace into a \emph{persistent, multi-tenant, hybrid-RRF episodic memory bank} with amortized $O(1)$ re-centering and scope-invariant prompting.
+
+\paragraph{Agent Long-Term Memory and Multi-Tenant Security.}
+External memory frameworks---MemGPT~\citep{packer2023memgpt}, Zep/Graphiti~\citep{rasmussen2025zep}, Mem0~\citep{chhikara2025mem0}, MemX~\citep{sun2026memx}, Cognis~\citep{daftari2026cognis}, LinkedIn HLTM~\citep{xu2026hltm}, and Agent Zero Memory~\citep{wu2026agentzero}---achieve strong long-term recall (up to 95.6\% on LongMemEval via three concurrent agentic search loops and knowledge graphs in Agent Zero Memory), but rely on external embedders, databases, and expensive LLM extraction passes. On the security axis, \textbf{KVGov}~\citep{addagada2026kvgov} formalized boundary-salted prefix hashing against timing side channels (evaluated primarily in calibrated simulation). Tri-Tier LSA ships a production C++20 implementation of KVGov BLAKE3-128 boundary salting integrated into both single-stream and continuous-batching serving alongside HLTM-style physically isolated per-scope trees.
+
+% ------------------------------------------------------------------------------
+\section{Discussion, Limitations, and Future Work}
+\label{sec:limitations}
+
+We highlight four concrete limitations and corresponding research directions:
+\begin{enumerate}
+  \item \textbf{LongMemEval Sample Size:} Our live GPU LongMemEval runs evaluated 10 isolated tenants (496 sessions, 1.095M tokens) to keep multi-ablation turnaround fast while preserving strict per-tenant isolation; evaluating the full 500-question LongMemEval-S benchmark~\citep{wu2024longmemeval} (with end-to-end LLM answer-generation judging) is straightforward with \texttt{run\_lme\_isolated.py} and is our immediate next experimental step.
+  \item \textbf{Equal-Weight RRF Edge Case:} Under scope-invariant headers (\texttt{b2d9e75}), 1 of 10 LongMemEval instances ranked \#6 in Hybrid RRF (R@5 $= 90\%$) despite ranking \#1 in BM25, because equal 1:1 RRF weights allowed candidates with mid-tier scores in both lists to outrank a BM25-\#1 episode missed outside \texttt{top\_buckets=96}. Increasing \texttt{top\_buckets} to 128 or tuning asymmetric RRF weights (e.g., $0.6\,\text{BM25} + 0.4\,\text{LSA}$) directly addresses this boundary case.
+  \item \textbf{Text-Level Recall vs.\ Phase-2 Virtual-RoPE KV Injection:} Currently, \texttt{LsaMemoryBank} returns compact $\sim 256$-token text snippets for prompt injection. Because \texttt{lsa\_rope\_utils.hpp} already implements exact inverse/forward NEOX partial RoPE rotation, Phase~2 can bypass text re-prefill altogether by injecting retrieved KV blocks directly into active QSA pages at virtual positions.
+  \item \textbf{Hardware Portability:} While our \texttt{v0.4.7} merge preserves full AMD HIP/WMMA FP16 code paths alongside CUDA, our 1.23M-token and INT8 Tier-2 indexer measurements were collected on NVIDIA \texttt{sm\_86}; evaluating INT8 Tier-2 indexing on AMD RDNA3/3.5 and multi-GPU sharded setups remains future work.
+\end{enumerate}
+
+% ------------------------------------------------------------------------------
+\section{Conclusion}
+\label{sec:conclusion}
+
+We introduced \textbf{Tri-Tier LSA}, demonstrating through an end-to-end C++20/CUDA serving and ContextEngine plugin software architecture that a single 24\,GiB consumer GPU can simultaneously sustain \textbf{1.23M-token live KV contexts} (with 0.74\,s post-reboot cold NVMe restoration and CUDA-Graph-native CLOCK-LFU eviction) and a \textbf{zero-extra-model, multi-tenant episodic memory subsystem} (5,248\,tok/s ingestion, 30.6\,ms hybrid recall, 212\,MiB per 1.095M tokens, 0\% cross-tenant leakage). By unifying hardware KV tiering, inherent QSA/LSA latent indexing, KVGov cryptographic boundary salting, and prefix-cache-aware CLI/DevOps context engineering inside one mechanically audited open-science codebase (\artifact{osaudit.toml}{\texttt{osaudit.toml}}), Tri-Tier LSA eliminates the architectural divide between local inference engines and lifelong software-agent memory.
