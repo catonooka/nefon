@@ -1,0 +1,30 @@
+====================================================================================
+ISOLATED LONGMEMEVAL BENCHMARK (limit=10, use_photon=True, run_id=5f327e87)
+  Pre-run permanent principals : 5 (ACL gen=1)
+  Pre-run memory directories   : ['private__yura', 'session__yura__20261203_082148_dbb2d25d']
+====================================================================================
+  [ok] Hot-reloaded ACL live: principals 5 -> 15 (gen=3)
+  [ok] Isolation preflight: 401 unauth + 403 cross-tenant write/read/drop verified (0 real scopes touched)
+  [ 1/10] Ingested e47becba -> private:lme_bench_5f327e87_e47becba: 53 sessions, 109,284 tok in  62.8s ( 1740 tok/s, buckets=1696)
+  [ 2/10] Ingested 118b2229 -> private:lme_bench_5f327e87_118b2229: 45 sessions, 108,300 tok in  47.9s ( 2261 tok/s, buckets=1680)
+  [ 3/10] Ingested 51a45a95 -> private:lme_bench_5f327e87_51a45a95: 50 sessions, 110,458 tok in  53.8s ( 2054 tok/s, buckets=1712)
+  [ 4/10] Ingested 58bf7951 -> private:lme_bench_5f327e87_58bf7951: 57 sessions, 111,106 tok in  50.4s ( 2203 tok/s, buckets=1728)
+  [ 5/10] Ingested 1e043500 -> private:lme_bench_5f327e87_1e043500: 50 sessions, 110,435 tok in  41.1s ( 2687 tok/s, buckets=1712)
+  [ 6/10] Ingested c5e8278d -> private:lme_bench_5f327e87_c5e8278d: 44 sessions, 111,276 tok in  33.3s ( 3346 tok/s, buckets=1728)
+  [ 7/10] Ingested 6ade9755 -> private:lme_bench_5f327e87_6ade9755: 51 sessions, 109,256 tok in  30.3s ( 3607 tok/s, buckets=1696)
+  [ 8/10] Ingested 6f9b354f -> private:lme_bench_5f327e87_6f9b354f: 50 sessions, 112,541 tok in  28.6s ( 3932 tok/s, buckets=1744)
+  [ 9/10] Ingested 58ef2f1c -> private:lme_bench_5f327e87_58ef2f1c: 50 sessions, 108,685 tok in  26.0s ( 4178 tok/s, buckets=1696)
+  [10/10] Ingested f8c5f88b -> private:lme_bench_5f327e87_f8c5f88b: 46 sessions, 109,461 tok in  24.9s ( 4404 tok/s, buckets=1696)
+
+  Total Ingest: 496 sessions, 1,100,802 tokens in 399.1s (0.80s/session, 2758 tok/s)
+
+  MODE=lsa    | R@1= 1/10 ( 10.0%) | R@3= 1/10 ( 10.0%) | R@5= 3/10 ( 30.0%) | R@10= 4/10 ( 40.0%) | AnsInTop5= 4/10 ( 40.0%) | avg= 42.9ms | ranks=[99, 99, 5, 99, 99, 1, 5, 99, 6, 99]
+  MODE=bm25   | R@1=10/10 (100.0%) | R@3=10/10 (100.0%) | R@5=10/10 (100.0%) | R@10=10/10 (100.0%) | AnsInTop5= 9/10 ( 90.0%) | avg=  0.1ms | ranks=[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+  MODE=hybrid | R@1= 4/10 ( 40.0%) | R@3= 8/10 ( 80.0%) | R@5= 9/10 ( 90.0%) | R@10=10/10 (100.0%) | AnsInTop5= 9/10 ( 90.0%) | avg= 41.5ms | ranks=[1, 6, 1, 4, 3, 1, 2, 2, 1, 2]
+
+--- Cleanup & Teardown ---
+  [ok] Dropped ephemeral scopes : 10/10 (RAM + L3 disk wiped)
+  [ok] Restored original ACL    : principals=5 (gen=4), revoked_bench_token_http=401
+  [ok] Post-run memory dirs     : ['private__yura', 'session__yura__20261203_082148_dbb2d25d']
+
+ALL ISOLATED LONGMEMEVAL TESTS & HOT-RELOAD CLEANUP PASSED!

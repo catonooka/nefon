@@ -1,0 +1,270 @@
+schema = "https://github.com/ASSERT-KTH/assert-research-agent/blob/main/schemas/audit-v1.json"
+
+[paper]
+tex = ["paper/main.tex", "paper/sections/*.tex"]
+
+[results]
+files = ["results/evidence.json"]
+instruments = ["scripts/extract_evidence.py"]
+
+# ==============================================================================
+# 1. Mechanically Verified Derived Quantities (percentages, speedups, deltas)
+# ==============================================================================
+
+[[numbers.derive]]
+value = "14.6%"
+expr = "(evidence.tb21.v041.wall_clock_s - evidence.tb21.v045.wall_clock_s) / evidence.tb21.v041.wall_clock_s"
+
+[[numbers.derive]]
+value = "21.0%"
+expr = "(evidence.meta.bfcl_timings.v041_s - evidence.meta.bfcl_timings.v045_s) / evidence.meta.bfcl_timings.v041_s"
+
+[[numbers.derive]]
+value = "31.1%"
+expr = "(evidence.lme.v041_short_compact.ingest_s - evidence.lme.v045_short_compact.ingest.seconds) / evidence.lme.v041_short_compact.ingest_s"
+
+[[numbers.derive]]
+value = "45.2%"
+expr = "(evidence.lme.v045_short_compact.ingest.tok_per_s - evidence.lme.v041_short_compact.ingest_tok_per_s) / evidence.lme.v041_short_compact.ingest_tok_per_s"
+
+[[numbers.derive]]
+value = "52.9"
+expr = "evidence.lme.v045_short_compact.ingest.tok_per_s / evidence.lme.neocortex2.ingest_tok_per_s"
+
+[[numbers.derive]]
+value = "36.4"
+expr = "evidence.lme.v041_short_compact.ingest_tok_per_s / evidence.lme.neocortex2.ingest_tok_per_s"
+
+[[numbers.derive]]
+value = "29%"
+expr = "(evidence.lme.v045_scope_invariant.pre_merge_lsa_latency_ms - evidence.lme.v045_scope_invariant.lsa.latency_ms) / evidence.lme.v045_scope_invariant.pre_merge_lsa_latency_ms"
+
+[[numbers.derive]]
+value = "26%"
+expr = "(evidence.lme.v045_raw_long_hex.lsa.latency_ms - evidence.lme.v045_scope_invariant.lsa.latency_ms) / evidence.lme.v045_raw_long_hex.lsa.latency_ms"
+
+[[numbers.derive]]
+value = "18.2"
+expr = "evidence.kv.panel_c[\"1m_cold_tier_1_tier_2\"].ttft_s / evidence.kv.panel_c[\"1m_turn_2_hybrid_resume\"].ttft_s"
+
+[[numbers.derive]]
+value = "2.43"
+expr = "evidence.kv.panel_a[\"baseline_tier_2_zero_copy_v8k_100000\"].ttft_s / evidence.kv.panel_a[\"proto_1_v8k_vram_idx_clock_1_64k_l_100000\"].ttft_s"
+
+[[numbers.derive]]
+value = "2.73"
+expr = "evidence.kv.storage_measurements.ssd_write_before_gib / evidence.kv.storage_measurements.ssd_write_after_gib"
+
+[[numbers.derive]]
+value = "1.89"
+expr = "(evidence.lme.disk_mib / 1024) * (10000000 / evidence.lme.tokens_canonical)"
+
+[[numbers.derive]]
+value = "6.25"
+expr = "(evidence.tau2.v045.write_rate - evidence.tau2.v041.write_rate) * 100"
+
+[[numbers.derive]]
+value = "0%"
+expr = "evidence.lme.cross_tenant_leaks / evidence.lme.cross_tenant_checks"
+
+[[numbers.derive]]
+value = "92%"
+expr = "(evidence.kv.panel_a[\"baseline_tier_2_zero_copy_v8k_100000\"].tokens - 8000) / evidence.kv.panel_a[\"baseline_tier_2_zero_copy_v8k_100000\"].tokens"
+
+[[numbers.derive]]
+value = "98%"
+expr = "(evidence.kv.panel_a[\"proto_2_v8k_clock_1_64k_l_4k_ring_516753\"].tokens - 8000) / evidence.kv.panel_a[\"proto_2_v8k_clock_1_64k_l_4k_ring_516753\"].tokens"
+
+# Explicit disambiguation of LongMemEval Recall@K fractions & deltas
+[[numbers.derive]]
+value = "10%"
+expr = "evidence.lme.v045_raw_long_hex.lsa.r1"
+
+[[numbers.derive]]
+value = "20%"
+expr = "evidence.lme.v045_short_compact.lsa.r1"
+
+[[numbers.derive]]
+value = "30%"
+expr = "evidence.lme.v045_scope_invariant.lsa.r1"
+
+[[numbers.derive]]
+value = "40%"
+expr = "evidence.lme.v045_raw_long_hex.hybrid.r1"
+
+[[numbers.derive]]
+value = "50%"
+expr = "evidence.lme.v045_scope_invariant.lsa.r5"
+
+[[numbers.derive]]
+value = "60%"
+expr = "evidence.lme.v045_scope_invariant.lsa.r10"
+
+[[numbers.derive]]
+value = "70%"
+expr = "evidence.lme.v045_scope_invariant.hybrid.r1"
+
+[[numbers.derive]]
+value = "80%"
+expr = "evidence.lme.v045_short_compact.hybrid.r1"
+
+[[numbers.derive]]
+value = "20"
+expr = "(evidence.lme.v045_scope_invariant.lsa.r1 - evidence.lme.v045_raw_long_hex.lsa.r1) * 100"
+
+[[numbers.derive]]
+value = "40"
+expr = "(evidence.lme.v045_scope_invariant.lsa.r3 - evidence.lme.v045_raw_long_hex.lsa.r3) * 100"
+
+# ==============================================================================
+# 2. Scoped Non-Experimental Allowances (Hardware Model IDs, Years, Cited Works)
+# ==============================================================================
+
+[[numbers.allow]]
+value = "3090"
+reason = "NVIDIA RTX 3090 GPU model identifier"
+file = "paper/sections/01_abstract_intro.tex"
+line = 4
+occurrence = 1
+
+[[numbers.allow]]
+value = "3090"
+reason = "NVIDIA RTX 3090 GPU model identifier"
+file = "paper/sections/01_abstract_intro.tex"
+line = 24
+occurrence = 1
+
+[[numbers.allow]]
+value = "3090"
+reason = "NVIDIA RTX 3090 GPU model identifier"
+file = "paper/sections/02_architecture.tex"
+line = 26
+occurrence = 1
+
+[[numbers.allow]]
+value = "3090"
+reason = "NVIDIA RTX 3090 GPU model identifier"
+file = "paper/sections/04_experiments.tex"
+line = 7
+occurrence = 1
+
+[[numbers.allow]]
+value = "3090"
+reason = "NVIDIA RTX 3090 GPU model identifier"
+file = "paper/sections/04_experiments.tex"
+line = 13
+occurrence = 1
+
+[[numbers.allow]]
+value = "3090"
+reason = "NVIDIA RTX 3090 GPU model identifier"
+file = "paper/sections/04_experiments.tex"
+line = 18
+occurrence = 1
+
+[[numbers.allow]]
+value = "3090"
+reason = "NVIDIA RTX 3090 GPU model identifier"
+file = "paper/sections/04_experiments.tex"
+line = 24
+occurrence = 1
+
+[[numbers.allow]]
+value = "3090"
+reason = "NVIDIA RTX 3090 GPU model identifier"
+file = "paper/sections/04_experiments.tex"
+line = 138
+occurrence = 1
+
+[[numbers.allow]]
+value = "900"
+reason = "ADATA LEGEND 900 PRO NVMe SSD model identifier"
+file = "paper/sections/04_experiments.tex"
+line = 7
+occurrence = 1
+
+[[numbers.allow]]
+value = "2023"
+reason = "Literature survey start year (2023--2026)"
+file = "paper/sections/05_related_work_conclusion.tex"
+line = 5
+occurrence = 1
+
+[[numbers.allow]]
+value = "2026"
+reason = "Manuscript publication date (December 2026)"
+file = "paper/main.tex"
+line = 38
+occurrence = 1
+
+[[numbers.allow]]
+value = "2026"
+reason = "Literature survey end year (2023--2026)"
+file = "paper/sections/05_related_work_conclusion.tex"
+line = 5
+occurrence = 1
+
+[[numbers.allow]]
+value = "2026"
+reason = "Reference to 2026 SSD KV-offloading papers in Related Work"
+file = "paper/sections/05_related_work_conclusion.tex"
+line = 46
+occurrence = 1
+
+[[numbers.allow]]
+value = "10000"
+reason = "LaTeX preamble \\brokenpenalty=10000 typography parameter"
+file = "paper/main.tex"
+line = 22
+occurrence = 1
+
+[[numbers.allow]]
+value = "403"
+reason = "HTTP 403 Forbidden status code"
+file = "paper/sections/03_security_agent.tex"
+line = 34
+occurrence = 1
+
+[[numbers.allow]]
+value = "404"
+reason = "HTTP 404 Not Found status code"
+file = "paper/sections/03_security_agent.tex"
+line = 34
+occurrence = 1
+
+[[numbers.allow]]
+value = "95.6%"
+reason = "LongMemEval accuracy reported by Agent Zero Memory"
+cite = "wu2026agentzero"
+file = "paper/sections/05_related_work_conclusion.tex"
+line = 52
+occurrence = 1
+
+[[numbers.allow]]
+value = "500"
+reason = "Full LongMemEval-S benchmark size (500 questions)"
+cite = "wu2024longmemeval"
+file = "paper/sections/05_related_work_conclusion.tex"
+line = 60
+occurrence = 1
+
+[[numbers.allow]]
+value = "25%"
+reason = "PrefixRingCache system-prefix recurrent-state pinning cap (<=25%)"
+file = "paper/sections/02_architecture.tex"
+line = 87
+occurrence = 1
+
+[[numbers.allow]]
+value = "250"
+reason = "Cold prefill length threshold (>250K tokens) motivating capture_guard_epoch_"
+file = "paper/sections/02_architecture.tex"
+line = 87
+occurrence = 1
+
+[[numbers.allow]]
+value = "25"
+reason = "Nominal PCIe Gen4 x16 effective host-to-GPU bandwidth (~25 GB/s)"
+file = "paper/sections/02_architecture.tex"
+line = 29
+occurrence = 1

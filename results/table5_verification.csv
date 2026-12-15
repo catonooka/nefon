@@ -1,0 +1,15 @@
+check,passed_or_value,total_or_unit,notes
+ctest (GPU free),20,20,PASS
+"ctest (v0.4.7 merge, live GPU)",18,20,80 targets built
+test_photon_prefix_capture,7,7,"38/38 greedy, 3/3 needles"
+HTTP Auth & Scope ACL,8,8,401/403/404 PASS
+LongMemEval Cross-Tenant Leaks,0,100,0% leakage
+Ephemeral Scope Cleanup,10,10,10/10 dropped
+nefon_context E2E,5,5,PASS
+Derived: Ingest Speedup vs Neocortex2,52.9,x,52.9x
+Derived: Ingest Speedup v0.4.5 vs v0.4.1,45.2,%,+45.2%
+Derived: Ingest Time Reduction,31.1,%,-31.1%
+Derived: L3 Storage per 10M tokens (GiB),1.89,GiB,1.89 GiB
+Derived: Smart NVMe Spill Reduction,2.73,x,2.73x
+Derived: Recall Latency Reduction (LSA),29.3,%,-29.3%
+Derived: Recall Latency Reduction (Hybrid),29.0,%,-29.0%

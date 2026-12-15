@@ -1,0 +1,13 @@
+benchmark,metric,v041_lsa,v045_lsa,delta
+Terminal-Bench 2.1,Pass Rate (%),100.0,100.0,0.0 pp
+Terminal-Bench 2.1,Wall-Clock (s),820.69,700.65,-14.6%
+Terminal-Bench 2.1,Avg Decode (tok/s),160-261,199.7,
+tau2-bench Retail,Overall / DB Match (%),100.0,100.0,0.0 pp
+tau2-bench Retail,Read Actions (%),96.4,96.4,0.0 pp
+tau2-bench Retail,Write Actions (%),93.75,100.0,+6.25 pp
+BFCL v4,parallel (%),86.67,86.67,0.0 pp
+BFCL v4,multi_turn_base (%),46.67,46.67,0.0 pp
+BFCL v4,Wall-Clock (s),262,207,-21.0%
+AgentDojo Banking,Clean Utility (%),90.0,90.0,0.0 pp
+AgentDojo Banking,Attack Success Rate (%),5.0,5.0,95.0% defense
+AgentDojo Banking,Utility Under Attack (%),85.0,80.0,-5.0 pp

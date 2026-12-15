@@ -1,0 +1,222 @@
+\begin{thebibliography}{30}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Addagada(2026)]{addagada2026kvgov}
+Tejasvi~C. Addagada.
+\newblock Governing the {KV} cache: Preventing timing side-channel leakage in
+  multi-tenant {LLM} inference.
+\newblock \emph{arXiv preprint arXiv:2608.09225}, 2026.
+
+\bibitem[Barres et~al.(2025)Barres, Dong, Ray, Si, and
+  Narasimhan]{barres2025tau2bench}
+Victor Barres, Honghua Dong, Soham Ray, Xujie Si, and Karthik Narasimhan.
+\newblock $\tau^2$-{Bench}: Evaluating conversational agents in a dual-control
+  environment.
+\newblock \emph{arXiv preprint arXiv:2506.07982}, 2025.
+
+\bibitem[Bhat et~al.(2026)Bhat, Vaghasiya, Mohsin, and
+  Aali]{bhat2026toolvalidity}
+Vishvesh Bhat, Jay Vaghasiya, Muhammad~Ahmed Mohsin, and Asad Aali.
+\newblock Benchmarking the benchmarks: A validity audit of tool-calling
+  evaluation.
+\newblock \emph{arXiv preprint arXiv:2607.02577}, 2026.
+
+\bibitem[Chhikara et~al.(2025)Chhikara, Khant, Aryan, Singh, and
+  Yadav]{chhikara2025mem0}
+Prateek Chhikara, Dev Khant, Saket Aryan, Taranjeet Singh, and Deshraj Yadav.
+\newblock {Mem0}: Building production-ready {AI} agents with scalable long-term
+  memory.
+\newblock \emph{arXiv preprint arXiv:2504.19413}, 2025.
+
+\bibitem[Cormack et~al.(2009)Cormack, Clarke, and Buettcher]{cormack2009rrf}
+Gordon~V. Cormack, Charles L.~A. Clarke, and Stefan Buettcher.
+\newblock Reciprocal rank fusion outperforms condorcet and individual rank
+  learning methods.
+\newblock In \emph{Proceedings of the 32nd International {ACM} {SIGIR}
+  Conference on Research and Development in Information Retrieval}, pages
+  758--759, 2009.
+
+\bibitem[Daftari et~al.(2026)Daftari, Patel, Kapale, George, and
+  Surendira]{daftari2026cognis}
+Parshva Daftari, Khush Patel, Shreyas Kapale, Jithin George, and Siva
+  Surendira.
+\newblock Cognis: Context-aware memory for conversational {AI} agents.
+\newblock \emph{arXiv preprint arXiv:2604.19771}, 2026.
+
+\bibitem[Debenedetti et~al.(2024)Debenedetti, Zhang, Balunovi{\'c},
+  Beurer-Kellner, Fischer, and Tram{\`e}r]{debenedetti2024agentdojo}
+Edoardo Debenedetti, Jie Zhang, Mislav Balunovi{\'c}, Luca Beurer-Kellner, Marc
+  Fischer, and Florian Tram{\`e}r.
+\newblock {AgentDojo}: A dynamic environment to evaluate prompt injection
+  attacks and defenses for {LLM} agents.
+\newblock \emph{arXiv preprint arXiv:2406.13352}, 2024.
+
+\bibitem[He et~al.(2026)He, Shi, Dai, Chen, Fu, Tsu, Feng, and
+  Fu]{he2026lmcachessd}
+Ying He, Dingsen Shi, Yanbo Dai, Donger Chen, Harry Fu, Chris Tsu, Wang Feng,
+  and Song Fu.
+\newblock Characterizing predictability-latency trade-offs of {KV}-cache {SSD}
+  offloading in {LMCache} for {LLM} serving systems.
+\newblock \emph{arXiv preprint arXiv:2610.21249}, 2026.
+
+\bibitem[Huang et~al.(2026)Huang, Ma, Li, Zhao, Li, Zhu, Yang, Wang, Xie, and
+  Zhuo]{huang2026flatcake}
+Xin Huang, Teng Ma, Zhuoran Li, Yibo Zhao, Zhaoshi Li, Qianchao Zhu, Wei Yang,
+  Chenxi Wang, Tao Xie, and Youwei Zhuo.
+\newblock A flat {KV} cache storage architecture for {LLM} serving.
+\newblock \emph{arXiv preprint arXiv:2610.38355}, 2026.
+
+\bibitem[Jaiswal et~al.(2026)Jaiswal, Alverti, Ye, Wang, Franke, Lai, Xu, and
+  Torrellas]{jaiswal2026triplekv}
+Shashwat Jaiswal, Chloe Alverti, Mengmei Ye, Chen Wang, Hubertus Franke, Fan
+  Lai, Tianyin Xu, and Josep Torrellas.
+\newblock {TripleKV}: Predict, prefetch, protect -- {KV} cache management for
+  {AI} agents.
+\newblock \emph{arXiv preprint arXiv:2611.25112}, 2026.
+
+\bibitem[Johnson and Shasha(1994)]{johnson19942q}
+Theodore Johnson and Dennis Shasha.
+\newblock {2Q}: A low overhead high performance buffer management replacement
+  algorithm.
+\newblock In \emph{Proceedings of the 20th International Conference on Very
+  Large Data Bases ({VLDB})}, pages 439--450, 1994.
+
+\bibitem[Kobayashi et~al.(2026)Kobayashi, Yamaguchi, and
+  Tokui]{kobayashi2026coarse}
+Sosuke Kobayashi, Shoichiro Yamaguchi, and Seiya Tokui.
+\newblock Coarse semantic blocks for efficient training-free sparse attention.
+\newblock \emph{arXiv preprint arXiv:2611.04313}, 2026.
+
+\bibitem[Kubicek et~al.(2026)Kubicek, Caciolai, Peng, Sumant, Hoover, Greenlee,
+  Battleday, Urban, Hoefler, and Whittington]{kubicek2026lsa}
+Ales Kubicek, Andrea Caciolai, Liangzu Peng, Sukrit Sumant, Benjamin Hoover,
+  Fraser Greenlee, Ruairidh~M. Battleday, Radim Urban, Torsten Hoefler, and
+  James C.~R. Whittington.
+\newblock Latent sparse attention: Towards subquadratic ultra-long context
+  attention.
+\newblock \emph{arXiv preprint arXiv:2610.42147}, 2026.
+
+\bibitem[Kwon et~al.(2023)Kwon, Li, Zhuang, Sheng, Zheng, Yu, Gonzalez, Zhang,
+  and Stoica]{kwon2023vllm}
+Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody~Hao Yu,
+  Joseph~E. Gonzalez, Hao Zhang, and Ion Stoica.
+\newblock Efficient memory management for large language model serving with
+  {PagedAttention}.
+\newblock In \emph{Proceedings of the 29th Symposium on Operating Systems
+  Principles ({SOSP})}, 2023.
+\newblock arXiv:2309.06180.
+
+\bibitem[Lin et~al.(2026)Lin, Mi, Hong, Wang, Liu, Zhang, Li, and
+  Guo]{lin2026kvdrive}
+Jian Lin, Jiazhi Mi, Zicong Hong, Haodong Wang, Qianli Liu, Haodyue Zhang, Peng
+  Li, and Song Guo.
+\newblock {KVDrive}: A holistic multi-tier {KV} cache management system for
+  long-context {LLM} inference.
+\newblock \emph{arXiv preprint arXiv:2605.18071}, 2026.
+
+\bibitem[Liu et~al.(2025)Liu, Cheng, Yao, An, Chen, Feng, Huang, Shen, Zhang,
+  Du, and Jiang]{liu2025lmcache}
+Yuhan Liu, Yihua Cheng, Jiayi Yao, Yuwei An, Xiaokun Chen, Shaoting Feng,
+  Yuyang Huang, Samuel Shen, Rui Zhang, Kuntai Du, and Junchen Jiang.
+\newblock {LMCache}: An efficient {KV} cache layer for enterprise-scale {LLM}
+  inference.
+\newblock \emph{arXiv preprint arXiv:2510.09665}, 2025.
+
+\bibitem[Merrill et~al.(2026)Merrill, Shaw, Carlini, Li, Raj, Bercovich, Shi,
+  Shin, Walshe, Buchanan, et~al.]{merrill2026terminalbench}
+Mike~A. Merrill, Alexander~G. Shaw, Nicholas Carlini, Boxuan Li, Harsh Raj,
+  Ivan Bercovich, Lin Shi, Jeong~Yeon Shin, Thomas Walshe, E.~Kelly Buchanan,
+  et~al.
+\newblock {Terminal-Bench}: Benchmarking agents on hard, realistic tasks in
+  command line interfaces.
+\newblock \emph{arXiv preprint arXiv:2601.11868}, 2026.
+
+\bibitem[Packer et~al.(2023)Packer, Wooders, Lin, Fang, Patil, Stoica, and
+  Gonzalez]{packer2023memgpt}
+Charles Packer, Sarah Wooders, Kevin Lin, Vivian Fang, Shishir~G. Patil, Ion
+  Stoica, and Joseph~E. Gonzalez.
+\newblock {MemGPT}: Towards {LLMs} as operating systems.
+\newblock \emph{arXiv preprint arXiv:2310.08560}, 2023.
+
+\bibitem[Qin et~al.(2024)Qin, Li, He, Zhang, Wu, Zheng, and
+  Xu]{qin2024mooncake}
+Ruoyu Qin, Zheming Li, Weiran He, Mingxing Zhang, Yongwei Wu, Weimin Zheng, and
+  Xinran Xu.
+\newblock Mooncake: A {KVCache}-centric disaggregated architecture for {LLM}
+  serving.
+\newblock \emph{arXiv preprint arXiv:2407.00079}, 2024.
+
+\bibitem[Qiu et~al.(2026)Qiu, Hu, Wang, Zhu, Yan, Chen, Xu, Chen, and
+  Zhang]{qiu2026tutti}
+Shi Qiu, Yifan Hu, Xintao Wang, Wenhao Zhu, Jianqin Yan, Hao Chen, Kaiqiang Xu,
+  Kai Chen, and Yiming Zhang.
+\newblock Tutti: Making {SSD}-backed {KV} cache practical for long-context
+  {LLM} serving.
+\newblock \emph{arXiv preprint arXiv:2605.03375}, 2026.
+
+\bibitem[Rasmussen et~al.(2025)Rasmussen, Paliychuk, Beauvais, Ryan, and
+  Chalef]{rasmussen2025zep}
+Preston Rasmussen, Pavlo Paliychuk, Travis Beauvais, Jack Ryan, and Daniel
+  Chalef.
+\newblock Zep: A temporal knowledge graph architecture for agent memory.
+\newblock \emph{arXiv preprint arXiv:2501.13956}, 2025.
+
+\bibitem[Robertson and Zaragoza(2009)]{robertson2009bm25}
+Stephen Robertson and Hugo Zaragoza.
+\newblock The probabilistic relevance framework: {BM25} and beyond.
+\newblock \emph{Foundations and Trends in Information Retrieval}, 3\penalty0
+  (4):\penalty0 333--389, 2009.
+
+\bibitem[Su et~al.(2021)Su, Lu, Pan, Murtadha, Wen, and Liu]{su2021roformer}
+Jianlin Su, Yu~Lu, Shengfeng Pan, Ahmed Murtadha, Bo~Wen, and Yunfeng Liu.
+\newblock {RoFormer}: Enhanced transformer with rotary position embedding.
+\newblock \emph{arXiv preprint arXiv:2104.09864}, 2021.
+
+\bibitem[Sun(2026)]{sun2026memx}
+Lizheng Sun.
+\newblock {MemX}: A local-first long-term memory system for {AI} assistants.
+\newblock \emph{arXiv preprint arXiv:2603.16171}, 2026.
+
+\bibitem[Ward(1963)]{ward1963hierarchical}
+Joe~H. Ward.
+\newblock Hierarchical grouping to optimize an objective function.
+\newblock \emph{Journal of the American Statistical Association}, 58\penalty0
+  (301):\penalty0 236--244, 1963.
+
+\bibitem[Wu et~al.(2024)Wu, Wang, Yu, Zhang, Chang, and Yu]{wu2024longmemeval}
+Di~Wu, Hongwei Wang, Wenhao Yu, Yuwei Zhang, Kai-Wei Chang, and Dong Yu.
+\newblock {LongMemEval}: Benchmarking chat assistants on long-term interactive
+  memory.
+\newblock \emph{arXiv preprint arXiv:2410.10813}, 2024.
+
+\bibitem[Wu and Zhu(2026)]{wu2026agentzero}
+Ming Wu and Pengyuan Zhu.
+\newblock Agent zero memory: Provenance-aware long-term memory for {LLM}
+  agents.
+\newblock \emph{arXiv preprint arXiv:2608.29606}, 2026.
+
+\bibitem[Xu et~al.(2026)Xu, Zhang, Poyraz, Li, Jin, Lu, Gu, Ramgopal,
+  Bodigutla, and Wang]{xu2026hltm}
+Zhentao Xu, Shangjin Zhang, Emir Poyraz, Yvonne Li, Ye~Jin, Xie Lu, Xiaoyang
+  Gu, Karthik Ramgopal, Praveen~Kumar Bodigutla, and Xiaofeng Wang.
+\newblock Hierarchical long-term semantic memory for {LinkedIn}'s hiring agent.
+\newblock \emph{arXiv preprint arXiv:2604.26197}, 2026.
+
+\bibitem[Yang et~al.(2024)Yang, Kautz, and Hatamizadeh]{yang2024gateddeltanet}
+Songlin Yang, Jan Kautz, and Ali Hatamizadeh.
+\newblock Gated delta networks: Improving {Mamba2} with delta rule.
+\newblock \emph{arXiv preprint arXiv:2412.06464}, 2024.
+
+\bibitem[Zhu et~al.(2026)Zhu, Sheng, Deng, Hu, Zhou, Wei, and
+  Wang]{zhu2026loomkv}
+Wentao Zhu, Ziao Sheng, Peng Deng, Huiqi Hu, Xuan Zhou, Xing Wei, and Zhuang
+  Wang.
+\newblock {LoomKV}: Lossless {KV} cache compression from {GPU} memory to {SSD}
+  for {LLM} serving.
+\newblock \emph{arXiv preprint arXiv:2611.32954}, 2026.
+
+\end{thebibliography}

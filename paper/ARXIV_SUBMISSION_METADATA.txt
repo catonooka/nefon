@@ -13,7 +13,7 @@ Cross-List Categories:
 cs.DC (Distributed, Parallel, and Cluster Computing), cs.LG (Machine Learning), cs.AI (Artificial Intelligence), cs.CR (Cryptography and Security)
 
 Comments:
-18 pages, 4 figures, 5 tables. Open-science repository with raw benchmark traces, reproduction scripts, and osaudit.toml at https://github.com/yf/nefon (tag v1.0-paper)
+19 pages, 4 figures, 5 tables. Open-science repository with raw benchmark traces, reproduction scripts, and osaudit.toml at https://github.com/yf/nefon (tag v1.0-paper)
 
 Recommended License:
 CC BY 4.0 (Creative Commons Attribution 4.0 International)

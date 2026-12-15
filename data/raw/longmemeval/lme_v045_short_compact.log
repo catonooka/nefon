@@ -1,0 +1,23 @@
+[ 1/10] e47becba: 53 sess, 108,701 tok in 20.8s (5221 tok/s)
+  [ 2/10] 118b2229: 45 sess, 107,805 tok in 21.1s (5116 tok/s)
+  [ 3/10] 51a45a95: 50 sess, 109,908 tok in 21.1s (5213 tok/s)
+  [ 4/10] 58bf7951: 57 sess, 110,479 tok in 21.1s (5229 tok/s)
+  [ 5/10] 1e043500: 50 sess, 109,885 tok in 20.8s (5286 tok/s)
+  [ 6/10] c5e8278d: 44 sess, 110,792 tok in 20.9s (5297 tok/s)
+  [ 7/10] 6ade9755: 51 sess, 108,695 tok in 20.7s (5243 tok/s)
+  [ 8/10] 6f9b354f: 50 sess, 111,991 tok in 21.2s (5274 tok/s)
+  [ 9/10] 58ef2f1c: 50 sess, 108,135 tok in 20.3s (5326 tok/s)
+  [10/10] f8c5f88b: 46 sess, 108,955 tok in 20.6s (5283 tok/s)
+Total Ingest: 496 sessions, 1,095,346 tokens in 208.7s (5248 tok/s)
+
+=== EVAL (BEFORE compact, pid=lme_<qid>) ===
+  MODE=lsa    | R@1= 2/10 ( 20.0%) | R@3= 5/10 ( 50.0%) | R@5= 6/10 ( 60.0%) | R@10= 7/10 ( 70.0%) | AnsInTop5= 8/10 ( 80.0%) | avg= 36.7ms | ranks=[99, 99, 1, 3, 99, 1, 3, 3, 8, 5]
+  MODE=bm25   | R@1=10/10 (100.0%) | R@3=10/10 (100.0%) | R@5=10/10 (100.0%) | R@10=10/10 (100.0%) | AnsInTop5= 9/10 ( 90.0%) | avg=  0.1ms | ranks=[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+  MODE=hybrid | R@1= 7/10 ( 70.0%) | R@3= 9/10 ( 90.0%) | R@5=10/10 (100.0%) | R@10=10/10 (100.0%) | AnsInTop5= 9/10 ( 90.0%) | avg= 36.8ms | ranks=[1, 5, 1, 1, 2, 1, 1, 1, 2, 1]
+
+=== EVAL (AFTER compact, pid=lme_<qid>) ===
+  MODE=lsa    | R@1= 2/10 ( 20.0%) | R@3= 4/10 ( 40.0%) | R@5= 7/10 ( 70.0%) | R@10= 8/10 ( 80.0%) | AnsInTop5= 8/10 ( 80.0%) | avg= 36.5ms | ranks=[99, 99, 1, 3, 4, 1, 3, 4, 7, 5]
+  MODE=bm25   | R@1=10/10 (100.0%) | R@3=10/10 (100.0%) | R@5=10/10 (100.0%) | R@10=10/10 (100.0%) | AnsInTop5= 9/10 ( 90.0%) | avg=  0.1ms | ranks=[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+  MODE=hybrid | R@1= 8/10 ( 80.0%) | R@3= 9/10 ( 90.0%) | R@5=10/10 (100.0%) | R@10=10/10 (100.0%) | AnsInTop5= 9/10 ( 90.0%) | avg= 36.6ms | ranks=[1, 5, 1, 1, 1, 1, 1, 1, 2, 1]
+
+Cleanup: dropped=10/10, revoked_http=401, principals=5, dirs_ok=True

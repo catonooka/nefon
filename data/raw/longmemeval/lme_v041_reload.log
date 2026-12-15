@@ -1,0 +1,13 @@
+=== 1. RELOAD & RE-CENTERED PURE LSA + HYBRID RECALL (496 sessions reloaded from L3!) ===
+  [ok] /v1/memory/compact (110K tok, 1696 buckets): {'compact_ms': 152.99, 'compacted': True, 'scope': 'private:lme_e47becba'}
+  RELOADED lsa    | R@1=2/10 R@3=4/10 R@5=7/10 R@10=8/10 Ans5=8/10 | avg=69.7ms | ranks=[99, 99, 1, 3, 4, 1, 3, 4, 6, 5]
+  RELOADED hybrid | R@1=8/10 R@3=9/10 R@5=10/10 R@10=10/10 Ans5=9/10 | avg=37.0ms | ranks=[1, 5, 1, 1, 1, 1, 1, 1, 2, 1]
+
+=== 2. HERMES PLUGIN LsaMemoryProvider MULTIPLEXING E2E TEST ===
+  [ok] lsa_memory_store (user_a): plug_user_a_secret_99 private:user_a
+  [ok] prefetch multiplexing: user_a recalled own secret, user_b got 0 leakage!
+  [ok] prefetch shared:family works for user_b after disk reload!
+  [ok] on_pre_compress: Archived 54 tokens to PHOTON-LSA memory (ep_1797221302938986).
+  [ok] sync_turn, forget, stats all verified through real Hermes MemoryProvider!
+
+ALL PLUGIN + RELOAD + RE-CENTERING TESTS PASSED!
