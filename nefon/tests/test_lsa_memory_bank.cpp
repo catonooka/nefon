@@ -2,8 +2,8 @@
 //   1. KVGov Boundary Salting (shared PUBLIC system prefix + isolated private branches)
 //   2. Bearer Auth & ACL enforcement (401 / 403 / uniform scope check)
 //   3. Native C++ Ward Clustering + Level-1 Hierarchy + Rank-2 Shape
-//   4. Per-scope UTF-8 BM25 (EN + RU/UA) & Hybrid RRF recall
-//   5. Strict Cross-Tenant Zero-Leakage (private:yura vs private:vanya vs shared:family)
+//   4. Per-scope UTF-8 BM25 (EN + Cyrillic) & Hybrid RRF recall
+//   5. Strict Cross-Tenant Zero-Leakage (private:alice vs private:bob vs shared:team)
 //   6. Tombstone (forget) & crash-safe disk reload
 
 #include "lsa_auth.hpp"
@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 using namespace hf;
@@ -57,24 +58,24 @@ static std::vector<float> make_directional_query(int hot_dim, int n_vecs = 8) {
 int main() {
     // ---- 1. KVGov Boundary Salting ----
     {
-        const Hash128 salt_yura  = derive_tenant_salt("secret-42", "yura");
-        const Hash128 salt_vanya = derive_tenant_salt("secret-42", "vanya");
-        check(!salt_yura.is_zero() && !salt_vanya.is_zero(), "salts non-zero");
-        check(salt_yura != salt_vanya, "different principals must have different salts");
+        const Hash128 salt_alice = derive_tenant_salt("secret-42", "alice");
+        const Hash128 salt_bob   = derive_tenant_salt("secret-42", "bob");
+        check(!salt_alice.is_zero() && !salt_bob.is_zero(), "salts non-zero");
+        check(salt_alice != salt_bob, "different principals must have different salts");
 
         // 4 blocks of 2048 tokens; pinned_prefix = 4096 (blocks 0, 1 are PUBLIC system+tools)
         std::vector<int64_t> toks(8192);
         for (size_t i = 0; i < toks.size(); ++i) toks[i] = static_cast<int64_t>(i * 17 % 50000);
 
-        Hash128 hy{}, hv{};
+        Hash128 ha{}, hb{};
         for (int b = 0; b < 4; ++b) {
             const int end_pos = (b + 1) * 2048;
-            hy = blake3_128_chain_salted(hy, toks.data() + b * 2048, 2048, end_pos, /*pinned=*/4096, salt_yura);
-            hv = blake3_128_chain_salted(hv, toks.data() + b * 2048, 2048, end_pos, /*pinned=*/4096, salt_vanya);
+            ha = blake3_128_chain_salted(ha, toks.data() + b * 2048, 2048, end_pos, /*pinned=*/4096, salt_alice);
+            hb = blake3_128_chain_salted(hb, toks.data() + b * 2048, 2048, end_pos, /*pinned=*/4096, salt_bob);
             if (b < 2) {
-                check(hy == hv, "PUBLIC pinned blocks must share identical hash across users");
+                check(ha == hb, "PUBLIC pinned blocks must share identical hash across users");
             } else {
-                check(hy != hv, "PRIVATE blocks after pinned_prefix must diverge per principal");
+                check(ha != hb, "PRIVATE blocks after pinned_prefix must diverge per principal");
             }
         }
         std::printf("  [ok] KVGov Boundary Salting (shared PUBLIC + isolated PRIVATE)\n");
@@ -85,25 +86,25 @@ int main() {
     auth.load_from_json(nlohmann::json::parse(R"({
         "server_secret": "test-secret-xyz",
         "principals": {
-            "yura":   {"token": "tok_yura_111",  "write_scope": "private:yura",  "read_scopes": ["private:yura", "shared:family"]},
-            "vanya":  {"token": "tok_vanya_222", "write_scope": "private:vanya", "read_scopes": ["private:vanya", "shared:family"]},
-            "family": {"token": "tok_fam_333",   "write_scope": "shared:family", "read_scopes": ["shared:family"]}
+            "alice": {"token": "tok_alice_111", "write_scope": "private:alice", "read_scopes": ["private:alice", "shared:team"]},
+            "bob":   {"token": "tok_bob_222",   "write_scope": "private:bob",   "read_scopes": ["private:bob", "shared:team"]},
+            "team":  {"token": "tok_team_333",  "write_scope": "shared:team",   "read_scopes": ["shared:team"]}
         }
     })"));
     check(auth.authenticate_header("") == nullptr, "empty auth rejected");
     check(auth.authenticate_header("Bearer wrong") == nullptr, "wrong token rejected");
-    const auto py = auth.authenticate_header("Bearer tok_yura_111");
-    const auto pv = auth.authenticate_header("Bearer tok_vanya_222");
-    check(py != nullptr && py->principal_id == "yura", "yura authenticated");
-    check(pv != nullptr && pv->principal_id == "vanya", "vanya authenticated");
-    check(LsaAuthRegistry::can_write(*py, "private:yura"), "yura can write private:yura");
-    check(!LsaAuthRegistry::can_write(*pv, "private:yura"), "vanya CANNOT write private:yura");
-    check(!LsaAuthRegistry::can_read(*pv, "private:yura"), "vanya CANNOT read private:yura");
-    check(LsaAuthRegistry::can_read(*pv, "shared:family"), "vanya CAN read shared:family");
+    const auto pa = auth.authenticate_header("Bearer tok_alice_111");
+    const auto pb = auth.authenticate_header("Bearer tok_bob_222");
+    check(pa != nullptr && pa->principal_id == "alice", "alice authenticated");
+    check(pb != nullptr && pb->principal_id == "bob", "bob authenticated");
+    check(LsaAuthRegistry::can_write(*pa, "private:alice"), "alice can write private:alice");
+    check(!LsaAuthRegistry::can_write(*pb, "private:alice"), "bob CANNOT write private:alice");
+    check(!LsaAuthRegistry::can_read(*pb, "private:alice"), "bob CANNOT read private:alice");
+    check(LsaAuthRegistry::can_read(*pb, "shared:team"), "bob CAN read shared:team");
     std::printf("  [ok] Bearer Auth & Scope ACL\n");
 
     // ---- 3. Multi-Tenant Memory Bank: Ward Tree + Shape + BM25 + Isolation + Reload ----
-    const fs::path tmp_dir = "/home/hermes/.hermes/cache/scratch/test_lsa_bank_unit";
+    const fs::path tmp_dir = fs::temp_directory_path() / "nefon_test_lsa_bank_unit";
     fs::remove_all(tmp_dir);
 
     {
@@ -111,115 +112,115 @@ int main() {
 
         // Ingest 300 blocks (>256 macro-block -> triggers Ward Tree + Level-1 + Rank-2 Shape!)
         auto k_noise = make_directional_keys(260, /*hot_dim=*/5, 1.5f);
-        bank.ingest("private:yura", "ep_yura_noise", "2026-12-01",
+        bank.ingest("private:alice", "ep_alice_noise", "2026-12-01",
                     "General notes about server maintenance and docker builds",
                     260 * 4, 260, k_noise.data(), {});
 
-        auto k_yura_secret = make_directional_keys(32, /*hot_dim=*/21, 3.0f);
-        bank.ingest("private:yura", "ep_yura_secret", "2026-12-10",
-                    "Секретный проект Юры: беспилотник и код доступа Альфа-99",
-                    32 * 4, 32, k_yura_secret.data(), {});
+        auto k_alice_secret = make_directional_keys(32, /*hot_dim=*/21, 3.0f);
+        bank.ingest("private:alice", "ep_alice_secret", "2026-12-10",
+                    "Секретный проект Алисы: кластер телеметрии и код доступа Альфа-99",
+                    32 * 4, 32, k_alice_secret.data(), {});
 
-        auto k_vanya = make_directional_keys(32, /*hot_dim=*/35, 3.0f);
-        bank.ingest("private:vanya", "ep_vanya_hw", "2026-12-11",
-                    "Vanya physics homework and Minecraft server mods",
-                    32 * 4, 32, k_vanya.data(), {});
+        auto k_bob = make_directional_keys(32, /*hot_dim=*/35, 3.0f);
+        bank.ingest("private:bob", "ep_bob_notes", "2026-12-11",
+                    "Bob physics homework and game server mods",
+                    32 * 4, 32, k_bob.data(), {});
 
-        auto k_family = make_directional_keys(32, /*hot_dim=*/47, 3.0f);
-        bank.ingest("shared:family", "ep_family_dog", "2026-12-12",
-                    "Даша гуляет с собакой Чарликом в 08:00 и 19:30",
-                    32 * 4, 32, k_family.data(), {});
+        auto k_team = make_directional_keys(32, /*hot_dim=*/47, 3.0f);
+        bank.ingest("shared:team", "ep_team_standup", "2026-12-12",
+                    "Ежедневный созвон команды по релизу в 09:30 и ретроспектива в 18:00",
+                    32 * 4, 32, k_team.data(), {});
 
-        // Verify Ward Tree was built for private:yura (292 blocks -> 1 closed 256-blk macro -> 16 buckets, 4 Level-1 nodes!)
-        auto st_y = bank.stats({"private:yura"});
-        check(st_y.size() == 1 && st_y[0].buckets_per_layer == 16 && st_y[0].tree_nodes_per_layer == 4,
+        // Verify Ward Tree was built for private:alice (292 blocks -> 1 closed 256-blk macro -> 16 buckets, 4 Level-1 nodes!)
+        auto st_a = bank.stats({"private:alice"});
+        check(st_a.size() == 1 && st_a[0].buckets_per_layer == 16 && st_a[0].tree_nodes_per_layer == 4,
               "Ward Tree should have 16 Level-0 buckets and 4 Level-1 nodes for 292 blocks");
 
-        // LSA-only recall for Yura on hot_dim=21 must find ep_yura_secret at #1
+        // LSA-only recall for Alice on hot_dim=21 must find ep_alice_secret at #1
         auto q_secret = make_directional_query(21);
-        auto hits_lsa = bank.recall(py->read_scopes, "", q_secret.data(), 8, 5, 64, false, "lsa");
-        check(!hits_lsa.empty() && hits_lsa[0].episode_id == "ep_yura_secret",
-              "LSA-only neural recall must rank ep_yura_secret #1 for yura");
+        auto hits_lsa = bank.recall(pa->read_scopes, "", q_secret.data(), 8, 5, 64, false, "lsa");
+        check(!hits_lsa.empty() && hits_lsa[0].episode_id == "ep_alice_secret",
+              "LSA-only neural recall must rank ep_alice_secret #1 for alice");
 
-        // CROSS-TENANT ISOLATION CHECK: Vanya querying the EXACT same vector & text must get ZERO hits on yura's secret!
-        auto hits_vanya_attack = bank.recall(pv->read_scopes, "Альфа-99 беспилотник", q_secret.data(), 8, 10, 64, false, "hybrid");
-        for (const auto& h : hits_vanya_attack) {
-            check(h.scope != "private:yura" && h.episode_id != "ep_yura_secret",
-                  "CRITICAL: Cross-tenant leak from private:yura into vanya!");
+        // CROSS-TENANT ISOLATION CHECK: Bob querying the EXACT same vector & text must get ZERO hits on alice's secret!
+        auto hits_bob_attack = bank.recall(pb->read_scopes, "Альфа-99 телеметрии", q_secret.data(), 8, 10, 64, false, "hybrid");
+        for (const auto& h : hits_bob_attack) {
+            check(h.scope != "private:alice" && h.episode_id != "ep_alice_secret",
+                  "CRITICAL: Cross-tenant leak from private:alice into bob!");
         }
 
         // Direct GET-by-ID isolation (MemClaw check!)
         LsaEpisodeRecord tmp_rec;
-        check(!bank.get_episode(pv->read_scopes, "ep_yura_secret", tmp_rec),
-              "Direct GET-by-id must deny vanya access to ep_yura_secret");
-        check(bank.get_episode(py->read_scopes, "ep_yura_secret", tmp_rec),
-              "Direct GET-by-id must allow yura access to ep_yura_secret");
+        check(!bank.get_episode(pb->read_scopes, "ep_alice_secret", tmp_rec),
+              "Direct GET-by-id must deny bob access to ep_alice_secret");
+        check(bank.get_episode(pa->read_scopes, "ep_alice_secret", tmp_rec),
+              "Direct GET-by-id must allow alice access to ep_alice_secret");
 
-        // Shared family scope accessible to Vanya (Cyrillic BM25 + LSA!)
-        auto q_fam = make_directional_query(47);
-        auto hits_fam = bank.recall(pv->read_scopes, "собакой Чарликом", q_fam.data(), 8, 5, 64, false, "hybrid");
-        check(!hits_fam.empty() && hits_fam[0].episode_id == "ep_family_dog",
-              "Vanya must be able to recall shared:family episode (RU Cyrillic BM25 + LSA)");
+        // Shared team scope accessible to Bob (Cyrillic BM25 + LSA!)
+        auto q_team = make_directional_query(47);
+        auto hits_team = bank.recall(pb->read_scopes, "созвон ретроспектива", q_team.data(), 8, 5, 64, false, "hybrid");
+        check(!hits_team.empty() && hits_team[0].episode_id == "ep_team_standup",
+              "Bob must be able to recall shared:team episode (Cyrillic BM25 + LSA)");
 
-        // Tombstone (forget) check: Vanya cannot forget Yura's episode; Yura can!
-        check(!bank.forget_episode(pv->write_scope, "ep_yura_secret"), "vanya cannot forget yura episode");
-        check(bank.forget_episode(py->write_scope, "ep_yura_secret"), "yura can forget own episode");
-        auto hits_after = bank.recall(py->read_scopes, "Альфа-99", q_secret.data(), 8, 5, 64, false, "hybrid");
+        // Tombstone (forget) check: Bob cannot forget Alice's episode; Alice can!
+        check(!bank.forget_episode(pb->write_scope, "ep_alice_secret"), "bob cannot forget alice episode");
+        check(bank.forget_episode(pa->write_scope, "ep_alice_secret"), "alice can forget own episode");
+        auto hits_after = bank.recall(pa->read_scopes, "Альфа-99", q_secret.data(), 8, 5, 64, false, "hybrid");
         for (const auto& h : hits_after) {
-            check(h.episode_id != "ep_yura_secret", "forgotten episode must never appear in recall");
+            check(h.episode_id != "ep_alice_secret", "forgotten episode must never appear in recall");
         }
     }
 
     // ---- 4. Crash-safe Disk Reload Verification ----
     {
         LsaMemoryBank reloaded(tmp_dir.string());
-        auto st_y = reloaded.stats({"private:yura"});
-        check(st_y.size() == 1 && st_y[0].episodes_live == 1 && st_y[0].episodes_tombstoned == 1 && st_y[0].buckets_per_layer == 16,
+        auto st_a = reloaded.stats({"private:alice"});
+        check(st_a.size() == 1 && st_a[0].episodes_live == 1 && st_a[0].episodes_tombstoned == 1 && st_a[0].buckets_per_layer == 16,
               "Reloaded bank must preserve live count, tombstones, and rebuilt Ward Tree");
         LsaEpisodeRecord rec;
-        check(!reloaded.get_episode({"private:yura"}, "ep_yura_secret", rec),
+        check(!reloaded.get_episode({"private:alice"}, "ep_alice_secret", rec),
               "Tombstone must persist across restart");
-        check(reloaded.get_episode({"shared:family"}, "ep_family_dog", rec),
-              "Live family episode must persist across restart");
+        check(reloaded.get_episode({"shared:team"}, "ep_team_standup", rec),
+              "Live shared episode must persist across restart");
     }
 
     // ---- 5. Ephemeral Session Scopes (`session:<principal>:<id>`) + `drop_scope` ----
     {
-        check(LsaAuthRegistry::can_write(*py, "session:yura:sess_20261214_abc"),
+        check(LsaAuthRegistry::can_write(*pa, "session:alice:sess_20261214_abc"),
               "owner can write own ephemeral session scope");
-        check(LsaAuthRegistry::can_read(*py, "session:yura:sess_20261214_abc"),
+        check(LsaAuthRegistry::can_read(*pa, "session:alice:sess_20261214_abc"),
               "owner can read own ephemeral session scope");
-        check(LsaAuthRegistry::can_drop_scope(*py, "session:yura:sess_20261214_abc"),
+        check(LsaAuthRegistry::can_drop_scope(*pa, "session:alice:sess_20261214_abc"),
               "owner can drop own ephemeral session scope");
-        check(!LsaAuthRegistry::can_drop_scope(*py, "private:yura"),
+        check(!LsaAuthRegistry::can_drop_scope(*pa, "private:alice"),
               "owner CANNOT drop permanent private scope");
-        check(!LsaAuthRegistry::can_drop_scope(*py, "shared:family"),
+        check(!LsaAuthRegistry::can_drop_scope(*pa, "shared:team"),
               "owner CANNOT drop permanent shared scope");
-        check(!LsaAuthRegistry::can_read(*pv, "session:yura:sess_20261214_abc"),
+        check(!LsaAuthRegistry::can_read(*pb, "session:alice:sess_20261214_abc"),
               "other principal CANNOT read foreign session scope");
-        check(!LsaAuthRegistry::can_write(*pv, "session:yura:sess_20261214_abc"),
+        check(!LsaAuthRegistry::can_write(*pb, "session:alice:sess_20261214_abc"),
               "other principal CANNOT write foreign session scope");
-        check(!LsaAuthRegistry::can_drop_scope(*pv, "session:yura:sess_20261214_abc"),
+        check(!LsaAuthRegistry::can_drop_scope(*pb, "session:alice:sess_20261214_abc"),
               "other principal CANNOT drop foreign session scope");
-        check(!LsaAuthRegistry::can_write(*py, "session:yura:../escape"),
+        check(!LsaAuthRegistry::can_write(*pa, "session:alice:../escape"),
               "path traversal slug rejected");
 
         LsaMemoryBank sbank(tmp_dir.string());
         auto k_sess = make_directional_keys(16, /*hot_dim=*/12, 2.5f);
-        sbank.ingest("session:yura:sess_20261214_abc", "chk_001", "2026-12-14",
+        sbank.ingest("session:alice:sess_20261214_abc", "chk_001", "2026-12-14",
                      "Traceback line 42: ZeroDivisionError in module alpha_pipeline.py",
                      64, 16, k_sess.data(), {});
         auto q_sess = make_directional_query(12);
-        auto hits_s = sbank.recall({"session:yura:sess_20261214_abc"}, "ZeroDivisionError alpha_pipeline",
+        auto hits_s = sbank.recall({"session:alice:sess_20261214_abc"}, "ZeroDivisionError alpha_pipeline",
                                    q_sess.data(), 8, 5, 64, true, "hybrid");
         check(hits_s.size() == 1 && hits_s[0].episode_id == "chk_001",
               "ephemeral session hybrid recall works");
-        check(sbank.drop_scope("session:yura:sess_20261214_abc"),
+        check(sbank.drop_scope("session:alice:sess_20261214_abc"),
               "drop_scope removes active ephemeral scope");
-        auto hits_after_drop = sbank.recall({"session:yura:sess_20261214_abc"}, "ZeroDivisionError",
+        auto hits_after_drop = sbank.recall({"session:alice:sess_20261214_abc"}, "ZeroDivisionError",
                                             q_sess.data(), 8, 5, 64, true, "hybrid");
         check(hits_after_drop.empty(), "dropped session scope returns zero hits");
-        check(!sbank.drop_scope("session:yura:sess_20261214_abc"),
+        check(!sbank.drop_scope("session:alice:sess_20261214_abc"),
               "second drop_scope returns false cleanly");
         std::printf("  [ok] Ephemeral Session Scopes & drop_scope ACL\n");
     }
@@ -241,23 +242,23 @@ int main() {
         write_atomic(R"({
             "server_secret": "hot-secret-1",
             "principals": {
-                "yura": {"token": "tok_live_yura", "write_scope": "private:yura", "read_scopes": ["private:yura"]}
+                "alice": {"token": "tok_live_alice", "write_scope": "private:alice", "read_scopes": ["private:alice"]}
             }
         })");
 
         LsaAuthRegistry hot_auth;
         hot_auth.load_from_file(acl_file.string());
         check(hot_auth.num_principals() == 1 && hot_auth.generation() == 1, "initial ACL gen=1");
-        auto held_old = hot_auth.authenticate_header("Bearer tok_live_yura");
-        check(held_old != nullptr && held_old->principal_id == "yura", "initial principal ok");
+        auto held_old = hot_auth.authenticate_header("Bearer tok_live_alice");
+        check(held_old != nullptr && held_old->principal_id == "alice", "initial principal ok");
         check(hot_auth.authenticate_header("Bearer tok_bench_01") == nullptr, "bench not yet present");
 
         // Atomic os.replace (inode changes immediately even within same millisecond!)
         write_atomic(R"({
             "server_secret": "hot-secret-1",
             "principals": {
-                "yura":  {"token": "tok_live_yura", "write_scope": "private:yura",  "read_scopes": ["private:yura"]},
-                "bench": {"token": "tok_bench_01",  "write_scope": "private:bench", "read_scopes": ["private:bench"], "ephemeral": true}
+                "alice": {"token": "tok_live_alice", "write_scope": "private:alice", "read_scopes": ["private:alice"]},
+                "bench": {"token": "tok_bench_01",   "write_scope": "private:bench", "read_scopes": ["private:bench"], "ephemeral": true}
             }
         })");
 
@@ -267,16 +268,16 @@ int main() {
               "new bench principal hot-reloaded automatically");
         check(hot_auth.num_principals() == 2 && hot_auth.generation() == 2, "ACL gen=2 after auto hot-reload");
         // Verify old in-flight shared_ptr is still 100% valid (no use-after-free!)
-        check(held_old->principal_id == "yura" && !LsaAuthRegistry::can_drop_scope(*held_old, "private:yura"),
+        check(held_old->principal_id == "alice" && !LsaAuthRegistry::can_drop_scope(*held_old, "private:alice"),
               "in-flight shared_ptr from gen=1 remains valid and non-droppable");
         check(LsaAuthRegistry::can_drop_scope(*p_bench, "private:bench"),
               "ephemeral bench principal CAN drop its own write_scope");
-        check(!LsaAuthRegistry::can_drop_scope(*p_bench, "private:yura"),
+        check(!LsaAuthRegistry::can_drop_scope(*p_bench, "private:alice"),
               "ephemeral bench principal CANNOT drop another principal's scope");
 
         // Write broken JSON -> auto-reload keeps gen=2 active; explicit reload throws cleanly without clobbering
         write_atomic("{ broken json !!!");
-        check(hot_auth.authenticate_header("Bearer tok_live_yura") != nullptr,
+        check(hot_auth.authenticate_header("Bearer tok_live_alice") != nullptr,
               "malformed ACL file on disk must preserve last-known-good Snapshot");
         bool threw = false;
         try {
@@ -292,13 +293,13 @@ int main() {
         write_atomic(R"({
             "server_secret": "hot-secret-1",
             "principals": {
-                "yura": {"token": "tok_live_yura", "write_scope": "private:yura", "read_scopes": ["private:yura"]}
+                "alice": {"token": "tok_live_alice", "write_scope": "private:alice", "read_scopes": ["private:alice"]}
             }
         })");
         g_lsa_acl_reload_requested.store(true, std::memory_order_release);
         check(hot_auth.authenticate_header("Bearer tok_bench_01") == nullptr,
               "removed bench token immediately revoked on hot-reload");
-        check(hot_auth.authenticate_header("Bearer tok_live_yura") != nullptr && hot_auth.num_principals() == 1,
+        check(hot_auth.authenticate_header("Bearer tok_live_alice") != nullptr && hot_auth.num_principals() == 1,
               "permanent token remains active after bench removal");
         std::printf("  [ok] Thread-Safe ACL Hot-Reload (auto stat, bad-JSON guard, SIGHUP, ephemeral drop)\n");
     }

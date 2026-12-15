@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Phase-1 Live RTX 3090 End-to-End Verification Suite for PHOTON-LSA Multi-Tenant Memory.
+Phase-1 Live GPU End-to-End Verification Suite for PHOTON-LSA Multi-Tenant Memory.
 
-Tests against a live `nefon-serve` v0.4.1 instance with `--memory-dir` + `--memory-acl`:
+Tests against a live `nefon-serve` instance with `--memory-dir` + `--memory-acl`:
   Suite 1 — Multi-Tenant Security & Isolation (HTTP):
     - 401 on missing/bad Bearer token (on /v1/memory/* AND /v1/chat/completions)
-    - 403 on cross-tenant write (`vanya` -> `private:yura`)
-    - 403 on cross-tenant read (`vanya` requesting `scopes: ["private:yura"]`)
-    - 0 hits when `vanya` queries `yura`'s exact secret keywords (EN + RU!)
-    - 404 on direct GET /v1/memory/episode/<yura_ep_id> by `vanya` (MemClaw check!)
-    - Shared `shared:family` scope readable by both `yura` and `vanya`
+    - 403 on cross-tenant write (`bob` -> `private:alice`)
+    - 403 on cross-tenant read (`bob` requesting `scopes: ["private:alice"]`)
+    - 0 hits when `bob` queries `alice`'s exact secret keywords (EN + Cyrillic!)
+    - 404 on direct GET /v1/memory/episode/<alice_ep_id> by `bob` (MemClaw check!)
+    - Shared `shared:team` scope readable by both `alice` and `bob`
     - Tombstone (`/v1/memory/forget/<id>`) blocks cross-tenant delete & removes from recall
     - Live `/v1/chat/completions` with Bearer auth + KVGov Boundary Salting works cleanly
   Suite 2 — Live LongMemEval Benchmark (N instances, each isolated as its own tenant!):
@@ -20,10 +20,12 @@ Tests against a live `nefon-serve` v0.4.1 instance with `--memory-dir` + `--memo
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 
 def http_req(url: str, method: str = "GET", body=None, token: str | None = None, timeout: int = 120):
@@ -45,11 +47,11 @@ def http_req(url: str, method: str = "GET", body=None, token: str | None = None,
 
 def run_security_suite(base_url: str, acl: dict) -> None:
     print("\n" + "=" * 84)
-    print("SUITE 1: MULTI-TENANT SECURITY, ACL & ISOLATION (LIVE RTX 3090 HTTP)")
+    print("SUITE 1: MULTI-TENANT SECURITY, ACL & ISOLATION (LIVE GPU HTTP)")
     print("=" * 84)
-    t_yura  = acl["principals"]["yura"]["token"]
-    t_vanya = acl["principals"]["vanya"]["token"]
-    t_fam   = acl["principals"]["family"]["token"]
+    t_alice = acl["principals"]["alice"]["token"]
+    t_bob   = acl["principals"]["bob"]["token"]
+    t_team  = acl["principals"]["team"]["token"]
 
     # 1. Health check
     st, h = http_req(f"{base_url}/health")
@@ -66,72 +68,72 @@ def run_security_suite(base_url: str, acl: dict) -> None:
     assert st == 401, f"Expected 401 on unauth chat, got {st}"
     print("  [ok] 401 Unauthorized enforced uniformly on /v1/memory/* and /v1/chat/completions")
 
-    # 3. Ingest isolated secrets + shared family memory
-    st, r_y = http_req(f"{base_url}/v1/memory/ingest", "POST", {
-        "episode_id": "sec_yura_01",
+    # 3. Ingest isolated secrets + shared team memory
+    st, r_a = http_req(f"{base_url}/v1/memory/ingest", "POST", {
+        "episode_id": "sec_alice_01",
         "timestamp": "2026-12-13 20:00",
-        "text": "Личная заметка Юры: секретный проект Квазар-774 и маршрут на полигон."
-    }, token=t_yura)
-    assert st == 200 and r_y["scope"] == "private:yura", f"Yura ingest failed: {st} {r_y}"
+        "text": "Личная заметка Алисы: секретный проект Квазар-774 и конфиг кластера."
+    }, token=t_alice)
+    assert st == 200 and r_a["scope"] == "private:alice", f"Alice ingest failed: {st} {r_a}"
 
-    st, r_v = http_req(f"{base_url}/v1/memory/ingest", "POST", {
-        "episode_id": "sec_vanya_01",
+    st, r_b = http_req(f"{base_url}/v1/memory/ingest", "POST", {
+        "episode_id": "sec_bob_01",
         "timestamp": "2026-12-13 20:05",
-        "text": "Ваня записал: экзамен по физике в четверг и новый мод для Minecraft."
-    }, token=t_vanya)
-    assert st == 200 and r_v["scope"] == "private:vanya", f"Vanya ingest failed: {st} {r_v}"
+        "text": "Боб записал: экзамен по физике в четверг и новый мод для сервера."
+    }, token=t_bob)
+    assert st == 200 and r_b["scope"] == "private:bob", f"Bob ingest failed: {st} {r_b}"
 
-    st, r_f = http_req(f"{base_url}/v1/memory/ingest", "POST", {
-        "episode_id": "sec_family_01",
+    st, r_t = http_req(f"{base_url}/v1/memory/ingest", "POST", {
+        "episode_id": "sec_team_01",
         "timestamp": "2026-12-13 20:10",
-        "text": "Семейное расписание: Даша выгуливает Чарлика в 08:00 и 19:30, ужин в 20:00."
-    }, token=t_fam)
-    assert st == 200 and r_f["scope"] == "shared:family", f"Family ingest failed: {st} {r_f}"
-    print(f"  [ok] Ingested 3 scoped episodes (gpu_ms={r_y['gpu_ms']}, {r_v['gpu_ms']}, {r_f['gpu_ms']})")
+        "text": "Командное расписание: стендап по релизу в 09:30 и ретроспектива в 18:00."
+    }, token=t_team)
+    assert st == 200 and r_t["scope"] == "shared:team", f"Team ingest failed: {st} {r_t}"
+    print(f"  [ok] Ingested 3 scoped episodes (gpu_ms={r_a['gpu_ms']}, {r_b['gpu_ms']}, {r_t['gpu_ms']})")
 
     # 4. 403 Cross-tenant write & read attempts
     st, _ = http_req(f"{base_url}/v1/memory/ingest", "POST", {
-        "scope": "private:yura", "text": "spoofed write"
-    }, token=t_vanya)
+        "scope": "private:alice", "text": "spoofed write"
+    }, token=t_bob)
     assert st == 403, f"Expected 403 on cross-write, got {st}"
 
     st, _ = http_req(f"{base_url}/v1/memory/recall", "POST", {
-        "query": "Квазар-774", "scopes": ["private:yura"]
-    }, token=t_vanya)
+        "query": "Квазар-774", "scopes": ["private:alice"]
+    }, token=t_bob)
     assert st == 403, f"Expected 403 on cross-read scope, got {st}"
     print("  [ok] 403 Forbidden on cross-tenant write and cross-tenant scope read")
 
     # 5. Zero cross-tenant leakage on normal recall & direct GET-by-id (MemClaw check!)
-    st, rec_v = http_req(f"{base_url}/v1/memory/recall", "POST", {
-        "query": "секретный проект Квазар-774 полигон", "top_k": 10, "mode": "hybrid"
-    }, token=t_vanya)
+    st, rec_b = http_req(f"{base_url}/v1/memory/recall", "POST", {
+        "query": "секретный проект Квазар-774 кластера", "top_k": 10, "mode": "hybrid"
+    }, token=t_bob)
     assert st == 200
-    for hit in rec_v["results"]:
-        assert hit["scope"] != "private:yura" and hit["episode_id"] != "sec_yura_01", f"LEAK: {hit}"
+    for hit in rec_b["results"]:
+        assert hit["scope"] != "private:alice" and hit["episode_id"] != "sec_alice_01", f"LEAK: {hit}"
 
-    st, _ = http_req(f"{base_url}/v1/memory/episode/sec_yura_01", "GET", token=t_vanya)
+    st, _ = http_req(f"{base_url}/v1/memory/episode/sec_alice_01", "GET", token=t_bob)
     assert st == 404, f"Expected 404 (no existence oracle) on cross-GET, got {st}"
 
-    st, ep_y = http_req(f"{base_url}/v1/memory/episode/sec_yura_01", "GET", token=t_yura)
-    assert st == 200 and ep_y["episode_id"] == "sec_yura_01"
+    st, ep_a = http_req(f"{base_url}/v1/memory/episode/sec_alice_01", "GET", token=t_alice)
+    assert st == 200 and ep_a["episode_id"] == "sec_alice_01"
     print("  [ok] 0% cross-tenant leakage on /recall and direct GET /episode/:id")
 
-    # 6. Shared family scope readable by Vanya + Yura
-    st, fam_v = http_req(f"{base_url}/v1/memory/recall", "POST", {
-        "query": "Когда Даша выгуливает Чарлика?", "top_k": 5, "mode": "hybrid"
-    }, token=t_vanya)
-    assert st == 200 and fam_v["results"] and fam_v["results"][0]["episode_id"] == "sec_family_01", f"Family recall failed: {fam_v}"
-    print(f"  [ok] Shared family memory recalled by vanya at #1 (recall_ms={fam_v['recall_ms']}ms, gpu_q_ms={fam_v['gpu_q_ms']}ms)")
+    # 6. Shared team scope readable by Bob + Alice
+    st, team_b = http_req(f"{base_url}/v1/memory/recall", "POST", {
+        "query": "Когда проходит стендап и ретроспектива?", "top_k": 5, "mode": "hybrid"
+    }, token=t_bob)
+    assert st == 200 and team_b["results"] and team_b["results"][0]["episode_id"] == "sec_team_01", f"Team recall failed: {team_b}"
+    print(f"  [ok] Shared team memory recalled by bob at #1 (recall_ms={team_b['recall_ms']}ms, gpu_q_ms={team_b['gpu_q_ms']}ms)")
 
     # 7. Forget (tombstone) isolation
-    st, _ = http_req(f"{base_url}/v1/memory/forget/sec_yura_01", "POST", {}, token=t_vanya)
-    assert st == 404, f"Vanya must not forget Yura's episode, got {st}"
-    st, fg = http_req(f"{base_url}/v1/memory/forget/sec_yura_01", "POST", {}, token=t_yura)
+    st, _ = http_req(f"{base_url}/v1/memory/forget/sec_alice_01", "POST", {}, token=t_bob)
+    assert st == 404, f"Bob must not forget Alice's episode, got {st}"
+    st, fg = http_req(f"{base_url}/v1/memory/forget/sec_alice_01", "POST", {}, token=t_alice)
     assert st == 200 and fg.get("forgotten") is True
-    st, after_y = http_req(f"{base_url}/v1/memory/recall", "POST", {
+    st, after_a = http_req(f"{base_url}/v1/memory/recall", "POST", {
         "query": "Квазар-774", "top_k": 5, "mode": "hybrid"
-    }, token=t_yura)
-    assert all(h["episode_id"] != "sec_yura_01" for h in after_y["results"]), f"Tombstoned episode returned: {after_y}"
+    }, token=t_alice)
+    assert all(h["episode_id"] != "sec_alice_01" for h in after_a["results"]), f"Tombstoned episode returned: {after_a}"
     print("  [ok] Tombstone (/forget) isolated and immediately respected on recall")
 
     # 8. Live authenticated chat completion (exercises KVGov Boundary Salting path)
@@ -142,7 +144,7 @@ def run_security_suite(base_url: str, acl: dict) -> None:
         ],
         "max_tokens": 16,
         "temperature": 0.0
-    }, token=t_yura)
+    }, token=t_alice)
     assert st == 200 and chat_r.get("choices"), f"Chat completion failed: {st} {chat_r}"
     print("  [ok] Authenticated /v1/chat/completions with KVGov Boundary Salting succeeded")
 
@@ -230,10 +232,14 @@ def run_lme_live_suite(base_url: str, acl: dict, data_file: str, limit: int, use
 
 
 def main():
+    default_lme = os.environ.get(
+        "LME_DATA",
+        str(Path.home() / "LongMemEval" / "data" / "longmemeval_s_cleaned.json"),
+    )
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8912")
     ap.add_argument("--acl", required=True)
-    ap.add_argument("--data", default="/home/hermes/LongMemEval/data/longmemeval_s_cleaned.json")
+    ap.add_argument("--data", default=default_lme)
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--no-photon", action="store_true")
     args = ap.parse_args()

@@ -18,7 +18,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-HERMES_ROOT = "/home/hermes/.hermes/hermes-agent"
+HERMES_ROOT = os.environ.get("HERMES_ROOT", str(Path.home() / ".hermes" / "hermes-agent"))
 if HERMES_ROOT not in sys.path:
     sys.path.insert(0, HERMES_ROOT)
 
@@ -62,9 +62,9 @@ def _chat_completion(messages: list[dict], tools: list[dict]) -> dict:
 
 
 def main() -> None:
-    tmp_home = Path(tempfile.mkdtemp(prefix="nefon_ctx_test_", dir="/home/hermes/.hermes/cache/scratch"))
+    tmp_home = Path(tempfile.mkdtemp(prefix="nefon_ctx_test_"))
     try:
-        plugin_dir = Path("/home/hermes/llm/nefon-lsa/hermes-plugin/nefon_context")
+        plugin_dir = Path(__file__).resolve().parent.parent / "hermes-plugin" / "nefon_context"
         mod = _load_plugin_module(plugin_dir)
         NefonContextEngine = mod.NefonContextEngine
 
@@ -96,7 +96,7 @@ def main() -> None:
             {"role": "system", "content": "You are a helpful coding assistant."},
             {"role": "user", "content": "Прогони диагностику всех сервисов и найди причину падения пайплайна."},
         ]
-        secret_needle = "CRITICAL_ROOT_CAUSE_LINE_774: ZeroDivisionError in module alpha_telemetry_sync.py (код ошибки БПЛА-404)"
+        secret_needle = "CRITICAL_ROOT_CAUSE_LINE_774: ZeroDivisionError in module alpha_telemetry_sync.py (код ошибки СЕРВЕР-404)"
         for idx in range(8):
             call_id = f"call_{idx:03d}"
             msgs.append({
@@ -135,7 +135,7 @@ def main() -> None:
         by_id = json.loads(clone.handle_tool_call("nefon_session_recall", {"chunk_id": "chk_0001"}))
         assert secret_needle in by_id["content"], "exact lossless chunk recovery failed"
 
-        by_query = json.loads(clone.handle_tool_call("nefon_session_recall", {"query": "ZeroDivisionError БПЛА-404"}))
+        by_query = json.loads(clone.handle_tool_call("nefon_session_recall", {"query": "ZeroDivisionError СЕРВЕР-404"}))
         assert by_query["results"] and by_query["results"][0]["chunk_id"] == "chk_0001"
         print("[PASS 2/5] Reversible Observation Masking + `nefon_session_recall` (exact ID + RU/EN BM25)")
 

@@ -109,7 +109,7 @@ def main() -> None:
     ap.add_argument("--hermes-home", default=os.path.expanduser("~/.hermes"))
     ap.add_argument(
         "--plugin-src",
-        default="/home/hermes/llm/nefon-lsa/hermes-plugin/nefon_context",
+        default=str(Path(__file__).resolve().parent.parent / "hermes-plugin" / "nefon_context"),
     )
     ap.add_argument("--engine-name", default="nefon_context")
     ap.add_argument("--identical-halt-after", type=int, default=5)

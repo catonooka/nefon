@@ -78,10 +78,10 @@ NEFON_TIER2_VRAM_OPT=1 \
 NEFON_T2_VRAM_IDX=1 \
 NEFON_T2_CACHE_BLKS=8192 \
 ./nefon-serve \
-  --model /home/aisever/models/qwen4-35b-a3b-ablit-exl3 \
-  --model-id qwen4-35b-a3b-heretic-exl3-4bpw \
-  --dfly2 /home/aisever/hyperfold-data/dfly2_qwen4_130m.hfd --draft-k 5 \
-  --photon /home/aisever/hyperfold-data/photon_qwen4_adapter.hfp \
+  --model /path/to/qwen4-35b-a3b-exl3 \
+  --model-id qwen4-35b-a3b \
+  --dfly2 /path/to/dfly2_qwen4_130m.hfd --draft-k 5 \
+  --photon /path/to/photon_qwen4_adapter.hfp \
     --photon-threshold 16384 --photon-front-exact 8192 --photon-lazy-bursts 0 \
   --tier2-kv \
   --prefix-ring-gib 16 \

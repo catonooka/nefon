@@ -24,8 +24,8 @@ from pathlib import Path
 
 import numpy as np
 
-# Make yf/latent-sparse-attention importable
-LSA_SRC = "/home/hermes/llm/latent-sparse-attention/src"
+# Optional local latent-sparse-attention checkout for Stage-0 comparison
+LSA_SRC = os.environ.get("LSA_SRC", str(Path.home() / "llm" / "latent-sparse-attention" / "src"))
 if os.path.isdir(LSA_SRC) and LSA_SRC not in sys.path:
     sys.path.insert(0, LSA_SRC)
 
@@ -402,14 +402,22 @@ def eval_dumped(dump_dir: str, meta_file: str) -> None:
 
 
 def main():
+    import tempfile
+    tmp_base = Path(tempfile.gettempdir())
     ap = argparse.ArgumentParser()
     ap.add_argument("--prepare", action="store_true")
     ap.add_argument("--eval", action="store_true")
-    ap.add_argument("--data", default="/home/hermes/LongMemEval/data/longmemeval_s_cleaned.json")
+    ap.add_argument(
+        "--data",
+        default=os.environ.get(
+            "LME_DATA",
+            str(Path.home() / "LongMemEval" / "data" / "longmemeval_s_cleaned.json"),
+        ),
+    )
     ap.add_argument("--limit", type=int, default=10)
-    ap.add_argument("--jsonl", default="/home/hermes/.hermes/cache/scratch/lme10_input.jsonl")
-    ap.add_argument("--meta", default="/home/hermes/.hermes/cache/scratch/lme10_meta.json")
-    ap.add_argument("--dump-dir", default="/home/hermes/.hermes/cache/scratch/lme10_dump")
+    ap.add_argument("--jsonl", default=str(tmp_base / "lme10_input.jsonl"))
+    ap.add_argument("--meta", default=str(tmp_base / "lme10_meta.json"))
+    ap.add_argument("--dump-dir", default=str(tmp_base / "lme10_dump"))
     args = ap.parse_args()
 
     if args.prepare:

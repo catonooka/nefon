@@ -324,7 +324,10 @@ def main() -> int:
     )
     ap.add_argument(
         "--data",
-        default="/home/hermes/LongMemEval/data/longmemeval_s_cleaned.json",
+        default=os.environ.get(
+            "LME_DATA",
+            str(Path.home() / "LongMemEval" / "data" / "longmemeval_s_cleaned.json"),
+        ),
         help="LongMemEval JSON dataset path",
     )
     ap.add_argument("--limit", type=int, default=10, help="Number of LongMemEval instances to evaluate")
