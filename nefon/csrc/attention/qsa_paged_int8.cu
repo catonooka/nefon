@@ -3648,6 +3648,67 @@ void qsa_tier2_clock_resolve_kernel(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int raw_n = (s_raw_cnt < cap_miss) ? s_raw_cnt : cap_miss;
+    if (raw_n <= 0) return;
+
+    // 2. 256-thread parallel 4-pass Exponential-Decay Scan-Resistant CLOCK-LFU (ref in 0..7, decay r >>= 1)!
+    //    One-hit-wonder blocks enter with ref=0 and are evicted first; recurrent hot blocks (ref=4..7)
+    //    survive up to 3 sweeps (7->3->1->0) protecting them from prefill scan pollution with <=4 passes!
+    const int hand0 = s_hand;
+    const int max_off = cache_slots * 4;
+    int final_off = 0;
+    for (int off = 0; off < max_off; off += 256) {
+        const int step_idx = off + tid;
+        if (step_idx < max_off) {
+            int s = hand0 + step_idx;
+            while (s >= cache_slots) s -= cache_slots;
+            if (d_slot_gen[s] != cur_gen) {
+                const uint8_t r = d_slot_ref[s];
+                if (r == 0u) {
+                    const int k = atomicAdd(&s_alloc_cnt, 1);
+                    if (k < raw_n) {
+                        const int cb = s_raw_miss[k];
+                        const int old_cb = d_slot_to_blk[s];
+                        if (old_cb >= 0 && old_cb < cold_max_blocks) {
+                            d_blk_to_slot[old_cb] = -1;
+                        }
+                        d_slot_to_blk[s]  = cb;
+                        d_blk_to_slot[cb] = s;
+                        d_slot_ref[s]     = 0u; // scan-resistant: must be hit again to earn ref>0!
+                        d_slot_gen[s]     = cur_gen;
+                        d_miss_cb[k]      = cb;
+                        d_miss_slot[k]    = s;
+                    }
+                } else {
+                    d_slot_ref[s] = r >> 1;
+                }
+            }
+        }
+        __syncthreads();
+        final_off = off + 256;
+        if (s_alloc_cnt >= raw_n) break;
+    }
+
+    const int mc = (s_alloc_cnt < raw_n) ? s_alloc_cnt : raw_n;
+    // Revert any unallocated misses (if cache saturated with cur_gen) from -2 -> -1
+    for (int k = mc + tid; k < raw_n; k += 256) {
+        const int cb = s_raw_miss[k];
+        if (d_blk_to_slot[cb] == -2) {
+            d_blk_to_slot[cb] = -1;
+        }
+    }
+    if (tid == 0) {
+        *d_clock_hand = (hand0 + final_off) % cache_slots;
+        *d_miss_cnt   = mc;
+    }
+}
+
 // Qwen4 QSA KVarN (K4V2 / K4V4, G=128, D=256) KV Write, Flush & Attention
 // ============================================================================
 namespace {
@@ -4237,63 +4298,23 @@ void qsa_gqa8_splitkv_kvarn_attend_kernel(
             }
         }
     }
-    __syncthreads();
 
-    const int raw_n = (s_raw_cnt < cap_miss) ? s_raw_cnt : cap_miss;
-    if (raw_n <= 0) return;
-
-    // 2. 256-thread parallel 4-pass Exponential-Decay Scan-Resistant CLOCK-LFU (ref in 0..7, decay r >>= 1)!
-    //    One-hit-wonder blocks enter with ref=0 and are evicted first; recurrent hot blocks (ref=4..7)
-    //    survive up to 3 sweeps (7->3->1->0) protecting them from prefill scan pollution with <=4 passes!
-    const int hand0 = s_hand;
-    const int max_off = cache_slots * 4;
-    int final_off = 0;
-    for (int off = 0; off < max_off; off += 256) {
-        const int step_idx = off + tid;
-        if (step_idx < max_off) {
-            int s = hand0 + step_idx;
-            while (s >= cache_slots) s -= cache_slots;
-            if (d_slot_gen[s] != cur_gen) {
-                const uint8_t r = d_slot_ref[s];
-                if (r == 0u) {
-                    const int k = atomicAdd(&s_alloc_cnt, 1);
-                    if (k < raw_n) {
-                        const int cb = s_raw_miss[k];
-                        const int old_cb = d_slot_to_blk[s];
-                        if (old_cb >= 0 && old_cb < cold_max_blocks) {
-                            d_blk_to_slot[old_cb] = -1;
-                        }
-                        d_slot_to_blk[s]  = cb;
-                        d_blk_to_slot[cb] = s;
-                        d_slot_ref[s]     = 0u; // scan-resistant: must be hit again to earn ref>0!
-                        d_slot_gen[s]     = cur_gen;
-                        d_miss_cb[k]      = cb;
-                        d_miss_slot[k]    = s;
-                    }
-                } else {
-                    d_slot_ref[s] = r >> 1;
-                }
-            }
-        }
-        __syncthreads();
-        final_off = off + 256;
-        if (s_alloc_cnt >= raw_n) break;
+    if (sum_e > 0.0f) {
+        kvarn::fwht_warp<D>(acc, lane);
     }
 
-    const int mc = (s_alloc_cnt < raw_n) ? s_alloc_cnt : raw_n;
-    // Revert any unallocated misses (if cache saturated with cur_gen) from -2 -> -1
-    for (int k = mc + tid; k < raw_n; k += 256) {
-        const int cb = s_raw_miss[k];
-        if (d_blk_to_slot[cb] == -2) {
-            d_blk_to_slot[cb] = -1;
-        }
+    const size_t slot = (static_cast<size_t>(m) * 16 + qh) * S_SPLITS + split;
+    if (lane == 0) {
+        p_max[slot] = max_l;
+        p_sum[slot] = sum_e;
     }
-    if (tid == 0) {
-        *d_clock_hand = (hand0 + final_off) % cache_slots;
-        *d_miss_cnt   = mc;
-    }
+    *reinterpret_cast<float4*>(p_acc + slot * D + d0)     = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    *reinterpret_cast<float4*>(p_acc + slot * D + d0 + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
 }
 
+// Tier2 cache fetch: copy missed cold blocks from tier2 (KVarN int8 + half scales) into the
+// hot int8 cache slots chosen by qsa_tier2_clock_resolve_kernel. 256 threads/CTA: warps 0..3
+// move K+Ks while warps 4..7 move V+Vs concurrently for 2x PCIe memory-level parallelism.
 __global__ __launch_bounds__(256)
 void qsa_tier2_cache_fetch_kernel(
     const int32_t* __restrict__ d_miss_cb,
@@ -4310,7 +4331,6 @@ void qsa_tier2_cache_fetch_kernel(
 ) {
     const int n_miss = *d_miss_cnt;
     if (n_miss <= 0) return;
-    // 256 threads/CTA: warps 0..3 fetch K+Ks while warps 4..7 fetch V+Vs simultaneously (2x PCIe MLP!)
     const int tid  = threadIdx.x;
     const int lane = tid & 127;
     const bool is_v = (tid >= 128);
@@ -4333,20 +4353,6 @@ void qsa_tier2_cache_fetch_kernel(
                 reinterpret_cast<const uint32_t*>(src_sc_base + src_sc)[lane];
         }
     }
-}
-
-
-    if (sum_e > 0.0f) {
-        kvarn::fwht_warp<D>(acc, lane);
-    }
-
-    const size_t slot = (static_cast<size_t>(m) * 16 + qh) * S_SPLITS + split;
-    if (lane == 0) {
-        p_max[slot] = max_l;
-        p_sum[slot] = sum_e;
-    }
-    *reinterpret_cast<float4*>(p_acc + slot * D + d0)     = make_float4(acc[0], acc[1], acc[2], acc[3]);
-    *reinterpret_cast<float4*>(p_acc + slot * D + d0 + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
 }
 
 // Prefill GQA-8 attention for Qwen4 KVarN (dense <= 2051 tok or Top-512 sparse <= 2048 tok/query).
