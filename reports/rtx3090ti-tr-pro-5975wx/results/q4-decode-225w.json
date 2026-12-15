@@ -1,0 +1,163 @@
+{
+ "label": "q4-decode-225w",
+ "time": "2026-12-14 10:28:01",
+ "prefill": [],
+ "decode": [
+  {
+   "in": 58,
+   "out": 1500,
+   "ttft": 0.06,
+   "decode": 187.6,
+   "prefill": 1032,
+   "text": "# LRU Cache with TTL Expiry — Production Implementation & Tests\n\n## `lru_ttl_cache.py`\n\n```python\n\"\"\"Thread-safe LRU cache with per-entry TTL (time-to-live) expiry.\n\nFeatures\n--------\n* **LRU eviction** – least-recently-used entries are evicted when the\n  cache exceeds *max_size*.\n* **TTL expiry** –",
+   "log": "[Req #27] in=58(hit=13) out=1500 dec=187.6 tok/s | prefill=43ms | spec=614 m1=70 acc=1.33 | T=0.60 stream=1",
+   "k": "code_lru",
+   "think": false
+  },
+  {
+   "in": 54,
+   "out": 1500,
+   "ttft": 0.05,
+   "decode": 181.4,
+   "prefill": 990,
+   "text": "```rust\n// ──────────────────────────────────────────────────────────────\n//  Generic Binary Search Tree with insert, delete, in-order\n//  iteration, and height-balance checking.\n// ──────────────────────────────────────────────────────────────\n\nuse std::iter::IntoIterator;\n\n// ─── Node ────────────",
+   "log": "[Req #28] in=54(hit=13) out=1500 dec=181.4 tok/s | prefill=54ms | spec=639 m1=100 acc=1.19 | T=0.60 stream=1",
+   "k": "code_rust",
+   "think": false
+  },
+  {
+   "in": 54,
+   "out": 1500,
+   "ttft": 0.05,
+   "decode": 178.9,
+   "prefill": 1069,
+   "text": "```typescript\n// ─── src/types.ts ────────────────────────────────────────────────────────────\n\nexport interface Todo {\n  id: string;\n  title: string;\n  description: string;\n  completed: boolean;\n  createdAt: Date;\n  updatedAt: Date;\n}\n\nexport type CreateTodoInput = {\n  title: string;\n  description?",
+   "log": "[Req #29] in=54(hit=13) out=1500 dec=178.9 tok/s | prefill=50ms | spec=617 m1=130 acc=1.22 | T=0.60 stream=1",
+   "k": "code_refactor",
+   "think": false
+  },
+  {
+   "in": 59,
+   "out": 1500,
+   "ttft": 0.05,
+   "decode": 198.2,
+   "prefill": 1086,
+   "text": "# Tiled Matrix Multiplication in CUDA C++\n\n## Complete Source Code\n\n```cuda\n%%writefile matmul_tiled.cu\n#include <cstdio>\n#include <cstdlib>\n#include <cmath>\n#include <cuda_runtime.h>\n\n// ──────────────────────────────────────────────\n//  Error-checking macro\n// ─────────────────────────────────────",
+   "log": "[Req #30] in=59(hit=13) out=1500 dec=198.2 tok/s | prefill=54ms | spec=590 m1=40 acc=1.48 | T=0.60 stream=1",
+   "k": "code_cuda",
+   "think": false
+  },
+  {
+   "in": 50,
+   "out": 1096,
+   "ttft": 0.05,
+   "decode": 131.8,
+   "prefill": 928,
+   "text": "# The Correspondence\n\nMaren had kept the Aldabra Light for eleven years without incident. The rock rose forty feet from the Atlantic, and the tower stood a hundred and twelve, white paint flaking in long vertical strips that looked, from certain angles, like something weeping. She'd grown fond of th",
+   "log": "[Req #31] in=50(hit=13) out=1096 dec=131.8 tok/s | prefill=53ms | spec=273 m1=726 acc=0.35 | T=0.60 stream=1",
+   "k": "prose_story",
+   "think": false
+  },
+  {
+   "in": 49,
+   "out": 1115,
+   "ttft": 0.05,
+   "decode": 134.4,
+   "prefill": 964,
+   "text": "# Why Mixture-of-Experts Architectures Changed Local LLM Inference Economics\n\n## The Problem MoE Solved\n\nFor years, running a large language model on your own hardware meant accepting a brutal tradeoff: either you bought enough VRAM to hold every parameter in memory, or you accepted sluggish inferen",
+   "log": "[Req #32] in=49(hit=13) out=1115 dec=134.4 tok/s | prefill=50ms | spec=305 m1=671 acc=0.45 | T=0.60 stream=1",
+   "k": "prose_essay",
+   "think": false
+  },
+  {
+   "in": 45,
+   "out": 806,
+   "ttft": 0.05,
+   "decode": 129.5,
+   "prefill": 884,
+   "text": "**Chợ quê ngày Tết**\n\nGiao thừa vừa qua, trời đất như vừa trút bỏ một lớp bụi cũ. Sương còn đọng trên lá chuối, con đường đất đỏ dẫn ra chợ còn ẩm và thơm mùi rạ mới đốt. Tôi theo mẹ đạp xe ra chợ quê phiên Tết – cái buổi mà mọi thứ đều rộn ràng hơn một chút, náo nhiệt hơn một chút, như chính không ",
+   "log": "[Req #33] in=45(hit=13) out=806 dec=129.5 tok/s | prefill=50ms | spec=152 m1=623 acc=0.20 | T=0.60 stream=1",
+   "k": "prose_vi",
+   "think": false
+  },
+  {
+   "in": 57,
+   "out": 1500,
+   "ttft": 0.07,
+   "decode": 144.0,
+   "prefill": 763,
+   "text": "The user wants a production-quality LRU cache with TTL expiry, thread safety, and full type hints, plus pytest tests. Let me write a clean, well-documented implementation.\n\nKey design decisions:\n- Use `collections.OrderedDict` or a doubly-linked list + dict for O(1) operations. OrderedDict is simple",
+   "log": "[Req #34] in=57(hit=0) out=1500 dec=144.0 tok/s | prefill=74ms | spec=555 m1=572 acc=0.68 | T=0.60 stream=1",
+   "k": "code_lru",
+   "think": true
+  },
+  {
+   "in": 53,
+   "out": 1500,
+   "ttft": 0.05,
+   "decode": 165.8,
+   "prefill": 974,
+   "text": "The user is asking for a generic binary search tree (BST) in Rust. It should have insert, delete, an in-order iterator, and a height balance check, with doc comments and a demo main().\n\nLet me write a clean implementation:\n\n- `struct BST<T: Ord>` with a `Node` that has a value, left, and right.\n- `i",
+   "log": "[Req #35] in=53(hit=13) out=1500 dec=165.8 tok/s | prefill=54ms | spec=662 m1=184 acc=0.99 | T=0.60 stream=1",
+   "k": "code_rust",
+   "think": true
+  },
+  {
+   "in": 53,
+   "out": 1500,
+   "ttft": 0.05,
+   "decode": 140.6,
+   "prefill": 1011,
+   "text": "TypeScript Express REST API for todo app: CRUD endpoints, zod validation, error middleware, in-memory repository. Full code only.\n\nLet me write clean, complete code. I'll structure it as a single file or a few files. \"Full code only\" — I'll give the code with minimal commentary. Maybe multiple files",
+   "log": "[Req #36] in=53(hit=13) out=1500 dec=140.6 tok/s | prefill=52ms | spec=544 m1=612 acc=0.63 | T=0.60 stream=1",
+   "k": "code_refactor",
+   "think": true
+  },
+  {
+   "in": 58,
+   "out": 1500,
+   "ttft": 0.05,
+   "decode": 188.8,
+   "prefill": 1101,
+   "text": "The user wants a complete CUDA C++ program: tiled matrix multiplication using shared memory, host code that performs allocation, timing measurement via cudaEvents, and verification against a CPU reference implementation. Provide complete code with explanations.# Tiled Matrix Multiplication in CUDA\n\n",
+   "log": "[Req #37] in=58(hit=13) out=1500 dec=188.8 tok/s | prefill=52ms | spec=616 m1=28 acc=1.39 | T=0.60 stream=1",
+   "k": "code_cuda",
+   "think": true
+  },
+  {
+   "in": 49,
+   "out": 1500,
+   "ttft": 0.05,
+   "decode": 133.0,
+   "prefill": 947,
+   "text": "The user wants a 900-word short story about a lighthouse keeper who discovers the light has been signaling to someone across the sea. Let me write something atmospheric and literary, with a good arc. Around 900 words.\n\nLet me think about the story. A lighthouse keeper — isolated, meticulous. Discove",
+   "log": "[Req #38] in=49(hit=13) out=1500 dec=133.0 tok/s | prefill=51ms | spec=429 m1=867 acc=0.47 | T=0.60 stream=1",
+   "k": "prose_story",
+   "think": true
+  },
+  {
+   "in": 48,
+   "out": 1500,
+   "ttft": 0.05,
+   "decode": 136.4,
+   "prefill": 947,
+   "text": "The user wants a detailed essay, about 800 words, on why mixture-of-experts (MoE) architectures changed local LLM inference economics. Let me write a substantive, well-organized essay.\n\nKey points to cover:\n1. What MoE is — sparse activation, routing, experts, shared experts, dense vs sparse\n2. The ",
+   "log": "[Req #39] in=48(hit=13) out=1500 dec=136.4 tok/s | prefill=50ms | spec=487 m1=738 acc=0.56 | T=0.60 stream=1",
+   "k": "prose_essay",
+   "think": true
+  },
+  {
+   "in": 44,
+   "out": 1284,
+   "ttft": 0.05,
+   "decode": 133.3,
+   "prefill": 939,
+   "text": "The user wants an essay of about 700 words in Vietnamese about a countryside market on Tet (Lunar New Year). Let me write a beautiful, descriptive, literary essay in Vietnamese. Around 700 words — I should aim for roughly that, maybe 650-750 words.\n\nLet me craft it with vivid imagery: the early morn",
+   "log": "[Req #40] in=44(hit=13) out=1284 dec=133.3 tok/s | prefill=46ms | spec=302 m1=845 acc=0.45 | T=0.60 stream=1",
+   "k": "prose_vi",
+   "think": true
+  }
+ ],
+ "power_limit_w": 225,
+ "nefon_version": "0.4.1"
+}

@@ -135,6 +135,8 @@ struct EngineRuntimeConfig {
     // 0 = disable decode-time bursts for max decode throughput after prefill/probe refresh).
     int photon_lazy_bursts = -1;
     int photon_lazy_tiles  = -1;
+    // KV cache quantization mode ("int8" default, "kvarn-k4v2", or "kvarn-k4v4")
+    std::string kv_cache_mode = "int8";
 };
 
 } // namespace hf

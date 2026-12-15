@@ -103,12 +103,29 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     const int T = opts_.max_chunk_tokens;
 
     // Allocate per-logical-layer KV caches and conv states (48 logical layers)
+    if (opts_.kvarn_mode == kvarn::KVarNMode::OFF) {
+        if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+            kvarn::KVarNMode parsed = kvarn::KVarNMode::OFF;
+            if (kvarn::parse_kvarn_mode(env_kv, parsed)) {
+                opts_.kvarn_mode = parsed;
+            }
+        }
+    }
     if (const char* env_bf16_kv = std::getenv("NEFON_INK2_BF16_KV"); env_bf16_kv && env_bf16_kv[0] == '1') {
         opts_.int8_global_kv = false;
+        opts_.kvarn_mode = kvarn::KVarNMode::OFF;
     }
     sparse_global_kv_ = true;
     if (const char* env_sp = std::getenv("NEFON_INK2_SPARSE_KV"); env_sp && env_sp[0] == '0') {
         sparse_global_kv_ = false;
+    }
+    const bool use_kvarn_global = (opts_.kvarn_mode != kvarn::KVarNMode::OFF) && (D == 128);
+    const int kvarn_v_bits = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+    const kvarn::KVarNTileLayout kvarn_layout = kvarn::KVarNTileLayout::make(128, 4, kvarn_v_bits);
+    if (use_kvarn_global) {
+        kvarn_max_batch_tiles_ = std::max(1, (T + 127) / 128);
+        d_kvarn_rot_scratch_ = arena_.alloc_typed<float>(
+            (size_t)kvarn_max_batch_tiles_ * H_kv * kvarn::KVARN_GROUP * D, "kvarn_rot_scratch");
     }
     logical_states_.resize(schedule_.size());
     for (size_t idx = 0; idx < schedule_.size(); ++idx) {
@@ -116,11 +133,23 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
         auto& st = logical_states_[idx];
         st.physical_idx = sl.phys_layer;
         st.is_global    = !sl.is_local;
-        st.use_int8_kv  = st.is_global && opts_.int8_global_kv && (D == 128);
+        st.use_kvarn_kv = st.is_global && use_kvarn_global;
+        st.use_int8_kv  = st.is_global && !st.use_kvarn_kv && opts_.int8_global_kv && (D == 128);
         st.cache_slots  = st.is_global ? opts_.max_seq_len : cfg.sliding_window_size;
 
         const size_t kv_elems = (size_t)st.cache_slots * H_kv * D;
-        if (st.use_int8_kv) {
+        if (st.use_kvarn_kv) {
+            st.kvarn_num_tiles  = (st.cache_slots + kvarn::KVARN_GROUP - 1) / kvarn::KVARN_GROUP;
+            st.kvarn_tile_bytes = kvarn_layout.tile_bytes;
+            const size_t tile_pool_bytes = (size_t)st.kvarn_num_tiles * H_kv * st.kvarn_tile_bytes;
+            const size_t buf128_elems    = (size_t)kvarn::KVARN_GROUP * H_kv * D;
+            const size_t buf256_elems    = (size_t)(2 * kvarn::KVARN_GROUP) * H_kv * D;
+            st.kvarn_tiles  = arena_.alloc_typed<uint8_t>(tile_pool_bytes, "kv_global_kvarn");
+            st.k_kvarn_sink = arena_.alloc_typed<__nv_bfloat16>(buf128_elems, "kv_kvarn_sink_k");
+            st.v_kvarn_sink = arena_.alloc_typed<__nv_bfloat16>(buf128_elems, "kv_kvarn_sink_v");
+            st.k_kvarn_tail = arena_.alloc_typed<__nv_bfloat16>(buf256_elems, "kv_kvarn_tail_k");
+            st.v_kvarn_tail = arena_.alloc_typed<__nv_bfloat16>(buf256_elems, "kv_kvarn_tail_v");
+        } else if (st.use_int8_kv) {
             const size_t sc_elems = (size_t)st.cache_slots * H_kv * 4;
             st.k_cache_i8 = arena_.alloc_typed<int8_t>(kv_elems, "kv_global_k_i8");
             st.v_cache_i8 = arena_.alloc_typed<int8_t>(kv_elems, "kv_global_v_i8");
@@ -221,6 +250,8 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
         for (const auto& st : logical_states_) {
             if (!st.is_global) {
                 snap_bytes += 2 * (size_t)st.cache_slots * H_kv * D * sizeof(__nv_bfloat16);
+            } else if (st.use_kvarn_kv) {
+                snap_bytes += 2 * (size_t)(2 * kvarn::KVARN_GROUP) * H_kv * D * sizeof(__nv_bfloat16);
             }
             snap_bytes += 2 * kv_conv_bytes + 2 * h_conv_bytes;
         }
@@ -235,11 +266,14 @@ void Inkling2Engine::init(const std::string& model_dir, const Inkling2EngineOpti
     // Inkling2Engine itself performs zero allocations after init().
     reset_cache();
 
+    const char* kv_label = use_kvarn_global
+        ? kvarn::kvarn_mode_name(opts_.kvarn_mode)
+        : (opts_.int8_global_kv ? "INT8" : "BF16");
     std::printf("[Inkling2Engine] Ready. Total arena used: %.2f GiB / %.2f GiB (max_seq=%d, chunk=%d, global_kv=%s)\n",
                 double(arena_.used()) / (1024.0 * 1024.0 * 1024.0),
                 double(arena_.capacity()) / (1024.0 * 1024.0 * 1024.0),
                 opts_.max_seq_len, opts_.max_chunk_tokens,
-                opts_.int8_global_kv ? "INT8" : "BF16");
+                kv_label);
 }
 
 void Inkling2Engine::reset_cache() {
@@ -270,6 +304,12 @@ void Inkling2Engine::save_prefix_snapshot(int slot) {
             dst += ring_bytes;
             HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.v_cache, ring_bytes, cudaMemcpyDeviceToDevice, stream_));
             dst += ring_bytes;
+        } else if (st.use_kvarn_kv) {
+            const size_t tail_bytes = (size_t)(2 * kvarn::KVARN_GROUP) * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+            HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.k_kvarn_tail, tail_bytes, cudaMemcpyDeviceToDevice, stream_));
+            dst += tail_bytes;
+            HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.v_kvarn_tail, tail_bytes, cudaMemcpyDeviceToDevice, stream_));
+            dst += tail_bytes;
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(dst, st.k_conv_state, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
         dst += kv_conv_bytes;
@@ -296,6 +336,12 @@ void Inkling2Engine::restore_prefix_snapshot(int slot) {
             src += ring_bytes;
             HF_CUDA_CHECK(cudaMemcpyAsync(st.v_cache, src, ring_bytes, cudaMemcpyDeviceToDevice, stream_));
             src += ring_bytes;
+        } else if (st.use_kvarn_kv) {
+            const size_t tail_bytes = (size_t)(2 * kvarn::KVARN_GROUP) * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.k_kvarn_tail, src, tail_bytes, cudaMemcpyDeviceToDevice, stream_));
+            src += tail_bytes;
+            HF_CUDA_CHECK(cudaMemcpyAsync(st.v_kvarn_tail, src, tail_bytes, cudaMemcpyDeviceToDevice, stream_));
+            src += tail_bytes;
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(st.k_conv_state, src, kv_conv_bytes, cudaMemcpyDeviceToDevice, stream_));
         src += kv_conv_bytes;
@@ -349,7 +395,9 @@ bool Inkling2Engine::save_session(
     hdr.version = 1;
     hdr.cur_pos = cur_pos_;
     hdr.num_logical = uint32_t(logical_states_.size());
-    hdr.int8_global_kv = opts_.int8_global_kv ? 1u : 0u;
+    hdr.int8_global_kv = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
+                       : (opts_.kvarn_mode == kvarn::KVarNMode::K4V4) ? 3u
+                       : (opts_.int8_global_kv ? 1u : 0u);
     hdr.cached_len = cached_tokens.size();
     for (int s = 0; s < NUM_PREFIX_SNAPS; ++s) {
         hdr.snap_pos[s] = prefix_snaps_[s].pos;
@@ -384,7 +432,15 @@ bool Inkling2Engine::save_session(
     for (const auto& st : logical_states_) {
         if (st.is_global) {
             const size_t kv_elems = (size_t)cur_pos_ * cfg.num_key_value_heads * cfg.head_dim;
-            if (st.use_int8_kv) {
+            if (st.use_kvarn_kv) {
+                const int num_tiles = cur_pos_ >> 7;
+                const size_t tile_bytes = (size_t)num_tiles * cfg.num_key_value_heads * st.kvarn_tile_bytes;
+                const size_t buf128_bytes = (size_t)kvarn::KVARN_GROUP * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+                const size_t buf256_bytes = 2 * buf128_bytes;
+                if (!write_dev(st.kvarn_tiles, tile_bytes) ||
+                    !write_dev(st.k_kvarn_sink, buf128_bytes) || !write_dev(st.v_kvarn_sink, buf128_bytes) ||
+                    !write_dev(st.k_kvarn_tail, buf256_bytes) || !write_dev(st.v_kvarn_tail, buf256_bytes)) return false;
+            } else if (st.use_int8_kv) {
                 const size_t sc_bytes = (size_t)cur_pos_ * cfg.num_key_value_heads * 4 * sizeof(__nv_bfloat16);
                 if (!write_dev(st.k_cache_i8, kv_elems) || !write_dev(st.v_cache_i8, kv_elems) ||
                     !write_dev(st.k_scale, sc_bytes)    || !write_dev(st.v_scale, sc_bytes)) return false;
@@ -430,7 +486,10 @@ bool Inkling2Engine::load_session(
     if (!f || std::memcmp(hdr.magic, "INK2SESS", 8) != 0 || hdr.version != 1) return false;
     if (hdr.cur_pos <= 0 || hdr.cur_pos > opts_.max_seq_len) return false;
     if (hdr.num_logical != logical_states_.size()) return false;
-    if (hdr.int8_global_kv != (opts_.int8_global_kv ? 1u : 0u)) return false;
+    const uint32_t expected_kv_mode = (opts_.kvarn_mode == kvarn::KVarNMode::K4V2) ? 2u
+                                    : (opts_.kvarn_mode == kvarn::KVarNMode::K4V4) ? 3u
+                                    : (opts_.int8_global_kv ? 1u : 0u);
+    if (hdr.int8_global_kv != expected_kv_mode) return false;
 
     std::vector<int32_t> tmp_cached(hdr.cached_len);
     if (hdr.cached_len > 0) {
@@ -465,7 +524,15 @@ bool Inkling2Engine::load_session(
     for (auto& st : logical_states_) {
         if (st.is_global) {
             const size_t kv_elems = (size_t)hdr.cur_pos * cfg.num_key_value_heads * cfg.head_dim;
-            if (st.use_int8_kv) {
+            if (st.use_kvarn_kv) {
+                const int num_tiles = hdr.cur_pos >> 7;
+                const size_t tile_bytes = (size_t)num_tiles * cfg.num_key_value_heads * st.kvarn_tile_bytes;
+                const size_t buf128_bytes = (size_t)kvarn::KVARN_GROUP * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+                const size_t buf256_bytes = 2 * buf128_bytes;
+                if (!read_dev(st.kvarn_tiles, tile_bytes) ||
+                    !read_dev(st.k_kvarn_sink, buf128_bytes) || !read_dev(st.v_kvarn_sink, buf128_bytes) ||
+                    !read_dev(st.k_kvarn_tail, buf256_bytes) || !read_dev(st.v_kvarn_tail, buf256_bytes)) return false;
+            } else if (st.use_int8_kv) {
                 const size_t sc_bytes = (size_t)hdr.cur_pos * cfg.num_key_value_heads * 4 * sizeof(__nv_bfloat16);
                 if (!read_dev(st.k_cache_i8, kv_elems) || !read_dev(st.v_cache_i8, kv_elems) ||
                     !read_dev(st.k_scale, sc_bytes)    || !read_dev(st.v_scale, sc_bytes)) return false;
@@ -642,12 +709,13 @@ void Inkling2Engine::apply_message_gate_norm(
     const __nv_bfloat16* d_m,
     const __nv_bfloat16* norm_w,
     __nv_bfloat16* d_out_bf16,
-    int num_tokens)
+    int num_tokens,
+    bool reuse_h_norm)
 {
     const auto& cfg = weights_.cfg;
     const int H = cfg.hidden_size;
     const int R = cfg.gate_rank;
-    launch_message_gate_prep_m_bf16(d_h, d_m, d_mg_concat_, num_tokens, H, cfg.rms_norm_eps, stream_);
+    launch_message_gate_prep_m_bf16(reuse_h_norm ? nullptr : d_h, d_m, d_mg_concat_, num_tokens, H, cfg.rms_norm_eps, stream_);
     gemm_bf16_to_f32(d_mg_concat_, gw.down_weight, d_mg_z_, num_tokens, R, 2 * H);
     if (num_tokens == 1 && (R & 3) == 0) {
         launch_message_gate_fused_m1_m_bf16(d_mg_z_, gw.forget_weight, gw.gain_weight, d_h, d_m, d_mlp_in_, H, R, stream_);
@@ -717,9 +785,9 @@ void Inkling2Engine::run_layer(
             k_in = d_norm_q_;
             v_in = d_norm_q_;
         } else {
-            apply_message_gate_norm(lw.ctrl_q, attn_h, d_messages + 0 * th, lw.attn_norm, d_norm_q_, num_tokens);
-            apply_message_gate_norm(lw.ctrl_k, attn_h, d_messages + 1 * th, lw.attn_norm, d_norm_k_, num_tokens);
-            apply_message_gate_norm(lw.ctrl_v, attn_h, d_messages + 2 * th, lw.attn_norm, d_norm_v_, num_tokens);
+            apply_message_gate_norm(lw.ctrl_q, attn_h, d_messages + 0 * th, lw.attn_norm, d_norm_q_, num_tokens, false);
+            apply_message_gate_norm(lw.ctrl_k, attn_h, d_messages + 1 * th, lw.attn_norm, d_norm_k_, num_tokens, true);
+            apply_message_gate_norm(lw.ctrl_v, attn_h, d_messages + 2 * th, lw.attn_norm, d_norm_v_, num_tokens, true);
         }
     } else {
         // Global attention layer: 3 separate attention_input queries (q, k, v)
@@ -772,7 +840,12 @@ void Inkling2Engine::run_layer(
     launch_unweighted_rmsnorm_bf16(d_v_conv_, d_v_conv_, num_tokens * H_kv, D, cfg.rms_norm_eps, stream_);
 
     // 3. KV Cache write
-    if (st.use_int8_kv) {
+    if (st.use_kvarn_kv) {
+        launch_kv_cache_write_kvarn(
+            d_k_conv_, d_v_conv_, st.k_kvarn_sink, st.v_kvarn_sink, st.k_kvarn_tail, st.v_kvarn_tail,
+            st.kvarn_tiles, d_kvarn_rot_scratch_, kvarn_max_batch_tiles_,
+            num_tokens, start_pos, H_kv, st.cache_slots, opts_.kvarn_mode, stream_, d_pos);
+    } else if (st.use_int8_kv) {
         launch_kv_cache_write_int8(
             d_k_conv_, d_v_conv_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale,
             num_tokens, start_pos, H_kv, D, st.cache_slots, !lw.is_global, stream_, d_pos);
@@ -809,7 +882,14 @@ void Inkling2Engine::run_layer(
 
     double lt3 = lnow(); // after rel_logits + sinks
     // 5. Causal Attention (SWA or Full) + Gated Output Projection + Post-Attention ShortConv
-    if (st.use_int8_kv) {
+    if (st.use_kvarn_kv) {
+        launch_inkling2_attention_kvarn(
+            d_q_, st.k_kvarn_sink, st.v_kvarn_sink, st.k_kvarn_tail, st.v_kvarn_tail, st.kvarn_tiles,
+            d_rel_log_, d_sinks_, d_attn_out_,
+            num_tokens, start_pos, H_q, H_kv, cfg.rel_extent, st.cache_slots,
+            opts_.kvarn_mode, stream_, d_pos, d_attn_split_,
+            lw.is_global ? d_kv_logit_bias_ : nullptr);
+    } else if (st.use_int8_kv) {
         launch_inkling2_attention_int8kv(
             d_q_, st.k_cache_i8, st.v_cache_i8, st.k_scale, st.v_scale, d_rel_log_, d_sinks_, d_attn_out_,
             num_tokens, start_pos, H_q, H_kv, D, cfg.rel_extent, st.cache_slots,

@@ -125,6 +125,19 @@ int main() {
               "embedded </parameter>\\n<parameter=unknown> inside content is not mistaken for real param");
     }
     {
+        // Regression test: model emits extra/unschemed trailing parameters (e.g. offset/limit on read)
+        // after a schema-defined parameter (`path`); `path` must not swallow the trailing XML tags.
+        const json r = args_of(call("write_file", {
+            {"path", "return-service/src/pipeline.rs"},
+            {"offset", "44"},
+            {"extra_limit", "50"}
+        }));
+        check(r["path"] == "return-service/src/pipeline.rs" &&
+              r["offset"] == 44 &&
+              r["extra_limit"] == 50,
+              "trailing unschemed parameters parse separately without corrupting preceding schema param");
+    }
+    {
         const std::string with_fn_and_tc = "code:\n</function>\nstill_here\n</tool_call>\nfinal_line";
         const json r = args_of(call("write_file", {{"path", "/tmp/xml.txt"}, {"content", with_fn_and_tc}}));
         check(r["content"] == with_fn_and_tc,

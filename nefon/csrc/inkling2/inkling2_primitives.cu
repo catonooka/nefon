@@ -2776,10 +2776,38 @@ __global__ void message_gate_prep_m_bf16_kernel(
 {
     __shared__ float smem[BLOCK_THREADS / 32];
     const int t = blockIdx.x;
-    const float* h_row = h + (size_t)t * hidden_size;
     const __nv_bfloat16* m_row = m + (size_t)t * hidden_size;
     __nv_bfloat16* out_row = out_concat + (size_t)t * (2 * hidden_size);
 
+    if (h == nullptr) {
+        // Reuse already-normalized h in out_row[0..H-1]; only normalize m into out_row[H..2H-1].
+        float sq_m = 0.0f;
+        if ((hidden_size & 3) == 0) {
+            const int h4 = hidden_size >> 2;
+            for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+                const float4 vm = ld_bf16x4_as_f32(m_row + i * 4);
+                sq_m += vm.x * vm.x + vm.y * vm.y + vm.z * vm.z + vm.w * vm.w;
+            }
+            const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
+            for (int i = threadIdx.x; i < h4; i += BLOCK_THREADS) {
+                const float4 vm = ld_bf16x4_as_f32(m_row + i * 4);
+                st_f32x4_as_bf16(out_row + hidden_size + i * 4,
+                                 make_float4(vm.x * inv_m, vm.y * inv_m, vm.z * inv_m, vm.w * inv_m));
+            }
+        } else {
+            for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+                const float vm = bf16_to_f32(m_row[i]);
+                sq_m += vm * vm;
+            }
+            const float inv_m = rsqrtf(block_sum<BLOCK_THREADS>(sq_m, smem) / float(hidden_size) + eps);
+            for (int i = threadIdx.x; i < hidden_size; i += BLOCK_THREADS) {
+                out_row[hidden_size + i] = f32_to_bf16(bf16_to_f32(m_row[i]) * inv_m);
+            }
+        }
+        return;
+    }
+
+    const float* h_row = h + (size_t)t * hidden_size;
     float sq_h = 0.0f, sq_m = 0.0f;
     if ((hidden_size & 3) == 0) {
         const int h4 = hidden_size >> 2;
@@ -3805,6 +3833,1065 @@ void launch_message_gate_fused_batch_bf16_norm(
     dim3 g_rn((n_units + 255) / 256, num_tokens);
     rmsnorm_scale_bf16_inplace_kernel<<<g_rn, 256, 0, stream>>>(
         out_bf16, sq_scratch, norm_w, hidden_size, eps);
+}
+
+// ============================================================================
+// KVarN (K4V2 / K4V4, G=128) Global KV Cache Write, Flush & Causal Attention
+// ============================================================================
+namespace {
+
+// Rotate (FWHT) and store BF16 K/V tokens into rotated sink [128] or tail ring [256].
+// Grid: (num_tokens, num_kv_heads), Block: 32 (1 warp, 4 dims/lane).
+__global__ void kvarn_rotate_copy_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_src,
+    const __nv_bfloat16* __restrict__ v_src,
+    __nv_bfloat16* __restrict__ k_dst,
+    __nv_bfloat16* __restrict__ v_dst,
+    int dst_start_pos,
+    int dst_ring_mask,
+    int num_kv_heads)
+{
+    const int t    = blockIdx.x;
+    const int hk   = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int kv_stride = num_kv_heads * 128;
+    const size_t s_off = static_cast<size_t>(t) * kv_stride + hk * 128 + lane * 4;
+    const int slot = (dst_start_pos + t) & dst_ring_mask;
+    const size_t d_off = static_cast<size_t>(slot) * kv_stride + hk * 128 + lane * 4;
+
+    float kr[4] = {
+        bf16_to_f32(k_src[s_off + 0]), bf16_to_f32(k_src[s_off + 1]),
+        bf16_to_f32(k_src[s_off + 2]), bf16_to_f32(k_src[s_off + 3])
+    };
+    kvarn::fwht_warp<128>(kr, lane);
+    st_f32x4_as_bf16(k_dst + d_off, make_float4(kr[0], kr[1], kr[2], kr[3]));
+
+    float vr[4] = {
+        bf16_to_f32(v_src[s_off + 0]), bf16_to_f32(v_src[s_off + 1]),
+        bf16_to_f32(v_src[s_off + 2]), bf16_to_f32(v_src[s_off + 3])
+    };
+    kvarn::fwht_warp<128>(vr, lane);
+    st_f32x4_as_bf16(v_dst + d_off, make_float4(vr[0], vr[1], vr[2], vr[3]));
+}
+
+// Graph-capturable rotated write into sink [128] or 256-slot tail ring (pos & 255).
+// Because the tail ring holds 2 tiles (even half [0..127], odd half [128..255]),
+// writing up to 8 verify tokens across a 128-token boundary NEVER overwrites the
+// completing tile's half and is 100% safe under speculative-verify rollback.
+// Grid: (num_tokens, num_kv_heads), Block: 32.
+__global__ void kvarn_write_dpos_rot_kernel(
+    const __nv_bfloat16* __restrict__ k_new,
+    const __nv_bfloat16* __restrict__ v_new,
+    __nv_bfloat16* __restrict__ k_sink,
+    __nv_bfloat16* __restrict__ v_sink,
+    __nv_bfloat16* __restrict__ k_tail,
+    __nv_bfloat16* __restrict__ v_tail,
+    const int32_t* __restrict__ d_pos,
+    int num_kv_heads,
+    int cache_slots)
+{
+    const int t    = blockIdx.x;
+    const int hk   = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int pos  = (*d_pos) + t;
+    if (pos < 0 || pos >= cache_slots) return;
+
+    const int kv_stride = num_kv_heads * 128;
+    const size_t s_off = static_cast<size_t>(t) * kv_stride + hk * 128 + lane * 4;
+    float kr[4] = {
+        bf16_to_f32(k_new[s_off + 0]), bf16_to_f32(k_new[s_off + 1]),
+        bf16_to_f32(k_new[s_off + 2]), bf16_to_f32(k_new[s_off + 3])
+    };
+    kvarn::fwht_warp<128>(kr, lane);
+
+    float vr[4] = {
+        bf16_to_f32(v_new[s_off + 0]), bf16_to_f32(v_new[s_off + 1]),
+        bf16_to_f32(v_new[s_off + 2]), bf16_to_f32(v_new[s_off + 3])
+    };
+    kvarn::fwht_warp<128>(vr, lane);
+
+    if (pos < 128) {
+        const size_t d_off = static_cast<size_t>(pos) * kv_stride + hk * 128 + lane * 4;
+        st_f32x4_as_bf16(k_sink + d_off, make_float4(kr[0], kr[1], kr[2], kr[3]));
+        st_f32x4_as_bf16(v_sink + d_off, make_float4(vr[0], vr[1], vr[2], vr[3]));
+    } else {
+        const size_t d_off = static_cast<size_t>(pos & 255) * kv_stride + hk * 128 + lane * 4;
+        st_f32x4_as_bf16(k_tail + d_off, make_float4(kr[0], kr[1], kr[2], kr[3]));
+        st_f32x4_as_bf16(v_tail + d_off, make_float4(vr[0], vr[1], vr[2], vr[3]));
+    }
+}
+
+// Graph-capturable conditional tail flush: runs only when (pos0 >= 128) and a 128-token tile completes.
+template <int V_BITS>
+__global__ __launch_bounds__(256)
+void kvarn_flush_tail_if_full_dpos_kernel(
+    const __nv_bfloat16* __restrict__ k_tail,
+    const __nv_bfloat16* __restrict__ v_tail,
+    float* __restrict__ rot_scratch,
+    uint8_t* __restrict__ kvarn_tiles,
+    const int32_t* __restrict__ d_pos,
+    int num_tokens,
+    int num_kv_heads,
+    int cache_slots)
+{
+    const int pos0 = *d_pos;
+    const int end_pos = pos0 + num_tokens;
+    const int tile0 = pos0 >> 7;
+    const int tile_end = end_pos >> 7;
+    if (tile0 < 1 || tile_end <= tile0 || (tile0 * 128) >= cache_slots) return;
+
+    constexpr int D = 128;
+    constexpr int G = kvarn::KVARN_GROUP;
+    constexpr int V = D / 32;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+
+    const int hk   = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kv_stride = num_kv_heads * D;
+
+    float* rot = rot_scratch + static_cast<size_t>(hk) * G * D;
+    uint8_t* tile_out = kvarn_tiles
+        + (static_cast<size_t>(tile0) * num_kv_heads + hk) * L.tile_bytes;
+
+    const int tail_half_off = (tile0 & 1) * 128;
+    const __nv_bfloat16* k_tile_in = k_tail + static_cast<size_t>(tail_half_off) * kv_stride + static_cast<size_t>(hk) * D;
+    const __nv_bfloat16* v_tile_in = v_tail + static_cast<size_t>(tail_half_off) * kv_stride + static_cast<size_t>(hk) * D;
+
+    __shared__ float s_col[D];
+    __shared__ float s_row[G];
+    __shared__ float log_sc[D];
+    __shared__ float log_sr[G];
+    __shared__ float sc_best[D];
+    __shared__ float sr_best[G];
+    __shared__ float tmp_std[D];
+    __shared__ float warp_red[16];
+    __shared__ float rtn_scale_s[D];
+    __shared__ float rtn_zp_s[D];
+
+    // 1. KEY PATH (k_tail is already Hadamard-rotated)
+    for (int r = warp; r < G; r += 8) {
+        const __nv_bfloat16* row_in = k_tile_in + static_cast<size_t>(r) * kv_stride;
+        float* row_out = rot + r * D;
+#pragma unroll
+        for (int i = 0; i < V; ++i) row_out[lane * V + i] = bf16_to_f32(row_in[lane * V + i]);
+    }
+    __syncthreads();
+
+    kvarn::kvarn_sinkhorn_cta<D>(rot, s_col, s_row, log_sc, log_sr, sc_best, sr_best, tmp_std, warp_red);
+
+    if (tid < D) {
+        const float sc = sc_best[tid];
+        const float inv_sc = 1.0f / sc;
+        float lo = 1e30f, hi = -1e30f;
+        for (int r = 0; r < G; ++r) {
+            float bal = rot[r * D + tid] * inv_sc / sr_best[r];
+            lo = fminf(lo, bal);
+            hi = fmaxf(hi, bal);
+        }
+        float scale = fmaxf((hi - lo) / 15.0f, 1e-10f);
+        rtn_scale_s[tid] = scale;
+        rtn_zp_s[tid]    = lo;
+        reinterpret_cast<half*>(tile_out + L.k_s_col_off)[tid] = __float2half(sc * scale);
+        reinterpret_cast<half*>(tile_out + L.k_zp_off)[tid]    = __float2half(sc * lo);
+    }
+    if (tid < G) {
+        reinterpret_cast<half*>(tile_out + L.k_s_row_off)[tid] = __float2half(sr_best[tid]);
+    }
+    __syncthreads();
+
+    uint8_t* k_packed_base = tile_out + L.k_packed_off;
+    for (int r = warp; r < G; r += 8) {
+        const float inv_sr = 1.0f / sr_best[r];
+        const float* row_rot = rot + r * D;
+        uint8_t* dst_row = k_packed_base + r * L.k_row_bytes;
+        uint32_t qv[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            const int d = lane * V + i;
+            float bal = row_rot[d] * inv_sr / sc_best[d];
+            float qf  = rintf((bal - rtn_zp_s[d]) / rtn_scale_s[d]);
+            qv[i] = static_cast<uint32_t>(fminf(fmaxf(qf, 0.0f), 15.0f));
+        }
+        uint16_t packed = static_cast<uint16_t>(
+            qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12));
+        reinterpret_cast<uint16_t*>(dst_row)[lane] = packed;
+    }
+    __syncthreads();
+
+    // 2. VALUE PATH (v_tail is already Hadamard-rotated)
+    for (int r = warp; r < G; r += 8) {
+        const __nv_bfloat16* row_in = v_tile_in + static_cast<size_t>(r) * kv_stride;
+        float* row_out = rot + r * D;
+#pragma unroll
+        for (int i = 0; i < V; ++i) row_out[lane * V + i] = bf16_to_f32(row_in[lane * V + i]);
+    }
+    __syncthreads();
+
+    kvarn::kvarn_sinkhorn_cta<D>(rot, s_col, s_row, log_sc, log_sr, sc_best, sr_best, tmp_std, warp_red);
+
+    if (tid < D) {
+        reinterpret_cast<half*>(tile_out + L.v_s_col_off)[tid] = __float2half(sc_best[tid]);
+    }
+    __syncthreads();
+
+    constexpr float v_qmax = float((1 << V_BITS) - 1);
+    uint8_t* v_packed_base = tile_out + L.v_packed_off;
+    half* v_s_row_out = reinterpret_cast<half*>(tile_out + L.v_s_row_off);
+    half* v_zp_out    = reinterpret_cast<half*>(tile_out + L.v_zp_off);
+    for (int r = warp; r < G; r += 8) {
+        const float sr = sr_best[r];
+        const float inv_sr = 1.0f / sr;
+        const float* row_rot = rot + r * D;
+        float bal[V];
+        float lo = 1e30f, hi = -1e30f;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            const int d = lane * V + i;
+            bal[i] = row_rot[d] * inv_sr / sc_best[d];
+            lo = fminf(lo, bal[i]);
+            hi = fmaxf(hi, bal[i]);
+        }
+        lo = kvarn::kv_warp_min(lo);
+        hi = kvarn::kv_warp_max(hi);
+        const float scale = fmaxf((hi - lo) / v_qmax, 1e-10f);
+        const float inv_scale = 1.0f / scale;
+        if (lane == 0) {
+            v_s_row_out[r] = __float2half(sr * scale);
+            v_zp_out[r]    = __float2half(sr * lo);
+        }
+        uint32_t qv[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            float qf = rintf((bal[i] - lo) * inv_scale);
+            qv[i] = static_cast<uint32_t>(fminf(fmaxf(qf, 0.0f), v_qmax));
+        }
+        uint8_t* dst_row = v_packed_base + r * L.v_row_bytes;
+        if constexpr (V_BITS == 2) {
+            dst_row[lane] = static_cast<uint8_t>(
+                qv[0] | (qv[1] << 2) | (qv[2] << 4) | (qv[3] << 6));
+        } else {
+            reinterpret_cast<uint16_t*>(dst_row)[lane] = static_cast<uint16_t>(
+                qv[0] | (qv[1] << 4) | (qv[2] << 8) | (qv[3] << 12));
+        }
+    }
+}
+
+// Helper: accumulate rotated BF16 KV slice [pos_base, pos_base + count) in Hadamard space.
+__device__ __forceinline__ void kvarn_accum_bf16_slice(
+    const float (&q_rot)[4],
+    const __nv_bfloat16* __restrict__ k_buf,
+    const __nv_bfloat16* __restrict__ v_buf,
+    const __nv_bfloat16* __restrict__ rel_row,
+    const float* __restrict__ kv_logit_bias,
+    int pos_base,
+    int count,
+    int ring_mask,
+    int pos_q,
+    int rel_extent,
+    int kvh,
+    int num_kv_heads,
+    int lane,
+    float& m_val,
+    float& l_val,
+    float (&o_acc)[4])
+{
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
+    const int kv_stride = num_kv_heads * 128;
+    for (int j = 0; j < count; ++j) {
+        const int pos_k = pos_base + j;
+        const int dist  = pos_q - pos_k;
+        if (dist < 0) break;
+        const int slot = pos_k & ring_mask;
+        const size_t off = static_cast<size_t>(slot) * kv_stride + kvh * 128 + lane * 4;
+        float k0 = bf16_to_f32(k_buf[off + 0]);
+        float k1 = bf16_to_f32(k_buf[off + 1]);
+        float k2 = bf16_to_f32(k_buf[off + 2]);
+        float k3 = bf16_to_f32(k_buf[off + 3]);
+        float dot = q_rot[0] * k0 + q_rot[1] * k1 + q_rot[2] * k2 + q_rot[3] * k3;
+        float score = warp_sum(dot) * INV_SQRT128;
+        if (dist < rel_extent) score += bf16_to_f32(rel_row[dist]);
+        if (kv_logit_bias) score += kv_logit_bias[pos_k];
+
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = (m_val == -FLT_MAX) ? 0.0f : __expf(m_val - m_new);
+        const float p     = __expf(score - m_new);
+        l_val    = l_val * alpha + p;
+        o_acc[0] = o_acc[0] * alpha + p * bf16_to_f32(v_buf[off + 0]);
+        o_acc[1] = o_acc[1] * alpha + p * bf16_to_f32(v_buf[off + 1]);
+        o_acc[2] = o_acc[2] * alpha + p * bf16_to_f32(v_buf[off + 2]);
+        o_acc[3] = o_acc[3] * alpha + p * bf16_to_f32(v_buf[off + 3]);
+        m_val    = m_new;
+    }
+}
+
+// Helper: accumulate one KVarN quantized tile (128 tokens, `valid_cnt` <= 128) in Hadamard space.
+template <int V_BITS>
+__device__ __forceinline__ void kvarn_accum_tile_d128(
+    const float (&q_rot)[4],
+    const uint8_t* __restrict__ tile,
+    const __nv_bfloat16* __restrict__ rel_row,
+    const float* __restrict__ kv_logit_bias,
+    int tile_pos_base,
+    int valid_cnt,
+    int pos_q,
+    int rel_extent,
+    int lane,
+    float* __restrict__ s_scores,
+    float& m_val,
+    float& l_val,
+    float (&o_rot)[4])
+{
+    constexpr int D = 128;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
+
+    const half* k_s_col = reinterpret_cast<const half*>(tile + L.k_s_col_off);
+    const half* k_zp    = reinterpret_cast<const half*>(tile + L.k_zp_off);
+    const half* k_s_row = reinterpret_cast<const half*>(tile + L.k_s_row_off);
+    const uint8_t* k_pk = tile + L.k_packed_off;
+
+    const half* v_s_col = reinterpret_cast<const half*>(tile + L.v_s_col_off);
+    const half* v_s_row = reinterpret_cast<const half*>(tile + L.v_s_row_off);
+    const half* v_zp    = reinterpret_cast<const half*>(tile + L.v_zp_off);
+    const uint8_t* v_pk = tile + L.v_packed_off;
+
+    float q_scaled[4];
+    float zp_part = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane * 4 + i;
+        q_scaled[i] = q_rot[i] * __half2float(k_s_col[d]);
+        zp_part    += q_rot[i] * __half2float(k_zp[d]);
+    }
+    const float q_zp_bias = warp_sum(zp_part);
+
+    float tile_max = -FLT_MAX;
+    for (int g = 0; g < valid_cnt; ++g) {
+        const int pos_k = tile_pos_base + g;
+        const int dist  = pos_q - pos_k;
+        float dot = warp_sum(kvarn::kvarn_dot_k4_lane<D>(k_pk + g * L.k_row_bytes, q_scaled, lane));
+        float s   = __half2float(k_s_row[g]) * (dot + q_zp_bias) * INV_SQRT128;
+        if (dist < rel_extent) s += bf16_to_f32(rel_row[dist]);
+        if (kv_logit_bias) s += kv_logit_bias[pos_k];
+        if (lane == 0) s_scores[g] = s;
+        tile_max  = fmaxf(tile_max, s);
+    }
+    __syncwarp();
+
+    const float m_new = fmaxf(m_val, tile_max);
+    const float alpha = (m_val == -FLT_MAX) ? 0.0f : __expf(m_val - m_new);
+    l_val *= alpha;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) o_rot[i] *= alpha;
+
+    float tile_v_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float tile_zp_sum = 0.0f;
+    float tile_l = 0.0f;
+    for (int g = 0; g < valid_cnt; ++g) {
+        const float p = __expf(s_scores[g] - m_new);
+        tile_l += p;
+        const float w_scaled = p * __half2float(v_s_row[g]);
+        tile_zp_sum += p * __half2float(v_zp[g]);
+        kvarn::kvarn_acc_v_lane<D, V_BITS>(v_pk + g * L.v_row_bytes, w_scaled, tile_v_acc, lane);
+    }
+    __syncwarp();
+
+    l_val += tile_l;
+    m_val  = m_new;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = lane * 4 + i;
+        o_rot[i] += __half2float(v_s_col[d]) * (tile_v_acc[i] + tile_zp_sum);
+    }
+}
+
+// Split-K Decode / Speculative Verify attention kernel for Inkling-2 Global KVarN (D=128).
+// Grid: (num_kv_heads, num_splits, num_tokens), Block: gqa * 32 (one warp per Q head in group).
+// Writes original-space partials [m, l, o[0..127]] to `split_scratch`, compatible with
+// `inkling2_attention_d128_gqa_reduce_kernel`.
+template <int V_BITS>
+__global__ void inkling2_attention_d128_kvarn_split_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_sink,
+    const __nv_bfloat16* __restrict__ v_sink,
+    const __nv_bfloat16* __restrict__ k_tail,
+    const __nv_bfloat16* __restrict__ v_tail,
+    const uint8_t* __restrict__ kvarn_tiles,
+    const __nv_bfloat16* __restrict__ rel_logits,
+    float* __restrict__ split_scratch,
+    int num_tokens,
+    int start_pos,
+    const int32_t* __restrict__ d_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int num_splits,
+    const float* __restrict__ kv_logit_bias)
+{
+    constexpr int D = 128;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+
+    const int kvh  = blockIdx.x;
+    const int sp   = blockIdx.y;
+    const int t    = blockIdx.z;
+    const int gqa  = num_q_heads / num_kv_heads;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp >= gqa || t >= num_tokens) return;
+
+    const int qh       = kvh * gqa + warp;
+    const int base_pos = d_pos ? *d_pos : start_pos;
+    const int pos_q    = base_pos + t;
+    const int total_end = base_pos + num_tokens;
+    const int num_full_tiles = total_end >> 7; // tiles [0 .. num_full_tiles - 1] are complete (tile 0 = sink)
+
+    const __nv_bfloat16* q_row = q + (static_cast<size_t>(t) * num_q_heads + qh) * D + lane * 4;
+    float q_orig[4] = {
+        bf16_to_f32(q_row[0]), bf16_to_f32(q_row[1]),
+        bf16_to_f32(q_row[2]), bf16_to_f32(q_row[3])
+    };
+    float q_rot[4] = {q_orig[0], q_orig[1], q_orig[2], q_orig[3]};
+    kvarn::fwht_warp<D>(q_rot, lane);
+
+    const __nv_bfloat16* rel_row = rel_logits + (static_cast<size_t>(t) * num_q_heads + qh) * rel_extent;
+
+    // 1. KVarN quantized tiles assigned to this split (tiles 1 .. min(pos_q/128, num_full_tiles-1))
+    __shared__ float s_scores[16][kvarn::KVARN_GROUP];
+    float* warp_scores = s_scores[warp];
+    float m_q = -FLT_MAX;
+    float l_q = 0.0f;
+    float o_q[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int max_q_tile = min(pos_q >> 7, num_full_tiles - 1);
+    for (int tile_id = 1 + sp; tile_id <= max_q_tile; tile_id += num_splits) {
+        const int tile_base = tile_id << 7;
+        const int valid_cnt = min(128, pos_q + 1 - tile_base);
+        const uint8_t* tile_ptr = kvarn_tiles
+            + (static_cast<size_t>(tile_id) * num_kv_heads + kvh) * L.tile_bytes;
+        kvarn_accum_tile_d128<V_BITS>(
+            q_rot, tile_ptr, rel_row, kv_logit_bias,
+            tile_base, valid_cnt, pos_q, rel_extent, lane, warp_scores, m_q, l_q, o_q);
+    }
+
+    // 2. Split 0 also covers rotated BF16 sink tile 0 and active rotated BF16 tail ring (all in Hadamard space)
+    if (sp == 0) {
+        const int sink_cnt = min(pos_q + 1, 128);
+        kvarn_accum_bf16_slice(
+            q_rot, k_sink, v_sink, rel_row, kv_logit_bias,
+            0, sink_cnt, 127, pos_q, rel_extent, kvh, num_kv_heads, lane, m_q, l_q, o_q);
+        if (num_full_tiles >= 1) {
+            const int tail_base = num_full_tiles << 7;
+            if (pos_q >= tail_base) {
+                const int tail_cnt = pos_q + 1 - tail_base;
+                kvarn_accum_bf16_slice(
+                    q_rot, k_tail, v_tail, rel_row, kv_logit_bias,
+                    tail_base, tail_cnt, 255, pos_q, rel_extent, kvh, num_kv_heads, lane, m_q, l_q, o_q);
+            }
+        }
+    }
+
+    // Single inverse FWHT converts the combined split output back to original space
+    if (l_q > 0.0f) {
+        kvarn::fwht_warp<D>(o_q, lane);
+    }
+
+    const size_t slot = (static_cast<size_t>(t) * num_q_heads + qh) * num_splits + sp;
+    float* dst = split_scratch + slot * 130;
+    if (lane == 0) {
+        dst[0] = m_q;
+        dst[1] = l_q;
+    }
+    dst[2 + lane * 4 + 0] = o_q[0];
+    dst[2 + lane * 4 + 1] = o_q[1];
+    dst[2 + lane * 4 + 2] = o_q[2];
+    dst[2 + lane * 4 + 3] = o_q[3];
+}
+
+// Prefill causal attention kernel for Inkling-2 Global KVarN (D=128).
+// Grid: (num_q_heads, num_tokens), Block: 32 (1 warp per (q_head, query_token)).
+template <int V_BITS>
+__global__ void inkling2_attention_d128_kvarn_prefill_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_sink,
+    const __nv_bfloat16* __restrict__ v_sink,
+    const __nv_bfloat16* __restrict__ k_tail,
+    const __nv_bfloat16* __restrict__ v_tail,
+    const uint8_t* __restrict__ kvarn_tiles,
+    const __nv_bfloat16* __restrict__ rel_logits,
+    const __nv_bfloat16* __restrict__ sinks,
+    __nv_bfloat16* __restrict__ out,
+    int start_pos,
+    int num_tokens,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    const float* __restrict__ kv_logit_bias)
+{
+    constexpr int D = 128;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+
+    const int qh   = blockIdx.x;
+    const int t    = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int gqa  = num_q_heads / num_kv_heads;
+    const int kvh  = qh / gqa;
+    const int pos_q = start_pos + t;
+    const int total_end = start_pos + num_tokens;
+    const int num_full_tiles = total_end >> 7;
+
+    const __nv_bfloat16* q_row = q + (static_cast<size_t>(t) * num_q_heads + qh) * D + lane * 4;
+    float q_orig[4] = {
+        bf16_to_f32(q_row[0]), bf16_to_f32(q_row[1]),
+        bf16_to_f32(q_row[2]), bf16_to_f32(q_row[3])
+    };
+    float q_rot[4] = {q_orig[0], q_orig[1], q_orig[2], q_orig[3]};
+    kvarn::fwht_warp<D>(q_rot, lane);
+
+    const __nv_bfloat16* rel_row = rel_logits + (static_cast<size_t>(t) * num_q_heads + qh) * rel_extent;
+
+    float m_val = -FLT_MAX;
+    float l_val = 0.0f;
+    float o_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // 1. Quantized KVarN tiles 1 .. min(pos_q/128, num_full_tiles-1)
+    __shared__ float s_scores[kvarn::KVARN_GROUP];
+    const int max_q_tile = min(pos_q >> 7, num_full_tiles - 1);
+    for (int tile_id = 1; tile_id <= max_q_tile; ++tile_id) {
+        const int tile_base = tile_id << 7;
+        const int valid_cnt = min(128, pos_q + 1 - tile_base);
+        const uint8_t* tile_ptr = kvarn_tiles
+            + (static_cast<size_t>(tile_id) * num_kv_heads + kvh) * L.tile_bytes;
+        kvarn_accum_tile_d128<V_BITS>(
+            q_rot, tile_ptr, rel_row, kv_logit_bias,
+            tile_base, valid_cnt, pos_q, rel_extent, lane, s_scores, m_val, l_val, o_acc);
+    }
+    // 2. Rotated BF16 sink tile 0 (all in Hadamard space)
+    kvarn_accum_bf16_slice(
+        q_rot, k_sink, v_sink, rel_row, kv_logit_bias,
+        0, min(pos_q + 1, 128), 127, pos_q, rel_extent, kvh, num_kv_heads, lane, m_val, l_val, o_acc);
+
+    // 3. Rotated BF16 active tail ring (if any)
+    if (num_full_tiles >= 1) {
+        const int tail_base = num_full_tiles << 7;
+        if (pos_q >= tail_base) {
+            kvarn_accum_bf16_slice(
+                q_rot, k_tail, v_tail, rel_row, kv_logit_bias,
+                tail_base, pos_q + 1 - tail_base, 255, pos_q, rel_extent, kvh, num_kv_heads, lane, m_val, l_val, o_acc);
+        }
+    }
+
+    if (l_val > 0.0f) {
+        kvarn::fwht_warp<D>(o_acc, lane);
+    }
+
+    // 4. Merge learned attention sink logit and write BF16 output
+    const float sink_logit = bf16_to_f32(sinks[static_cast<size_t>(t) * num_q_heads + qh]);
+    const float m_final = fmaxf(m_val, sink_logit);
+    const float sc_o    = (l_val > 0.0f) ? __expf(m_val - m_final) : 0.0f;
+    const float l_final = l_val * sc_o + __expf(sink_logit - m_final);
+    const float inv_l   = (l_final > 0.0f) ? (sc_o / l_final) : 0.0f;
+
+    __nv_bfloat16* o_row = out + (static_cast<size_t>(t) * num_q_heads + qh) * D + lane * 4;
+    st_f32x4_as_bf16(o_row, make_float4(o_acc[0] * inv_l, o_acc[1] * inv_l, o_acc[2] * inv_l, o_acc[3] * inv_l));
+}
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+// RDNA3.5 WMMA FlashAttention Prefill for Inkling-2 Global KVarN (D=128, K4V2 / K4V4).
+// Grid: (num_q_heads, ceil(num_tokens/64)), Block: 128 (4 Wave32 warps).
+// Rotates Q once via FWHT, dequantizes KVarN 64-token half-tiles directly into LDS for WMMA,
+// and un-rotates O once via FWHT at the end (~50x faster than scalar prefill, never trips TDR).
+template <int V_BITS>
+__global__ __launch_bounds__(128)
+void inkling2_flash_attn_wmma_kvarn_d128_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_sink,
+    const __nv_bfloat16* __restrict__ v_sink,
+    const __nv_bfloat16* __restrict__ k_tail,
+    const __nv_bfloat16* __restrict__ v_tail,
+    const uint8_t* __restrict__ kvarn_tiles,
+    const __nv_bfloat16* __restrict__ rel_logits,
+    const __nv_bfloat16* __restrict__ sinks,
+    __nv_bfloat16* __restrict__ out,
+    int num_tokens,
+    int start_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    const float* __restrict__ kv_logit_bias)
+{
+    constexpr int D = 128;
+    constexpr kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(D, 4, V_BITS);
+    constexpr float INV_SQRT128 = 0.08838834764831844f;
+
+    const int qh = blockIdx.x;
+    const int q_blk = blockIdx.y * 64;
+    if (q_blk >= num_tokens) return;
+    const int q_cnt = min(64, num_tokens - q_blk);
+    const int gqa = num_q_heads / num_kv_heads;
+    const int kvh = qh / gqa;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+
+    __shared__ union {
+        __nv_bfloat16 k[64][136];
+        __nv_bfloat16 vt[128][72];
+    } s_kv;
+    __shared__ __nv_bfloat16 s_p[64][72];
+    __shared__ float s_kbias[64];
+
+    const int ld_r0 = tid >> 4;   // 0..7
+    const int ld_d8 = tid & 15;   // 0..15 -> 8 elems/thread
+
+    // 1. Load Q[64][128] into s_kv.k and Hadamard-rotate all 64 rows in-place
+    for (int r = warp; r < 64; r += 4) {
+        const int t_idx = q_blk + min(r, q_cnt - 1);
+        const __nv_bfloat16* q_row = q + (static_cast<size_t>(t_idx) * num_q_heads + qh) * D + lane * 4;
+        float qr[4] = {
+            bf16_to_f32(q_row[0]), bf16_to_f32(q_row[1]),
+            bf16_to_f32(q_row[2]), bf16_to_f32(q_row[3])
+        };
+        kvarn::fwht_warp<D>(qr, lane);
+        st_f32x4_as_bf16(&s_kv.k[r][lane * 4], make_float4(qr[0], qr[1], qr[2], qr[3]));
+    }
+    __syncthreads();
+
+    fa_bf16x16_t q_frag[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+        q_frag[d] = fa_ld_bf16x16(&s_kv.k[warp * 16 + l16][d * 16]);
+    }
+    __syncthreads();
+
+    const int q_local = warp * 16 + l16;
+    const int q_tok = q_blk + q_local;
+    const bool q_valid = (q_tok < num_tokens);
+    const int pos_q = start_pos + q_tok;
+    const __nv_bfloat16* rel_row = q_valid
+        ? (rel_logits + (static_cast<size_t>(q_tok) * num_q_heads + qh) * rel_extent)
+        : nullptr;
+
+    float m_row = -FLT_MAX;
+    float l_row = 0.0f;
+    fa_f32x8_t o_acc[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) o_acc[d] = {0,0,0,0,0,0,0,0};
+
+    const int k_max = start_pos + q_blk + q_cnt - 1;
+    const int total_end = start_pos + num_tokens;
+    const int num_full_tiles = total_end >> 7;
+    const int kv_stride = num_kv_heads * D;
+
+    for (int k0 = 0; k0 <= k_max; k0 += 64) {
+        const int k_cnt = min(64, k_max - k0 + 1);
+        const int tile_id = k0 >> 7;
+        const int half_off = k0 & 64; // 0 or 64
+        const bool is_sink = (tile_id == 0);
+        const bool is_quant = (!is_sink && tile_id < num_full_tiles);
+        const uint8_t* tile_ptr = is_quant
+            ? (kvarn_tiles + (static_cast<size_t>(tile_id) * num_kv_heads + kvh) * L.tile_bytes)
+            : nullptr;
+
+        if (tid < 64) {
+            s_kbias[tid] = (kv_logit_bias && tid < k_cnt) ? kv_logit_bias[k0 + tid] : 0.0f;
+        }
+
+        // 2. Load / dequantize K[64][128] into s_kv.k (already in Hadamard basis)
+        const int d_base = ld_d8 * 8;
+        if (is_quant) {
+            const half* k_s_col = reinterpret_cast<const half*>(tile_ptr + L.k_s_col_off);
+            const half* k_zp    = reinterpret_cast<const half*>(tile_ptr + L.k_zp_off);
+            const half* k_s_row = reinterpret_cast<const half*>(tile_ptr + L.k_s_row_off);
+            const uint8_t* k_pk = tile_ptr + L.k_packed_off;
+            float sc8[8], zp8[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sc8[j] = __half2float(k_s_col[d_base + j]);
+                zp8[j] = __half2float(k_zp[d_base + j]);
+            }
+#pragma unroll
+            for (int pass = 0; pass < 8; ++pass) {
+                const int r = pass * 8 + ld_r0;
+                const int g = half_off + min(r, k_cnt - 1);
+                const uint32_t kp = reinterpret_cast<const uint32_t*>(k_pk + g * L.k_row_bytes)[ld_d8];
+                const float sr = __half2float(k_s_row[g]);
+                __nv_bfloat16 out8[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float qk = float((kp >> (j * 4)) & 0xFu);
+                    out8[j] = f32_to_bf16((qk * sc8[j] + zp8[j]) * sr);
+                }
+                *reinterpret_cast<uint4*>(&s_kv.k[r][d_base]) = *reinterpret_cast<const uint4*>(out8);
+            }
+        } else {
+            const __nv_bfloat16* k_buf = is_sink ? k_sink : k_tail;
+            const int ring_mask = is_sink ? 127 : 255;
+#pragma unroll
+            for (int pass = 0; pass < 8; ++pass) {
+                const int r = pass * 8 + ld_r0;
+                const int pos_k = k0 + min(r, k_cnt - 1);
+                const int slot = pos_k & ring_mask;
+                const uint4* k8 = reinterpret_cast<const uint4*>(k_buf + static_cast<size_t>(slot) * kv_stride + kvh * D);
+                *reinterpret_cast<uint4*>(&s_kv.k[r][d_base]) = k8[ld_d8];
+            }
+        }
+        __syncthreads();
+
+        // 3. S^T = K @ Q^T via WMMA
+        fa_f32x8_t s_acc[4];
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) s_acc[kt] = {0,0,0,0,0,0,0,0};
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+#pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                const fa_bf16x16_t k_frag = fa_ld_bf16x16(&s_kv.k[kt * 16 + l16][d * 16]);
+                s_acc[kt] = fa_wmma_16x16x16(k_frag, q_frag[d], s_acc[kt]);
+            }
+        }
+        __syncthreads();
+
+        // 4. Online softmax + relative bias + causal mask
+        float tile_max = -FLT_MAX;
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int k_off = kt * 16 + 2 * i + hi;
+                const int pos_k = k0 + k_off;
+                const int dist = pos_q - pos_k;
+                if (q_valid && k_off < k_cnt && pos_k <= pos_q) {
+                    float sc = s_acc[kt][i] * INV_SQRT128;
+                    if (dist >= 0 && dist < rel_extent) sc += bf16_to_f32(rel_row[dist]);
+                    sc += s_kbias[k_off];
+                    s_acc[kt][i] = sc;
+                    if (sc > tile_max) tile_max = sc;
+                } else {
+                    s_acc[kt][i] = -FLT_MAX;
+                }
+            }
+        }
+        tile_max = fmaxf(tile_max, __shfl_xor_sync(0xFFFFFFFFu, tile_max, 16));
+
+        const float m_new = fmaxf(m_row, tile_max);
+        const float alpha = (m_row == -FLT_MAX) ? 0.0f : expf(m_row - m_new);
+
+        float tile_sum = 0.0f;
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int k_off = kt * 16 + 2 * i + hi;
+                float p = (s_acc[kt][i] > -1e30f) ? expf(s_acc[kt][i] - m_new) : 0.0f;
+                tile_sum += p;
+                s_p[q_local][k_off] = f32_to_bf16(p);
+            }
+        }
+        tile_sum += __shfl_xor_sync(0xFFFFFFFFu, tile_sum, 16);
+
+        if (alpha != 1.0f) {
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o_acc[d][i] *= alpha;
+            }
+        }
+        l_row = l_row * alpha + tile_sum;
+        m_row = m_new;
+
+        // 5. Load / dequantize V[64][128] transposed into s_kv.vt[128][64]
+        if (is_quant) {
+            const half* v_s_col = reinterpret_cast<const half*>(tile_ptr + L.v_s_col_off);
+            const half* v_s_row = reinterpret_cast<const half*>(tile_ptr + L.v_s_row_off);
+            const half* v_zp    = reinterpret_cast<const half*>(tile_ptr + L.v_zp_off);
+            const uint8_t* v_pk = tile_ptr + L.v_packed_off;
+            float sc8[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sc8[j] = __half2float(v_s_col[d_base + j]);
+#pragma unroll
+            for (int pass = 0; pass < 8; ++pass) {
+                const int r = pass * 8 + ld_r0;
+                const int g = half_off + min(r, k_cnt - 1);
+                const float sr = __half2float(v_s_row[g]);
+                const float zp = __half2float(v_zp[g]);
+                if constexpr (V_BITS == 2) {
+                    const uint16_t vp = reinterpret_cast<const uint16_t*>(v_pk + g * L.v_row_bytes)[ld_d8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float qv = float((vp >> (j * 2)) & 0x3u);
+                        s_kv.vt[d_base + j][r] = f32_to_bf16((qv * sr + zp) * sc8[j]);
+                    }
+                } else {
+                    const uint32_t vp = reinterpret_cast<const uint32_t*>(v_pk + g * L.v_row_bytes)[ld_d8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float qv = float((vp >> (j * 4)) & 0xFu);
+                        s_kv.vt[d_base + j][r] = f32_to_bf16((qv * sr + zp) * sc8[j]);
+                    }
+                }
+            }
+        } else {
+            const __nv_bfloat16* v_buf = is_sink ? v_sink : v_tail;
+            const int ring_mask = is_sink ? 127 : 255;
+#pragma unroll
+            for (int pass = 0; pass < 8; ++pass) {
+                const int r = pass * 8 + ld_r0;
+                const int pos_k = k0 + min(r, k_cnt - 1);
+                const int slot = pos_k & ring_mask;
+                const uint4* v8 = reinterpret_cast<const uint4*>(v_buf + static_cast<size_t>(slot) * kv_stride + kvh * D);
+                const uint4 vv = v8[ld_d8];
+                const __nv_bfloat16* vb = reinterpret_cast<const __nv_bfloat16*>(&vv);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s_kv.vt[d_base + j][r] = vb[j];
+            }
+        }
+        __syncthreads();
+
+        // 6. O^T += V^T @ P^T via WMMA
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            const fa_bf16x16_t p_frag = fa_ld_bf16x16(&s_p[q_local][kt * 16]);
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                const fa_bf16x16_t v_frag = fa_ld_bf16x16(&s_kv.vt[d * 16 + l16][kt * 16]);
+                o_acc[d] = fa_wmma_16x16x16(v_frag, p_frag, o_acc[d]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 7. Normalize with sink logit -> stage into s_kv.k -> inverse FWHT -> store out
+    if (q_valid) {
+        const float sink_logit = bf16_to_f32(sinks[static_cast<size_t>(q_tok) * num_q_heads + qh]);
+        const float m_final = fmaxf(m_row, sink_logit);
+        const float o_sc = (m_row == -FLT_MAX) ? 0.0f : expf(m_row - m_final);
+        const float l_final = l_row * o_sc + expf(sink_logit - m_final);
+        const float inv_l = (l_final > 0.0f) ? (o_sc / l_final) : 0.0f;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s_kv.k[q_local][d * 16 + 2 * i + hi] = f32_to_bf16(o_acc[d][i] * inv_l);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int r = warp; r < q_cnt; r += 4) {
+        float orot[4] = {
+            bf16_to_f32(s_kv.k[r][lane * 4 + 0]), bf16_to_f32(s_kv.k[r][lane * 4 + 1]),
+            bf16_to_f32(s_kv.k[r][lane * 4 + 2]), bf16_to_f32(s_kv.k[r][lane * 4 + 3])
+        };
+        kvarn::fwht_warp<D>(orot, lane);
+        __nv_bfloat16* o_ptr = out + (static_cast<size_t>(q_blk + r) * num_q_heads + qh) * D + lane * 4;
+        st_f32x4_as_bf16(o_ptr, make_float4(orot[0], orot[1], orot[2], orot[3]));
+    }
+}
+#endif
+
+} // namespace
+
+void launch_kv_cache_write_kvarn(
+    const __nv_bfloat16* k_new,
+    const __nv_bfloat16* v_new,
+    __nv_bfloat16* k_sink,
+    __nv_bfloat16* v_sink,
+    __nv_bfloat16* k_tail,
+    __nv_bfloat16* v_tail,
+    uint8_t* kvarn_tiles,
+    float* rot_scratch,
+    int max_batch_tiles,
+    int num_tokens,
+    int start_pos,
+    int num_kv_heads,
+    int cache_slots,
+    kvarn::KVarNMode mode,
+    cudaStream_t stream,
+    const int32_t* d_pos)
+{
+    if (num_tokens <= 0 || mode == kvarn::KVarNMode::OFF) return;
+    const int kv_stride = num_kv_heads * 128;
+    const int v_bits = (mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+    const kvarn::KVarNTileLayout L = kvarn::KVarNTileLayout::make(128, 4, v_bits);
+    const size_t tile_stride = static_cast<size_t>(num_kv_heads) * L.tile_bytes;
+
+    // Graph-capturable decode / verify path (d_pos != nullptr, num_tokens <= 8)
+    if (d_pos != nullptr) {
+        dim3 g_wr(num_tokens, num_kv_heads);
+        kvarn_write_dpos_rot_kernel<<<g_wr, 32, 0, stream>>>(
+            k_new, v_new, k_sink, v_sink, k_tail, v_tail, d_pos, num_kv_heads, cache_slots);
+        dim3 g_fl(1, num_kv_heads);
+        if (v_bits == 2) {
+            kvarn_flush_tail_if_full_dpos_kernel<2><<<g_fl, 256, 0, stream>>>(
+                k_tail, v_tail, rot_scratch, kvarn_tiles, d_pos, num_tokens, num_kv_heads, cache_slots);
+        } else {
+            kvarn_flush_tail_if_full_dpos_kernel<4><<<g_fl, 256, 0, stream>>>(
+                k_tail, v_tail, rot_scratch, kvarn_tiles, d_pos, num_tokens, num_kv_heads, cache_slots);
+        }
+        return;
+    }
+
+    // Host-known prefill path: process tokens in [start_pos, end_pos)
+    int pos = start_pos;
+    int rem = num_tokens;
+    int src_off = 0;
+
+    // 1. Tokens in sink tile 0 ([0..127]) -> Hadamard-rotated BF16
+    if (pos < 128 && rem > 0) {
+        const int cnt = std::min(rem, 128 - pos);
+        dim3 g_wr(cnt, num_kv_heads);
+        kvarn_rotate_copy_bf16_kernel<<<g_wr, 32, 0, stream>>>(
+            k_new + static_cast<size_t>(src_off) * kv_stride,
+            v_new + static_cast<size_t>(src_off) * kv_stride,
+            k_sink, v_sink, pos, 127, num_kv_heads);
+        pos     += cnt;
+        src_off += cnt;
+        rem     -= cnt;
+    }
+
+    // 2. Finish any pre-existing partial tile in rotated 256-slot tail ring
+    if (rem > 0 && (pos & 127) != 0) {
+        const int slot = pos & 127;
+        const int cnt  = std::min(rem, 128 - slot);
+        dim3 g_wr(cnt, num_kv_heads);
+        kvarn_rotate_copy_bf16_kernel<<<g_wr, 32, 0, stream>>>(
+            k_new + static_cast<size_t>(src_off) * kv_stride,
+            v_new + static_cast<size_t>(src_off) * kv_stride,
+            k_tail, v_tail, pos, 255, num_kv_heads);
+        const int tile_id = pos >> 7;
+        pos     += cnt;
+        src_off += cnt;
+        rem     -= cnt;
+        if ((pos & 127) == 0 && (tile_id * 128) < cache_slots) {
+            const int half_off = (tile_id & 1) * 128;
+            dim3 grid(1, num_kv_heads);
+            if (v_bits == 2) {
+                kvarn::kvarn_quantize_tiles_kernel<128, 4, 2, __nv_bfloat16, true><<<grid, 256, 0, stream>>>(
+                    k_tail + static_cast<size_t>(half_off) * kv_stride,
+                    v_tail + static_cast<size_t>(half_off) * kv_stride,
+                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+            } else {
+                kvarn::kvarn_quantize_tiles_kernel<128, 4, 4, __nv_bfloat16, true><<<grid, 256, 0, stream>>>(
+                    k_tail + static_cast<size_t>(half_off) * kv_stride,
+                    v_tail + static_cast<size_t>(half_off) * kv_stride,
+                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+            }
+        }
+    }
+
+    // 3. Batch-quantize all full 128-token tiles directly from unrotated k_new/v_new
+    const int max_tiles = cache_slots >> 7;
+    while (rem >= 128) {
+        const int avail_tiles = rem >> 7;
+        const int batch_tiles = std::min(avail_tiles, std::max(1, max_batch_tiles));
+        const int tile_id = pos >> 7;
+        const int safe_tiles = (tile_id >= 0 && tile_id < max_tiles)
+            ? std::min(batch_tiles, max_tiles - tile_id) : 0;
+        if (safe_tiles > 0) {
+            dim3 grid(safe_tiles, num_kv_heads);
+            if (v_bits == 2) {
+                kvarn::kvarn_quantize_tiles_kernel<128, 4, 2, __nv_bfloat16, false><<<grid, 256, 0, stream>>>(
+                    k_new + static_cast<size_t>(src_off) * kv_stride,
+                    v_new + static_cast<size_t>(src_off) * kv_stride,
+                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+            } else {
+                kvarn::kvarn_quantize_tiles_kernel<128, 4, 4, __nv_bfloat16, false><<<grid, 256, 0, stream>>>(
+                    k_new + static_cast<size_t>(src_off) * kv_stride,
+                    v_new + static_cast<size_t>(src_off) * kv_stride,
+                    kv_stride, 128, rot_scratch, kvarn_tiles, tile_stride, L.tile_bytes, tile_id);
+            }
+        }
+        const int cnt = batch_tiles * 128;
+        pos     += cnt;
+        src_off += cnt;
+        rem     -= cnt;
+    }
+
+    // 4. Write trailing partial tokens (< 128) into rotated 256-slot tail ring
+    if (rem > 0) {
+        dim3 g_wr(rem, num_kv_heads);
+        kvarn_rotate_copy_bf16_kernel<<<g_wr, 32, 0, stream>>>(
+            k_new + static_cast<size_t>(src_off) * kv_stride,
+            v_new + static_cast<size_t>(src_off) * kv_stride,
+            k_tail, v_tail, pos, 255, num_kv_heads);
+    }
+}
+
+void launch_inkling2_attention_kvarn(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_sink,
+    const __nv_bfloat16* v_sink,
+    const __nv_bfloat16* k_tail,
+    const __nv_bfloat16* v_tail,
+    const uint8_t* kvarn_tiles,
+    const __nv_bfloat16* rel_logits,
+    const __nv_bfloat16* sinks,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int start_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int cache_slots,
+    kvarn::KVarNMode mode,
+    cudaStream_t stream,
+    const int32_t* d_pos,
+    float* split_scratch,
+    const float* kv_logit_bias)
+{
+    (void)cache_slots;
+    if (num_tokens <= 0 || mode == kvarn::KVarNMode::OFF) return;
+    const int v_bits = (mode == kvarn::KVarNMode::K4V2) ? 2 : 4;
+    const int gqa = (num_kv_heads > 0) ? (num_q_heads / num_kv_heads) : 1;
+
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+    if (num_tokens >= 16 && d_pos == nullptr) {
+        dim3 grid(num_q_heads, (num_tokens + 63) / 64);
+        if (v_bits == 2) {
+            inkling2_flash_attn_wmma_kvarn_d128_kernel<2><<<grid, 128, 0, stream>>>(
+                q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
+                num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+        } else {
+            inkling2_flash_attn_wmma_kvarn_d128_kernel<4><<<grid, 128, 0, stream>>>(
+                q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
+                num_tokens, start_pos, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+        }
+        return;
+    }
+#endif
+
+    if (num_tokens <= 8 && gqa >= 1 && gqa <= 16 && (num_q_heads % num_kv_heads) == 0 && split_scratch != nullptr) {
+        constexpr int S = 8;
+        dim3 grid(num_kv_heads, S, num_tokens);
+        const int block_threads = gqa * 32;
+        if (v_bits == 2) {
+            inkling2_attention_d128_kvarn_split_kernel<2><<<grid, block_threads, 0, stream>>>(
+                q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, split_scratch,
+                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
+        } else {
+            inkling2_attention_d128_kvarn_split_kernel<4><<<grid, block_threads, 0, stream>>>(
+                q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, split_scratch,
+                num_tokens, start_pos, d_pos, num_q_heads, num_kv_heads, rel_extent, S, kv_logit_bias);
+        }
+        dim3 gr(num_q_heads, num_tokens);
+        inkling2_attention_d128_gqa_reduce_kernel<<<gr, 32, 0, stream>>>(
+            split_scratch, sinks, out, num_q_heads, S);
+        return;
+    }
+
+    dim3 grid(num_q_heads, num_tokens);
+    if (v_bits == 2) {
+        inkling2_attention_d128_kvarn_prefill_kernel<2><<<grid, 32, 0, stream>>>(
+            q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
+            start_pos, num_tokens, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+    } else {
+        inkling2_attention_d128_kvarn_prefill_kernel<4><<<grid, 32, 0, stream>>>(
+            q, k_sink, v_sink, k_tail, v_tail, kvarn_tiles, rel_logits, sinks, out,
+            start_pos, num_tokens, num_q_heads, num_kv_heads, rel_extent, kv_logit_bias);
+    }
 }
 
 } // namespace inkling2

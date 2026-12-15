@@ -214,11 +214,14 @@ Confirm active settings at runtime via `GET /health`: it reports `photon_dsa_ena
 
 ## What runs where
 
-| Machine | Build | Model that fits | Measured |
+| Machine | Build | Model that fits | Best Recorded Speeds |
 | :--- | :--- | :--- | :--- |
-| NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON + DFly2, ~455K tokens of KV | prefill 16K tokens in 2.0 s exact-free (PHOTON), decode 125-240 tok/s with DFly2 |
-| NVIDIA 32 GB (RTX 5090, `sm_120`) | CUDA, `--vram-arena-mib 30720` | same, larger KV | not measured here |
-| AMD APU, shared memory (gfx1150, 62 GiB) | HIP, `--vram-arena-mib 20480` | same weights at a lower arena (~200K tokens of KV) | reported by the HIP port's author on a laptop; slower than a discrete card |
+| NVIDIA 24 GB (RTX 3090 Ti, `sm_86`, 350 W) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON-DSA + DFly2, ~400K tokens of KV | prefill up to **14,419 tok/s** (174K PHOTON-DSA), decode **252–291 tok/s** code / **174–191 tok/s** prose ([report](../reports/rtx3090ti-tr-pro-5975wx/README.md)) |
+| NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON + DFly2, ~455K tokens of KV | prefill up to **11,750 tok/s** (205K PHOTON-DSA), decode up to **256.3 tok/s** (mean 190.8 tok/s with DFly2) |
+| NVIDIA 32 GB (RTX 5090, `sm_120`) | CUDA, `--vram-arena-mib 30720` | same, larger KV | community report welcome |
+| AMD APU, shared memory (Radeon 890M `gfx1150`, 62 GiB) | HIP, `--vram-arena-mib 20480` | Qwen4-35B-A3B or Inkling-2-Mini (up to 949K QSA tokens with KVarN) | Qwen4: up to **1,231 tok/s** prefill, **30.1 tok/s** decode (DFlash-2); Inkling-2: up to **1,140 tok/s** prefill, **19.9 tok/s** decode |
+
+See the root [README.md](../README.md#best-recorded-speeds-by-gpu) for the full GPU leaderboard and [Contributors](../README.md#contributors) table.
 
 The model side is one checkpoint (EXL3 4.0bpw, ~30 GB of weights and n-gram tables) plus two optional adapters; the machine side only decides the backend, how much KV fits and how fast it runs.
 

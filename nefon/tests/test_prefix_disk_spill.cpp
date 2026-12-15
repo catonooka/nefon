@@ -133,6 +133,43 @@ int main(int argc, char** argv) {
         check(!sp.has_kv(h3) && !sp.has_state(h3), "unknown hash misses cleanly");
     }
 
+    // Cross-KV-mode isolation + KVarN KV/State round-trip persistence test
+    {
+        const Hash128 hk = mk_hash(9001);
+        const std::string kvarn_dir = test_dir + "_kvarn";
+        fs::remove_all(kvarn_dir);
+        {
+            PrefixDiskSpill sp_kvarn;
+            check(sp_kvarn.init(test_dir, 4ULL << 20, KV_SZ, ST_SZ, /*kv_layout_tag=*/2),
+                  "kv-mode isolation: kvarn-k4v4 instance mounts existing int8 dir");
+            check(sp_kvarn.num_kv_entries() == 0 && sp_kvarn.num_state_entries() == 0 && !sp_kvarn.has_kv(mk_hash(1)),
+                  "kv-mode isolation: int8 KV + state files are skipped under kvarn-k4v4 tag");
+        }
+        {
+            PrefixDiskSpill sp_kw;
+            check(sp_kw.init(kvarn_dir, 4ULL << 20, KV_SZ, ST_SZ, /*kv_layout_tag=*/2),
+                  "kvarn-k4v4 spill dir initializes cleanly");
+            PrefixDiskSpill::KvDiskMeta km{}; km.prefix_tokens = 2048; km.has_exact_mask = true;
+            PrefixDiskSpill::StateDiskMeta sm{}; sm.prefix_tokens = 2048; sm.kv_has_exact_mask = true;
+            auto kv_k = mk_payload(KV_SZ, 55);
+            auto st_k = mk_payload(ST_SZ, 66);
+            sp_kw.enqueue_kv(hk, km, kv_k.data(), KV_SZ);
+            sp_kw.enqueue_state(hk, sm, st_k.data(), ST_SZ);
+            sp_kw.flush();
+        }
+        {
+            PrefixDiskSpill sp_kr;
+            check(sp_kr.init(kvarn_dir, 4ULL << 20, KV_SZ, ST_SZ, /*kv_layout_tag=*/2),
+                  "kvarn-k4v4 restart mounts same dir");
+            std::vector<uint8_t> rd_kv(KV_SZ, 0), rd_st(ST_SZ, 0);
+            check(sp_kr.num_kv_entries() == 1 && sp_kr.num_state_entries() == 1 &&
+                  sp_kr.read_kv(hk, rd_kv.data(), KV_SZ) && rd_kv == mk_payload(KV_SZ, 55) &&
+                  sp_kr.read_state(hk, rd_st.data(), ST_SZ) && rd_st == mk_payload(ST_SZ, 66),
+                  "kvarn-k4v4 restart recovers both KV and state bit-exact");
+        }
+        fs::remove_all(kvarn_dir);
+    }
+
     // Restart persistence test: fresh PrefixDiskSpill mounts same directory
     {
         PrefixDiskSpill sp2;

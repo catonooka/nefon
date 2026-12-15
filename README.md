@@ -177,6 +177,37 @@ Reproduce the benches: each script under `benches/` is standalone (`python bench
 reads its prompts from the pipeline directory, and writes its result JSON next to
 the copies in `benches/results/`.
 
+## Best Recorded Speeds by GPU
+
+Verified single-GPU measurements reported across releases, PRs, and [`reports/`](reports/). Want to add your card? Open a PR under `reports/<gpu-rig>/` with your exact launch command, benchmark script, and raw JSON outputs.
+
+### Qwen4-35B-A3B EXL3 4.0bpw (`nefon-serve`)
+
+| GPU | Backend | Config / Power Limit | Best Cold Prefill (PHOTON) | Best Lossless Prefill | Best Decode (Code) | Best Decode (Prose / General) | Source |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
+| **NVIDIA RTX 3090 Ti** (24 GB, `sm_86`) | CUDA | 350 W, PHOTON-DSA + DFly2 (`v0.4.1`) | **14,419 tok/s** (174K) | **~5,500–5,800 tok/s** (52K–137K) | **291.1 tok/s** (252–291) | **191.5 tok/s** (174–191) | [Report](reports/rtx3090ti-tr-pro-5975wx/README.md) ([PR #13](https://github.com/catonooka/nefon/pull/13)) |
+| **NVIDIA RTX 3090 Ti** (24 GB, `sm_86`) | CUDA | 225 W, PHOTON-DSA + DFly2 (`v0.4.1`) | **8,606 tok/s** (174K) | — | **198.2 tok/s** (179–198) | **134.4 tok/s** (130–134) | [Report](reports/rtx3090ti-tr-pro-5975wx/README.md) ([PR #13](https://github.com/catonooka/nefon/pull/13)) |
+| **NVIDIA RTX 3090** (24 GB, `sm_86`) | CUDA | PHOTON-DSA + DFly2 (`v0.2.5+`) | **11,750 tok/s** (205K) | **3,540 tok/s** (57.6K) | **256.3 tok/s** (mean 190.8) | **145.7 tok/s** (137K agent) | [PR #8](https://github.com/catonooka/nefon/pull/8), [PR #6](https://github.com/catonooka/nefon/pull/6), [PR #1](https://github.com/catonooka/nefon/pull/1) |
+| **AMD Radeon 890M** (Ryzen AI 9 HX 370, `gfx1150`, 16 CU UMA) | ROCm / HIP | PHOTON Mode-A + DFlash-2 / KVarN | **1,231.0 tok/s** (35.6K, KVarN) | **486.3 tok/s** (4K) | **23.8 tok/s** (DFlash-2 greedy) | **30.1 tok/s** (DFlash-2 thinking) | [PR #9](https://github.com/catonooka/nefon/pull/9), [PR #10](https://github.com/catonooka/nefon/pull/10), [PR #12](https://github.com/catonooka/nefon/pull/12) |
+
+### Inkling-2-Mini (`nefon-serve`, 48-pass Looped MoE)
+
+| GPU | Backend | Quant / Config | Best Cold Prefill (PHOTON C=4) | Best Lossless Prefill | Best Decode | Source |
+| :--- | :---: | :--- | :---: | :---: | :---: | :--- |
+| **NVIDIA RTX 3090** (24 GB, `sm_86`) | CUDA | EXL3 4.0bpw, 225 W, n-gram spec (`v0.4.1`) | **640.8 tok/s** (18.9K) | **254.0 tok/s** (1.5K) | **86.2 tok/s** code / **72.2 tok/s** prose | Maintainer baseline (`v0.4.1`) |
+| **AMD Radeon 890M** (`gfx1150`, 16 CU UMA) | ROCm / HIP | GGUF / Q4 MoE + KVarN / DFlash-2 | **1,140 tok/s** (4K–28K) / **1,094.5 tok/s** (KVarN) | — | **19.9 tok/s** (15.8–19.9) | [PR #11](https://github.com/catonooka/nefon/pull/11), [PR #12](https://github.com/catonooka/nefon/pull/12) |
+
+## Contributors
+
+Thank you to everyone who has contributed code, kernels, tooling, and hardware reports to Nefon:
+
+| Contributor | GitHub | Key Contributions |
+| :--- | :--- | :--- |
+| **Cato Nooka** | [@catonooka](https://github.com/catonooka) | Project creator & maintainer; native CUDA EXL3 engine (`nefon-serve`), Qwen4-35B-A3B & Qwen3.8-27B EXL3 4.0bpw quantizations, PHOTON v3 & DFly2 adapters, PHOTON-DSA v2, Hermes tool-calling parity |
+| **Alexander Bokovoy** | [@abbra](https://github.com/abbra) | AMD ROCm/HIP backend (`gfx1150` RDNA 3.5 WMMA kernels), native DFlash-2 Block-8 drafter (`--dflash2`), native Inkling-2-Mini engine, KVarN KV cache (`kvarn-k4v2`/`kvarn-k4v4`), embedded Web UI & chat tools, SSD `mmap` memory savings, `/metrics` ([PR #2](https://github.com/catonooka/nefon/pull/2), [#9](https://github.com/catonooka/nefon/pull/9), [#10](https://github.com/catonooka/nefon/pull/10), [#11](https://github.com/catonooka/nefon/pull/11), [#12](https://github.com/catonooka/nefon/pull/12)) |
+| **Yuriy Filatov** | [@yf](https://github.com/yf) | Configurable `--prefix-ring-gib` & `--photon-front-exact`, PHOTON PrefixRing caching, end-to-end multimodal vision/video pipeline, PHOTON eval harness & CUDA test guards, L2/L3 NVMe prefix disk spill & self-eviction fix ([PR #1](https://github.com/catonooka/nefon/pull/1), [#3](https://github.com/catonooka/nefon/pull/3), [#7](https://github.com/catonooka/nefon/pull/7), [#8](https://github.com/catonooka/nefon/pull/8)) |
+| **Tai** | [@taiveo3au-netizen](https://github.com/taiveo3au-netizen) | 1× RTX 3090 Ti / Threadripper PRO 5975WX community hardware report (225 W vs 350 W power scaling, cold prefill up to 174K, multi-turn TTFT, multi-needle recall) ([PR #13](https://github.com/catonooka/nefon/pull/13)) |
+
 ## Credits
 
 - **[turboderp](https://github.com/turboderp) and the [exllamav3](https://github.com/turboderp/exllamav3) contributors** - the

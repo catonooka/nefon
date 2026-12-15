@@ -3,6 +3,7 @@
 #include "arena_allocator.cuh"
 #include "inkling2_config.hpp"
 #include "inkling2_weights.cuh"
+#include "kvarn_kv.cuh"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -20,6 +21,7 @@ struct Inkling2EngineOptions {
     int max_chunk_tokens = 2048;
     size_t vram_budget_bytes = 24ULL << 30; // 24 GiB default (weights ~18.2 GiB + KV + scratch)
     bool int8_global_kv = true;             // Per-group-32 INT8 KV cache for the 18 global layers
+    kvarn::KVarNMode kvarn_mode = kvarn::KVarNMode::OFF; // Optional KVarN (K4V2/K4V4, G=128) global KV cache
 };
 
 // Complete 48-logical-layer looped inference engine for thinkingmachines/Inkling-2-Mini.
@@ -57,6 +59,7 @@ public:
     int seq_len() const { return cur_pos_; }
     int max_seq_len() const { return opts_.max_seq_len; }
     bool int8_global_kv() const { return opts_.int8_global_kv; }
+    kvarn::KVarNMode kvarn_mode() const { return opts_.kvarn_mode; }
     int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
     const Inkling2Config& config() const { return weights_.cfg; }
 
@@ -98,7 +101,10 @@ private:
         int physical_idx = 0;
         bool is_global = false;
         bool use_int8_kv = false;
+        bool use_kvarn_kv = false;
         int cache_slots = 0;
+        int kvarn_num_tiles = 0;
+        int kvarn_tile_bytes = 0;
         __nv_bfloat16* k_cache = nullptr;      // [cache_slots, H_kv, D] (BF16)
         __nv_bfloat16* v_cache = nullptr;      // [cache_slots, H_kv, D] (BF16)
         int8_t* k_cache_i8     = nullptr;      // [cache_slots, H_kv, D] (INT8 global)
@@ -107,6 +113,11 @@ private:
         __nv_bfloat16* v_scale = nullptr;      // [cache_slots, H_kv, 4] (INT8 global)
         __nv_bfloat16* k_blk_min = nullptr;    // [cache_slots/64, H_kv, 128] Quest min box
         __nv_bfloat16* k_blk_max = nullptr;    // [cache_slots/64, H_kv, 128] Quest max box
+        uint8_t* kvarn_tiles   = nullptr;      // [kvarn_num_tiles, H_kv, kvarn_tile_bytes]
+        __nv_bfloat16* k_kvarn_sink = nullptr; // [128, H_kv, D] BF16 rotated sink tile 0
+        __nv_bfloat16* v_kvarn_sink = nullptr; // [128, H_kv, D] BF16 rotated sink tile 0
+        __nv_bfloat16* k_kvarn_tail = nullptr; // [256, H_kv, D] BF16 rotated active tail ring
+        __nv_bfloat16* v_kvarn_tail = nullptr; // [256, H_kv, D] BF16 rotated active tail ring
         float* k_conv_state    = nullptr;      // [H_kv * D, 3]
         float* v_conv_state    = nullptr;      // [H_kv * D, 3]
         float* attn_conv_state = nullptr;      // [H, 3]
@@ -143,7 +154,8 @@ private:
         const __nv_bfloat16* d_m,
         const __nv_bfloat16* norm_w,
         __nv_bfloat16* d_out_bf16,
-        int num_tokens);
+        int num_tokens,
+        bool reuse_h_norm = false);
 
     void gemm_bf16(
         const __nv_bfloat16* A, // [M, K] row-major
@@ -234,6 +246,8 @@ private:
     float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, 8, 130] Split-KV decode scratch
     int32_t* d_sparse_blocks_   = nullptr; // [H_kv, 128] Quest sparse selected block indices
     bool sparse_global_kv_      = true;    // Quest Min-Max sparse block attention for global INT8 layers
+    float* d_kvarn_rot_scratch_ = nullptr; // [kvarn_max_batch_tiles_ * H_kv, 128, 128] FP32
+    int kvarn_max_batch_tiles_  = 0;
     float* d_kv_logit_bias_     = nullptr; // [max_seq_len] per-KV-slot bias (0.0 exact, log(4) C=4)
     __nv_bfloat16* d_gate_out_  = nullptr; // [T, H_q * D]
     __nv_bfloat16* d_proj_bf16_ = nullptr; // [T, H]

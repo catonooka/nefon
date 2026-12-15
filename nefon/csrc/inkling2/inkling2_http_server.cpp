@@ -1,4 +1,5 @@
 #include "inkling2_http_server.hpp"
+#include "web_tools.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -260,7 +261,8 @@ public:
         bool start_in_text,
         Callbacks cb,
         bool start_in_tool = false,
-        std::string initial_tool_prefix = {})
+        std::string initial_tool_prefix = {},
+        std::string id_prefix = "call_inkling2_")
         : tok_(tok),
           tok_think_(tok_think),
           tok_text_(tok_text),
@@ -268,23 +270,28 @@ public:
           tok_end_msg_(tok_end_msg),
           tok_model_(tok_model),
           mode_(start_in_tool ? Mode::ToolCall : (start_in_text ? Mode::Text : Mode::None)),
+          seen_control_tag_(start_in_text || start_in_tool),
           cb_(std::move(cb)),
-          tool_buf_(std::move(initial_tool_prefix)) {}
+          tool_buf_(std::move(initial_tool_prefix)),
+          id_prefix_(std::move(id_prefix)) {}
 
     bool feed(int32_t tok_id) {
         if (tok_id == tok_think_) {
             if (!flush_utf8()) return false;
             mode_ = Mode::Thinking;
+            seen_control_tag_ = true;
             return true;
         }
         if (tok_id == tok_text_) {
             if (!flush_utf8()) return false;
             mode_ = Mode::Text;
+            seen_control_tag_ = true;
             return true;
         }
         if (tok_id == tok_tool_) {
             if (!flush_utf8()) return false;
             mode_ = Mode::ToolCall;
+            seen_control_tag_ = true;
             tool_buf_.clear();
             return true;
         }
@@ -294,9 +301,20 @@ public:
                 if (!emit_tool_call()) return false;
             }
             mode_ = Mode::None;
+            seen_control_tag_ = true;
             return true;
         }
-        if (tok_id == tok_model_) return true;
+        if (tok_id == tok_model_) {
+            seen_control_tag_ = true;
+            return true;
+        }
+
+        // After a control tag (e.g. <|message_model|> or <|end_message|>), tokens emitted
+        // before the next <|content_*|> tag are message headers (such as the tool name
+        // before <|content_invoke_tool_json|>) and must not leak into assistant text.
+        if (mode_ == Mode::None && seen_control_tag_) {
+            return true;
+        }
 
         std::string piece = tok_.decode_one(tok_id, true);
         if (piece.empty()) return true;
@@ -341,8 +359,23 @@ private:
         try {
             auto j = nlohmann::json::parse(body);
             std::string name = j.value("name", "");
-            std::string args_str = j.contains("args") ? j["args"].dump() : "{}";
-            std::string id = "call_inkling2_" + std::to_string(++tool_count_);
+            std::string args_str = "{}";
+            const nlohmann::json* arg_val = nullptr;
+            if (j.contains("args")) arg_val = &j["args"];
+            else if (j.contains("arguments")) arg_val = &j["arguments"];
+            if (arg_val) {
+                if (arg_val->is_string()) {
+                    try {
+                        auto parsed_args = nlohmann::json::parse(arg_val->get<std::string>());
+                        args_str = parsed_args.dump();
+                    } catch (...) {
+                        args_str = arg_val->get<std::string>();
+                    }
+                } else if (!arg_val->is_null()) {
+                    args_str = arg_val->dump();
+                }
+            }
+            std::string id = id_prefix_ + std::to_string(++tool_count_);
             if (cb_.on_tool_call) return cb_.on_tool_call(id, name, args_str);
         } catch (...) {
         }
@@ -356,9 +389,11 @@ private:
     int32_t tok_end_msg_ = -1;
     int32_t tok_model_ = -1;
     Mode mode_ = Mode::None;
+    bool seen_control_tag_ = false;
     Callbacks cb_;
     std::string utf8_buf_;
     std::string tool_buf_;
+    std::string id_prefix_;
     int tool_count_ = 0;
 };
 
@@ -567,6 +602,7 @@ Inkling2HttpServer::Inkling2HttpServer(
 }
 
 void Inkling2HttpServer::stop() {
+    stop_requested_.store(true, std::memory_order_relaxed);
     if (svr_ptr_) {
         static_cast<httplib::Server*>(svr_ptr_)->stop();
     }
@@ -958,15 +994,25 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
     const std::string& prompt_text,
     const Inkling2GenParams& params,
     uint64_t& rng,
-    const std::function<bool(int32_t)>& on_token)
+    const std::function<bool(int32_t)>& on_token,
+    bool is_anthropic,
+    bool is_stream)
 {
     std::lock_guard<std::mutex> lk(gen_mtx_);
+    busy_.store(true, std::memory_order_relaxed);
+    LiveTelemetry::ActiveGuard tguard(telemetry_);
+    struct BusyReset {
+        std::atomic<bool>& b;
+        ~BusyReset() { b.store(false, std::memory_order_relaxed); }
+    } busy_reset{busy_};
+    telemetry_.begin_prefill(rid, is_anthropic, prompt_ids.size());
     Inkling2GenResult res;
     const auto t0 = std::chrono::steady_clock::now();
     const int V = engine_.vocab_size();
     std::vector<float> logits(V);
     res.prefix_hit = prefill_with_prefix_cache(prompt_ids, prompt_text, logits.data());
     const auto t_prefill = std::chrono::steady_clock::now();
+    telemetry_.mark_prefill_done(res.prefix_hit, 0);
 
     const int remaining_ctx = std::max(0, engine_.max_seq_len() - engine_.seq_len() - 1);
     const int max_tokens = std::min(std::max(1, params.max_tokens), remaining_ctx);
@@ -992,6 +1038,7 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
     auto emit_one = [&](int32_t t, bool& hit_stop_seq) -> bool {
         res.gen_ids.push_back(t);
         history.push_back(t);
+        telemetry_.add_output_tokens(1);
         bool was_thinking = in_thinking;
         if (t == tok_think_) {
             in_thinking = true;
@@ -1021,6 +1068,10 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
                     }
                 }
             }
+        }
+        if (stop_requested_.load(std::memory_order_relaxed)) {
+            res.aborted = true;
+            return false;
         }
         if (on_token && !on_token(t)) {
             res.aborted = true;
@@ -1213,6 +1264,26 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
     total_spec_accepted_.fetch_add(uint64_t(res.spec_accepted_total), std::memory_order_relaxed);
     res.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t0).count();
     res.decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
+    total_prefill_us_.fetch_add(static_cast<uint64_t>(res.prefill_ms * 1000.0), std::memory_order_relaxed);
+    if (res.gen_ids.size() > 1) {
+        total_decode_us_.fetch_add(static_cast<uint64_t>(res.decode_ms * 1000.0), std::memory_order_relaxed);
+        total_decode_tokens_.fetch_add(res.gen_ids.size() - 1, std::memory_order_relaxed);
+    }
+    {
+        LiveTelemetry::RequestRecord rec;
+        rec.id = rid;
+        rec.api = is_anthropic ? "anthropic" : "openai";
+        rec.in_tokens = prompt_ids.size();
+        rec.prefix_hit = res.prefix_hit;
+        rec.out_tokens = res.gen_ids.size();
+        rec.prefill_ms = res.prefill_ms;
+        rec.decode_ms = res.decode_ms;
+        rec.spec_steps = res.spec_steps;
+        rec.spec_accepted = res.spec_accepted_total;
+        rec.finish_reason = res.aborted ? "aborted" : res.finish_reason;
+        rec.stream = is_stream;
+        telemetry_.record_history(std::move(rec));
+    }
     const double dec_tps = (res.decode_ms > 0.0 && !res.gen_ids.empty()) ? (1000.0 * double(res.gen_ids.size()) / res.decode_ms) : 0.0;
     const double avg_acc = (res.spec_steps > 0) ? (double(res.spec_accepted_total) / double(res.spec_steps)) : 1.0;
 
@@ -1226,8 +1297,84 @@ Inkling2GenResult Inkling2HttpServer::run_generation_loop(
 void Inkling2HttpServer::run() {
     httplib::Server svr;
     svr_ptr_ = &svr;
+    svr.set_read_timeout(600, 0);
+    svr.set_write_timeout(600, 0);
+    svr.set_keep_alive_timeout(5);
 
-    svr.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+    auto kv_mode_name = [this]() -> const char* {
+        if (engine_.kvarn_mode() == kvarn::KVarNMode::K4V4) return "kvarn-k4v4";
+        if (engine_.kvarn_mode() == kvarn::KVarNMode::K4V2) return "kvarn-k4v2";
+        return engine_.int8_global_kv() ? "int8" : "bf16";
+    };
+
+    auto serve_web_ui = [](const httplib::Request&, httplib::Response& res) {
+        const auto html = web_ui_html();
+        res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
+    };
+    svr.Get("/", serve_web_ui);
+    svr.Get("/ui", serve_web_ui);
+    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+
+    svr.Get("/api/stats", [this, kv_mode_name](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
+        size_t free_b = 0, tot_b = 0;
+        (void)cudaMemGetInfo(&free_b, &tot_b);
+        const char* drafter = (dflash2_ && dflash2_->is_ready()) ? "dflash2"
+                            : ((dspark_ && dspark_->is_ready()) ? "dspark"
+                            : (cfg_.ngram_draft ? "ngram" : "none"));
+        const bool photon_on = (std::getenv("NEFON_INK2_PHOTON") != nullptr);
+        const uint64_t reqs = req_count_.load(std::memory_order_relaxed);
+        nlohmann::json j = {
+            {"engine", "inkling2"},
+            {"version", NEFON_VERSION},
+#if defined(NEFON_USE_HIP)
+            {"backend", "hip"},
+#else
+            {"backend", "cuda"},
+#endif
+            {"model_id", cfg_.model_id},
+            {"kv_cache", kv_mode_name()},
+            {"drafter", drafter},
+            {"photon_enabled", photon_on},
+            {"web_fetch_enabled", cfg_.web_fetch_enabled},
+            {"web_search_enabled", cfg_.web_search_enabled},
+            {"busy", busy_.load(std::memory_order_relaxed)},
+            {"uptime_s", telemetry_.uptime_seconds()},
+            {"vram", {
+                {"used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
+                {"total_mib", std::round(tot_b / 104857.6) / 10.0},
+                {"arena_mib", std::round(engine_.arena().used() / 104857.6) / 10.0},
+                {"weights_mib", 0.0}
+            }},
+            {"context", {
+                {"seq_len", engine_.seq_len()},
+                {"max_context", engine_.max_seq_len()}
+            }},
+            {"prefix_ring", {
+                {"enabled", false}
+            }},
+            {"totals", {
+                {"requests", reqs},
+                {"completed", reqs},
+                {"errors", total_errors_.load(std::memory_order_relaxed)},
+                {"cancelled", 0},
+                {"prompt_tokens", total_prompt_tokens_.load(std::memory_order_relaxed)},
+                {"prefix_hit_tokens", total_prefix_hit_tokens_.load(std::memory_order_relaxed)},
+                {"output_tokens", total_gen_tokens_.load(std::memory_order_relaxed)},
+                {"reasoning_tokens", 0},
+                {"prefill_s", total_prefill_us_.load(std::memory_order_relaxed) / 1e6},
+                {"decode_s", total_decode_us_.load(std::memory_order_relaxed) / 1e6},
+                {"decode_tokens", total_decode_tokens_.load(std::memory_order_relaxed)},
+                {"spec_steps", total_spec_steps_.load(std::memory_order_relaxed)},
+                {"spec_accepted", total_spec_accepted_.load(std::memory_order_relaxed)}
+            }},
+            {"active", telemetry_.active_json()},
+            {"recent", telemetry_.recent_json()}
+        };
+        res.set_content(j.dump(), "application/json");
+    });
+
+    svr.Get("/health", [this, kv_mode_name](const httplib::Request&, httplib::Response& res) {
         const char* drafter = (dflash2_ && dflash2_->is_ready()) ? "dflash2"
                             : ((dspark_ && dspark_->is_ready()) ? "dspark"
                             : (cfg_.ngram_draft ? "ngram" : "none"));
@@ -1237,7 +1384,7 @@ void Inkling2HttpServer::run() {
             {"arch", "inkling2_loop"},
             {"model", cfg_.model_id},
             {"max_seq_len", engine_.max_seq_len()},
-            {"global_kv", engine_.int8_global_kv() ? "int8" : "bf16"},
+            {"global_kv", kv_mode_name()},
             {"drafter", drafter},
             {"photon_enabled", photon_on},
             {"arena_used_bytes", engine_.arena().used()},
@@ -1386,7 +1533,7 @@ void Inkling2HttpServer::run() {
         }
 
         if (!stream) {
-            auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng, nullptr);
+            auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng, nullptr, false, false);
             std::string raw = tok_.decode(gen.gen_ids, false);
             if (params.start_in_tool) {
                 raw = "<|content_invoke_tool_json|>" + params.initial_tool_prefix + raw;
@@ -1470,10 +1617,11 @@ void Inkling2HttpServer::run() {
 
                 Inkling2StreamParser parser(
                     tok_, tok_think_, tok_text_, tok_tool_, tok_end_msg_, tok_model_,
-                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix);
+                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix,
+                    "call_ink_" + std::to_string(rid) + "_");
 
                 auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng,
-                    [&](int32_t tok_id) { return parser.feed(tok_id); });
+                    [&](int32_t tok_id) { return parser.feed(tok_id); }, false, true);
 
                 if (gen.aborted) return false;
                 if (!parser.finish()) return false;
@@ -1599,7 +1747,7 @@ void Inkling2HttpServer::run() {
         }
 
         if (!stream) {
-            auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng, nullptr);
+            auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng, nullptr, true, false);
             std::string raw = tok_.decode(gen.gen_ids, false);
             if (params.start_in_tool) {
                 raw = "<|content_invoke_tool_json|>" + params.initial_tool_prefix + raw;
@@ -1730,10 +1878,11 @@ void Inkling2HttpServer::run() {
 
                 Inkling2StreamParser parser(
                     tok_, tok_think_, tok_text_, tok_tool_, tok_end_msg_, tok_model_,
-                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix);
+                    params.start_in_text, std::move(cb), params.start_in_tool, params.initial_tool_prefix,
+                    "toolu_ink_" + std::to_string(rid) + "_");
 
                 auto gen = run_generation_loop(rid, prompt_ids, prompt, params, rng,
-                    [&](int32_t tok_id) { return parser.feed(tok_id); });
+                    [&](int32_t tok_id) { return parser.feed(tok_id); }, true, true);
 
                 if (gen.aborted) return false;
                 if (!parser.finish()) return false;
@@ -1758,8 +1907,8 @@ void Inkling2HttpServer::run() {
             });
     });
 
-    std::printf("[Server] Nefon Inkling-2-Mini (48-pass Looped MoE) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, model=%s)\n",
-                cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
+    std::printf("[Server] Nefon Inkling-2-Mini (48-pass Looped MoE) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, Web UI: http://%s:%d/, model=%s)\n",
+                cfg_.host.c_str(), cfg_.port, cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr.listen(cfg_.host, cfg_.port);
     svr_ptr_ = nullptr;
     if (!session_file_.empty() && engine_.seq_len() > 0) {

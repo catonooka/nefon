@@ -174,16 +174,23 @@ private:
         __nv_bfloat16* v_ring         = nullptr; // [SWA, H_KV, HEAD_DIM]
     };
 
+    struct PinnedStage {
+        int64_t  block_ids[BLOCK_SIZE];
+        int32_t  block_meta[3];
+        int32_t  ingest_pos;
+        int32_t  cids[MAX_DRAFT][SEL_TOP_K];
+        float    cvals[MAX_DRAFT][SEL_TOP_K];
+        uint16_t sel_bf16[MAX_DRAFT][SEL_RANK];
+        float    q_probs[MAX_DRAFT][SEL_TOP_K];
+    };
+
     bool loaded_ = false;
     WeightPrec prec_ = WeightPrec::Q4;
     size_t vram_bytes_ = 0;
     int max_tap_chunk_ = 1024;
     int ctx_len_ = 0;
     int ctx_valid_start_ = 0;
-    int64_t h_block_ids_[BLOCK_SIZE] = {};
-    int32_t h_block_meta_[3] = {};
-    int32_t h_ingest_pos_    = 0;
-    float   h_q_probs_[MAX_DRAFT][SEL_TOP_K] = {};
+    PinnedStage* h_stage_ = nullptr; // ~5 KiB pinned host DMA staging (zero pageable copies)
     int64_t last_slot0_alt_tok_ = -1;
     float   last_slot0_p1_ = 1.0f;
     float   last_slot0_p2_ = 0.0f;

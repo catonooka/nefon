@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kvarn_kv.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -579,6 +580,50 @@ void launch_rel_logits_bf16(
     int rel_extent,
     int d_rel,
     cudaStream_t stream);
+
+// KVarN (K4V2 / K4V4, G=128) global KV cache write + tile flush (head_dim == 128).
+// Sink tile 0 ([0..127]) and active partial tail ([num_full_tiles*128..total-1]) stay in BF16;
+// completed tiles t >= 1 are quantized via Hadamard + Sinkhorn + asymmetric RTN into `kvarn_tiles`.
+void launch_kv_cache_write_kvarn(
+    const __nv_bfloat16* k_new,
+    const __nv_bfloat16* v_new,
+    __nv_bfloat16* k_sink,          // [128, num_kv_heads, 128] BF16
+    __nv_bfloat16* v_sink,          // [128, num_kv_heads, 128] BF16
+    __nv_bfloat16* k_tail,          // [128, num_kv_heads, 128] BF16
+    __nv_bfloat16* v_tail,          // [128, num_kv_heads, 128] BF16
+    uint8_t* kvarn_tiles,           // [max_tiles, num_kv_heads, tile_bytes]
+    float* rot_scratch,             // [max_batch_tiles * num_kv_heads, 128, 128] FP32
+    int max_batch_tiles,
+    int num_tokens,
+    int start_pos,
+    int num_kv_heads,
+    int cache_slots,
+    kvarn::KVarNMode mode,
+    cudaStream_t stream,
+    const int32_t* d_pos = nullptr);
+
+// Inkling-2 Global Causal Attention reading KVarN (K4V2 / K4V4, G=128) tiles + BF16 sink/tail.
+void launch_inkling2_attention_kvarn(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* k_sink,
+    const __nv_bfloat16* v_sink,
+    const __nv_bfloat16* k_tail,
+    const __nv_bfloat16* v_tail,
+    const uint8_t* kvarn_tiles,
+    const __nv_bfloat16* rel_logits,
+    const __nv_bfloat16* sinks,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int start_pos,
+    int num_q_heads,
+    int num_kv_heads,
+    int rel_extent,
+    int cache_slots,
+    kvarn::KVarNMode mode,
+    cudaStream_t stream,
+    const int32_t* d_pos = nullptr,
+    float* split_scratch = nullptr,
+    const float* kv_logit_bias = nullptr);
 
 } // namespace inkling2
 } // namespace hf

@@ -13,6 +13,7 @@
 #include "vision_tower.hpp"
 #include "lsa_auth.hpp"
 #include "lsa_memory_bank.hpp"
+#include "web_ui.hpp"
 
 namespace hf {
 
@@ -45,6 +46,9 @@ struct ServerConfig {
     // request sends no explicit budget. Off by default for the same reason as think_budget.
     bool think_budget_from_effort = false;
     int photon_threshold = 8192;
+    int device_id = 0;                     // GPU device index for cudaSetDevice on worker threads
+    bool web_fetch_enabled = false;        // --web-tools / --no-web-tools (opt-in by default)
+    bool web_search_enabled = false;       // --web-tools / --web-search / --no-web-search (opt-in by default)
     // Phase-1 Multi-Tenant PHOTON-LSA Memory Bank
     std::string memory_dir;  // --memory-dir <dir>: enables /v1/memory/* endpoints
     std::string memory_acl;  // --memory-acl <path>: enables Bearer auth + KVGov Boundary Salting
@@ -118,9 +122,11 @@ private:
     } stats_;
     std::mutex finish_mtx_;
     std::map<std::string, uint64_t> finish_; // completed requests by finish/stop reason
+    LiveTelemetry telemetry_;
     void record_request(size_t in, int hit, int out, double prefill_ms, double decode_ms,
                         int spec_steps, int spec_accepted, int m1_steps,
-                        const std::string& reason, bool think_forced, int reasoning);
+                        const std::string& reason, bool think_forced, int reasoning,
+                        uint64_t req_id = 0, const char* api = "openai", bool stream = false);
     void* svr_ptr_ = nullptr;
 };
 

@@ -1,6 +1,8 @@
 // Unit tests for HTTP server helpers (tool-call gating, tool_choice, usage, Anthropic mapping, SSE keep-alive). CPU only.
 
 #include "server_helpers.hpp"
+#include "web_ui.hpp"
+#include "web_tools.hpp"
 #include "session_policy.hpp"
 #include "serve_cli.hpp"
 #include "video_ingest.hpp"
@@ -652,6 +654,13 @@ void test_adaptive_spec_controller() {
         for (int i = 0; i < 10; ++i) sc.observe_m1(6.0, false);
         check(sc.use_spec && sc.cur_k == 2,
               "controller re-enables spec at K=2 after M=1 cooldown expires");
+        // Phase transition (e.g. closing </think>) exits M=1 cooldown immediately
+        for (int i = 0; i < 8; ++i) sc.observe_spec(0, 1, 11.5, false);
+        check(!sc.use_spec && sc.m1_cooldown == 14 && sc.m1_backoff == 18,
+              "M=1 backoff caps smoothly at 18");
+        sc.notify_phase_transition();
+        check(sc.use_spec && sc.m1_cooldown == 0 && sc.cur_k == 3 && sc.m1_backoff == 10,
+              "notify_phase_transition re-enables spec immediately");
     }
 }
 
@@ -808,12 +817,138 @@ void test_min_vram_opt_in_cli() {
                   opt.ecfg.vram_kv_cap_override == 4096,
               "--min-vram respects explicit user overrides (--t2-idx-fp16, --t2-cache-blks, etc.)");
     }
+
     // 4. --ssd-kv-dir / --ssd-kv-gib (3-tier research names) alias upstream's L3 spillover flags
     {
         const char* argv[] = {"nefon-serve", "--model", "/tmp/m", "--ssd-kv-dir", "/tmp/ssd", "--ssd-kv-gib", "32"};
         auto opt = parse_serve_cli(static_cast<int>(sizeof(argv) / sizeof(argv[0])), argv);
         check(opt.ecfg.prefix_spill_dir == "/tmp/ssd" && opt.ecfg.prefix_spill_gib == 32 && opt.unknown_flags.empty(),
               "CLI --ssd-kv-dir/--ssd-kv-gib alias --prefix-spill-dir/--prefix-spill-gib");
+    }
+}
+
+void test_web_ui_telemetry() {
+    const auto html = web_ui_html();
+    check(html.find("<!DOCTYPE html>") == 0 &&
+          html.find("/api/stats") != std::string_view::npos &&
+          html.find("/v1/chat/completions") != std::string_view::npos,
+          "embedded web UI HTML contains realtime stats and chat endpoints");
+
+    LiveTelemetry tel;
+    check(tel.active_json()["phase"] == "idle", "telemetry starts idle");
+    {
+        LiveTelemetry::ActiveGuard g(tel);
+        tel.begin_prefill(7, true, 12000);
+        auto a1 = tel.active_json();
+        check(a1["phase"] == "prefill" && a1["req_id"] == 7 &&
+              a1["api"] == "anthropic" && a1["prompt_tokens"] == 12000,
+              "telemetry tracks active prefill phase");
+        tel.mark_prefill_done(8000, 1);
+        tel.add_output_tokens(9);
+        auto a2 = tel.active_json();
+        check(a2["phase"] == "decode" && a2["prefix_hit"] == 8000 && a2["output_tokens"] == 10,
+              "telemetry tracks active decode phase and output tokens");
+    }
+    check(tel.active_json()["phase"] == "idle", "ActiveGuard resets telemetry to idle");
+
+    for (uint64_t i = 1; i <= 40; ++i) {
+        LiveTelemetry::RequestRecord r;
+        r.id = i;
+        r.api = (i % 2 == 0) ? "anthropic" : "openai";
+        r.in_tokens = 1000;
+        r.prefix_hit = 500;
+        r.out_tokens = 101;
+        r.prefill_ms = 500.0;
+        r.decode_ms = 5000.0;
+        r.finish_reason = "stop";
+        tel.record_history(std::move(r));
+    }
+    auto recent = tel.recent_json();
+    check(recent.size() == LiveTelemetry::kMaxHistory && recent[0]["id"] == 40 &&
+          recent[0]["decode_tps"] == 20.0 && recent[0]["prefill_tps"] == 1000.0,
+          "telemetry history ring buffer caps at kMaxHistory with newest-first rates");
+
+    // web_tools SSRF URL validation, HTML-to-text, and DuckDuckGo HTML parser
+    check(web_tools::is_safe_public_http_url("https://example.com/docs?a=1"),
+          "web_tools accepts public https URL");
+    check(!web_tools::is_safe_public_http_url("file:///etc/passwd"),
+          "web_tools rejects file:// scheme");
+    check(!web_tools::is_safe_public_http_url("http://127.0.0.1:8902/health"),
+          "web_tools blocks loopback IPv4");
+    check(!web_tools::is_safe_public_http_url("http://localhost:8080/"),
+          "web_tools blocks localhost");
+    check(!web_tools::is_safe_public_http_url("http://169.254.169.254/latest/meta-data/"),
+          "web_tools blocks cloud metadata link-local IP");
+    check(!web_tools::is_safe_public_http_url("http://192.168.1.1/admin"),
+          "web_tools blocks RFC1918 private IP");
+    check(!web_tools::is_safe_public_http_url("https://user:pass@example.com/"),
+          "web_tools blocks embedded credentials");
+    check(!web_tools::is_safe_public_http_url("http://2130706433/"),
+          "web_tools blocks decimal integer loopback IP");
+    check(!web_tools::is_safe_public_http_url("http://0x7f000001/"),
+          "web_tools blocks hex loopback IP");
+    check(!web_tools::is_safe_public_http_url("http://127.1/"),
+          "web_tools blocks shortened loopback IP");
+    check(!web_tools::is_safe_public_http_url("http://[::ffff:127.0.0.1]/"),
+          "web_tools blocks IPv4-mapped loopback IPv6");
+    check(!web_tools::is_safe_public_http_url("http://[::ffff:169.254.169.254]/latest/"),
+          "web_tools blocks IPv4-mapped metadata IPv6");
+    check(!web_tools::is_safe_public_http_url("http://[0::1]/"),
+          "web_tools blocks non-canonical IPv6 loopback");
+    check(!web_tools::is_safe_public_http_url("http://[fe90::1]/"),
+          "web_tools blocks fe80::/10 link-local IPv6");
+    check(!web_tools::is_safe_public_http_url("https://example.com./"),
+          "web_tools rejects trailing-dot FQDN to keep CURLOPT_RESOLVE exact");
+
+    std::string readable = web_tools::html_to_readable_text(
+        "<html><head><style>body{color:red}</style><script>alert(1)</script></head>"
+        "<body><h1>Hello &amp; Welcome</h1><p>Line 1 &lt;ok&gt;.</p></body></html>", 1000);
+    check(readable.find("Hello & Welcome") != std::string::npos &&
+          readable.find("Line 1 <ok>.") != std::string::npos &&
+          readable.find("alert(1)") == std::string::npos &&
+          readable.find("color:red") == std::string::npos,
+          "web_tools strips script/style and decodes entities");
+
+    std::string main_page =
+        "<html><head><title>NVDA Quote</title></head><body>"
+        "<nav>Home News Finance Sports Fantasy Football Solitaire</nav>"
+        "<main><h1>NVIDIA Corporation (NVDA)</h1><p>Price: 128.29 (+0.59%) Previous Close 125.57 Open 125.33 Day Range 123.88 - 129.00 Volume 42M</p></main>"
+        "<footer>Copyright 2026</footer></body></html>";
+    std::string main_txt = web_tools::html_to_readable_text(main_page, 1000);
+    check(main_txt.find("Title: NVDA Quote") != std::string::npos &&
+          main_txt.find("Price: 128.29") != std::string::npos &&
+          main_txt.find("Solitaire") == std::string::npos &&
+          main_txt.find("Copyright 2026") == std::string::npos,
+          "web_tools extracts <main> landmark + title and strips nav/footer boilerplate");
+
+    const std::string ddg_sample =
+        "<a class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fpage&amp;rut=1\">Example Page</a>"
+        "<a class=\"result__snippet\">A &quot;clean&quot; summary snippet.</a>";
+    auto ddg = web_tools::parse_ddg_html_results(ddg_sample, 5);
+    check(ddg.size() == 1 && ddg[0]["title"] == "Example Page" &&
+          ddg[0]["url"] == "https://example.org/page" &&
+          ddg[0]["snippet"] == "A \"clean\" summary snippet.",
+          "web_tools parses DuckDuckGo result title, unwrapped URL, and snippet");
+
+    // CLI --web-tools / --no-web-tools / --web-search / --no-web-search / --device flags
+    {
+        const char* argv_def[] = {"nefon-serve", "--model", "/tmp/m"};
+        auto opt_def = parse_serve_cli(3, argv_def);
+        check(!opt_def.scfg.web_fetch_enabled && !opt_def.scfg.web_search_enabled,
+              "CLI web_fetch and web_search default to opt-in (false)");
+        const char* argv_wt[] = {"nefon-serve", "--model", "/tmp/m", "--web-tools", "--device", "2"};
+        auto opt_wt = parse_serve_cli(6, argv_wt);
+        check(opt_wt.scfg.web_fetch_enabled && opt_wt.scfg.web_search_enabled &&
+              opt_wt.scfg.device_id == 2 && opt_wt.ecfg.device_id == 2 && opt_wt.unknown_flags.empty(),
+              "CLI --web-tools enables both fetch & search and --device propagates to scfg");
+        const char* argv_nos[] = {"nefon-serve", "--model", "/tmp/m", "--web-tools", "--no-web-search"};
+        auto opt_nos = parse_serve_cli(5, argv_nos);
+        check(opt_nos.scfg.web_fetch_enabled && !opt_nos.scfg.web_search_enabled && opt_nos.unknown_flags.empty(),
+              "CLI --web-tools --no-web-search keeps web_fetch on and disables web_search");
+        const char* argv_off[] = {"nefon-serve", "--model", "/tmp/m", "--web-tools", "--no-web-tools"};
+        auto opt_off = parse_serve_cli(5, argv_off);
+        check(!opt_off.scfg.web_fetch_enabled && !opt_off.scfg.web_search_enabled && opt_off.unknown_flags.empty(),
+              "CLI --no-web-tools disables both fetch and search");
     }
 }
 
@@ -837,6 +972,7 @@ int main() {
     test_photon_dsa_and_prefill_cli();
     test_multimodal_cli_and_anthropic_blocks();
     test_min_vram_opt_in_cli();
+    test_web_ui_telemetry();
     std::printf("== server helpers: %s (%d failed) ==\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;
 }

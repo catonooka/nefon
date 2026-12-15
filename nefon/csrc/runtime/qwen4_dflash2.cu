@@ -784,6 +784,10 @@ void Qwen4DFlash2::release() {
     }
     graph_embed_ = nullptr;
     graph_out_fp16_ = nullptr;
+    if (h_stage_) {
+        (void)cudaFreeHost(h_stage_);
+        h_stage_ = nullptr;
+    }
     st_.close();
     h_pred_codebook_ = nullptr;
     h_succ_codebook_ = nullptr;
@@ -998,6 +1002,9 @@ void Qwen4DFlash2::init(const std::string& path, StaticGpuArena& arena, int max_
     d_cand_ids_    = arena.alloc_typed<int32_t>(MAX_DRAFT * SEL_TOP_K, "df2_cid");
     d_cand_vals_   = arena.alloc_typed<float>(MAX_DRAFT * SEL_TOP_K, "df2_cval");
 
+    HF_CUDA_CHECK(cudaMallocHost(&h_stage_, sizeof(PinnedStage)));
+    std::memset(h_stage_, 0, sizeof(PinnedStage));
+
     vram_bytes_ = arena.used() - arena_before;
     loaded_ = true;
     ctx_len_ = 0;
@@ -1094,9 +1101,9 @@ void Qwen4DFlash2::ingest_taps(
 
     // Fast HIP/CUDA graph path for decode commit ingest (M in 1..5, tap_offset == 0): 22 kernels -> 1 launch!
     if (tap_offset == 0 && M >= 1 && M <= 5) {
-        h_ingest_pos_ = start_pos;
+        h_stage_->ingest_pos = start_pos;
         int32_t* d_ingest_pos = d_block_meta_ + 3;
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_ingest_pos, &h_ingest_pos_, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_ingest_pos, &h_stage_->ingest_pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         if (graph_ingest_exec_[M] == nullptr) {
             const int kv_dim = H_KV * HEAD_DIM;
             dim3 g_rope(H_KV, M);
@@ -1148,15 +1155,15 @@ void Qwen4DFlash2::forward_block8_hidden(
     half* d_out_fp16,
     cudaStream_t stream)
 {
-    h_block_ids_[0] = pending_token;
-    for (int b = 1; b < BLOCK_SIZE; ++b) h_block_ids_[b] = mask_token_id_;
+    h_stage_->block_ids[0] = pending_token;
+    for (int b = 1; b < BLOCK_SIZE; ++b) h_stage_->block_ids[b] = mask_token_id_;
     const int ctx_start = std::max(ctx_valid_start_, std::max(0, ctx_len_ - SWA));
-    h_block_meta_[0] = cur_pos;
-    h_block_meta_[1] = ctx_len_;
-    h_block_meta_[2] = ctx_start;
+    h_stage_->block_meta[0] = cur_pos;
+    h_stage_->block_meta[1] = ctx_len_;
+    h_stage_->block_meta[2] = ctx_start;
 
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_block_ids_, h_block_ids_, sizeof(h_block_ids_), cudaMemcpyHostToDevice, stream));
-    HF_CUDA_CHECK(cudaMemcpyAsync(d_block_meta_, h_block_meta_, sizeof(h_block_meta_), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_block_ids_, h_stage_->block_ids, sizeof(h_stage_->block_ids), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_block_meta_, h_stage_->block_meta, sizeof(h_stage_->block_meta), cudaMemcpyHostToDevice, stream));
 
     if (graph_blk8_exec_ && graph_embed_ == d_embed_mapped && graph_out_fp16_ == d_out_fp16) {
         HF_CUDA_CHECK(cudaGraphLaunch(graph_blk8_exec_, stream));
@@ -1279,9 +1286,9 @@ int Qwen4DFlash2::select_candidates(
         launch_topk16(d_logits_7xV, vocab_size, draft_k, stream);
     }
 
-    int32_t h_cids[MAX_DRAFT][SEL_TOP_K];
-    float   h_cvals[MAX_DRAFT][SEL_TOP_K];
-    uint16_t h_sel_bf16[MAX_DRAFT][SEL_RANK];
+    auto& h_cids     = h_stage_->cids;
+    auto& h_cvals    = h_stage_->cvals;
+    auto& h_sel_bf16 = h_stage_->sel_bf16;
     HF_CUDA_CHECK(cudaMemcpyAsync(h_cids, d_cand_ids_, size_t(draft_k) * SEL_TOP_K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     HF_CUDA_CHECK(cudaMemcpyAsync(h_cvals, d_cand_vals_, size_t(draft_k) * SEL_TOP_K * sizeof(float), cudaMemcpyDeviceToHost, stream));
     HF_CUDA_CHECK(cudaMemcpyAsync(h_sel_bf16, d_sel_h_, size_t(draft_k) * SEL_RANK * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
@@ -1370,7 +1377,7 @@ int Qwen4DFlash2::select_candidates(
             }
 
             for (int c = 0; c < SEL_TOP_K; ++c) {
-                h_q_probs_[e][c] = probs[c];
+                h_stage_->q_probs[e][c] = probs[c];
             }
             float r = next_u01();
             float cum = 0.0f;
@@ -1427,7 +1434,7 @@ int Qwen4DFlash2::select_candidates(
     }
     if (temperature > 1e-5f) {
         HF_CUDA_CHECK(cudaMemcpyAsync(
-            d_cand_vals_, h_q_probs_, size_t(actual_k) * SEL_TOP_K * sizeof(float),
+            d_cand_vals_, h_stage_->q_probs, size_t(actual_k) * SEL_TOP_K * sizeof(float),
             cudaMemcpyHostToDevice, stream));
     }
     return actual_k;

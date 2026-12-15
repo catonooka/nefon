@@ -1,0 +1,71 @@
+{
+ "note": "6 codes (ALPHA..FOXTROT) inserted at 10/25/40/55/70/85% depth; single run per cell; 350 W; nefon 0.4.1",
+ "runs": [
+  {
+   "profile": "photon-dsa",
+   "ask": "same turn",
+   "results": [
+    {
+     "in": 52168,
+     "ttft_s": 5.74,
+     "hits": 4,
+     "answer": "ALPHA: 439563\nBRAVO: Not mentioned in the text\nCHARLIE: 514002\nDELTA: 782554\nECHO: Not mentioned in the text\nFOXTROT: 175954"
+    },
+    {
+     "in": 100070,
+     "ttft_s": 7.91,
+     "hits": 1,
+     "answer": "ALPHA: NOT FOUND\nBRAVO: NOT FOUND\nCHARLIE: NOT FOUND\nDELTA: NOT FOUND\nECHO: NOT FOUND\nFOXTROT: 160816"
+    },
+    {
+     "in": 137480,
+     "ttft_s": 9.86,
+     "hits": 1,
+     "answer": "ALPHA: 482917\nBRAVO: 325127\nCHARLIE: 719034\nDELTA: 563841\nECHO: 847205\nFOXTROT: 196374"
+    }
+   ]
+  },
+  {
+   "profile": "photon-dsa",
+   "ask": "second turn (context sent first with a neutral question)",
+   "results": [
+    {
+     "in": 52249,
+     "ttft_s": 0.5,
+     "hits": 5
+    },
+    {
+     "in": 100127,
+     "ttft_s": 0.45,
+     "hits": 2
+    },
+    {
+     "in": 137542,
+     "ttft_s": 0.84,
+     "hits": 3
+    }
+   ]
+  },
+  {
+   "profile": "lossless (no --photon)",
+   "ask": "same turn",
+   "results": [
+    {
+     "in": 52167,
+     "ttft_s": 9.04,
+     "hits": 6
+    },
+    {
+     "in": 100068,
+     "ttft_s": 17.5,
+     "hits": 6
+    },
+    {
+     "in": 137480,
+     "ttft_s": 24.9,
+     "hits": 6
+    }
+   ]
+  }
+ ]
+}

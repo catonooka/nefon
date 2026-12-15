@@ -852,7 +852,7 @@ struct AdaptiveSpecController {
                 if (ema_acc < 0.72f) {
                     use_spec = false;
                     m1_cooldown = m1_backoff;
-                    m1_backoff = (m1_backoff < 20) ? 20 : std::min(48, m1_backoff + 14);
+                    m1_backoff = std::min(18, m1_backoff + 4);
                     steps_in_mode = 0;
                 } else if (ema_acc >= 0.85f) {
                     m1_backoff = 10;
@@ -862,7 +862,7 @@ struct AdaptiveSpecController {
                 if (true_ms_per_tok > m1_ms_per_tok * 1.03f) {
                     use_spec = false;
                     m1_cooldown = m1_backoff;
-                    m1_backoff = (m1_backoff < 20) ? 20 : std::min(48, m1_backoff + 14);
+                    m1_backoff = std::min(18, m1_backoff + 4);
                     steps_in_mode = 0;
                 } else if (true_ms_per_tok < m1_ms_per_tok * 0.96f) {
                     m1_backoff = 10;
@@ -898,6 +898,22 @@ struct AdaptiveSpecController {
             ema_acc = 0.85f;
             ema_step_ms = k_ms[cur_k];
             ema_emitted = 1.85f;
+            steps_in_mode = 0;
+        }
+    }
+
+    // Re-enable speculative decoding immediately on phase transitions (e.g. closing </think>
+    // into code/tool-call JSON) where draft acceptance typically jumps sharply.
+    void notify_phase_transition() {
+        if (!enabled) return;
+        m1_backoff = 10;
+        if (!use_spec) {
+            use_spec = true;
+            m1_cooldown = 0;
+            cur_k = std::min(max_k, 3);
+            ema_acc = 1.0f;
+            ema_step_ms = k_ms[cur_k];
+            ema_emitted = 2.0f;
             steps_in_mode = 0;
         }
     }

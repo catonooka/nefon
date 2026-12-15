@@ -624,6 +624,42 @@ static size_t find_parameter_close(
         }
     };
 
+    auto is_clean_param_name = [](const std::string& name) -> bool {
+        if (name.empty()) return false;
+        for (unsigned char ch : name) {
+            if (!(std::isalnum(ch) || ch == '_' || ch == '-')) return false;
+        }
+        return true;
+    };
+
+    // Check whether the remainder of `body` starting at `start_pc` (pointing to a `</parameter>`)
+    // consists strictly of well-formed `<parameter=clean_name>...</parameter>` blocks up to
+    // `body.size()`, with only whitespace between tags and no trailing non-tag text.
+    // This distinguishes genuine extra/hallucinated parameters (e.g. `offset`/`limit` on a
+    // `read` tool whose schema only declares `path`) from literal XML snippets embedded inside
+    // a string parameter value (which are followed by non-tag text before the real `</parameter>`).
+    auto tail_is_clean_param_sequence = [&](size_t start_pc) -> bool {
+        size_t pos = start_pc;
+        while (pos < body.size()) {
+            if (body.compare(pos, PCLOSE.size(), PCLOSE) != 0) return false;
+            pos += PCLOSE.size();
+            while (pos < body.size() &&
+                   (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\n' || body[pos] == '\r')) {
+                ++pos;
+            }
+            if (pos == body.size()) return true;
+            if (body.compare(pos, POPEN.size(), POPEN) != 0) return false;
+            size_t gt = body.find('>', pos + POPEN.size());
+            if (gt == std::string::npos) return false;
+            std::string pname = strip_ws(body.substr(pos + POPEN.size(), gt - (pos + POPEN.size())));
+            if (!is_clean_param_name(pname)) return false;
+            size_t next_pc = body.find(PCLOSE, gt + 1);
+            if (next_pc == std::string::npos) return false;
+            pos = next_pc;
+        }
+        return false;
+    };
+
     size_t first_any = std::string::npos;
     size_t fallback_unschemed = std::string::npos;
     size_t search = start;
@@ -638,6 +674,10 @@ static size_t find_parameter_close(
             ++after;
         }
         if (after == body.size()) {
+            if (fallback_unschemed != std::string::npos &&
+                tail_is_clean_param_sequence(fallback_unschemed)) {
+                return fallback_unschemed;
+            }
             return pc; // Final closing </parameter> right before </function>
         }
         if (body.compare(after, POPEN.size(), POPEN) == 0) {

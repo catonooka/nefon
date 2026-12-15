@@ -90,7 +90,9 @@ private:
         const std::string& prompt_text,
         const Inkling2GenParams& params,
         uint64_t& rng,
-        const std::function<bool(int32_t)>& on_token);
+        const std::function<bool(int32_t)>& on_token,
+        bool is_anthropic = false,
+        bool is_stream = false);
 
     int resolve_think_budget(int req_budget, const std::string& effort, int max_tokens, bool disable_thinking) const;
 
@@ -110,6 +112,13 @@ private:
     std::atomic<uint64_t> total_gen_tokens_{0};
     std::atomic<uint64_t> total_spec_steps_{0};
     std::atomic<uint64_t> total_spec_accepted_{0};
+    std::atomic<uint64_t> total_prefill_us_{0};
+    std::atomic<uint64_t> total_decode_us_{0};
+    std::atomic<uint64_t> total_decode_tokens_{0};
+    std::atomic<uint64_t> total_errors_{0};
+    std::atomic<bool> busy_{false};
+    std::atomic<bool> stop_requested_{false};
+    LiveTelemetry telemetry_;
     void* svr_ptr_ = nullptr;
 
     // Cached special token IDs for streaming & thinking-budget enforcement

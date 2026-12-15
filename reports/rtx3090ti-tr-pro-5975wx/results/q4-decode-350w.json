@@ -1,0 +1,86 @@
+{
+ "label": "q4-decode-350w",
+ "time": "2026-12-14 10:30:14",
+ "prefill": [],
+ "decode": [
+  {
+   "in": 58,
+   "out": 1500,
+   "ttft": 0.08,
+   "decode": 265.4,
+   "prefill": 768,
+   "text": "# LRU Cache with TTL Expiry — Production-Quality Implementation\n\n## Design Decisions\n\n- **`OrderedDict`** for O(1) LRU eviction and reordering\n- **`threading.Lock`** for thread-safe read/write access\n- **Monotonic clock** (`time.monotonic`) for TTL tracking — immune to system clock changes\n- **Gener",
+   "log": "[Req #41] in=58(hit=0) out=1500 dec=265.4 tok/s | prefill=62ms | spec=665 m1=0 acc=1.25 | T=0.60 stream=1",
+   "k": "code_lru",
+   "think": false
+  },
+  {
+   "in": 54,
+   "out": 1500,
+   "ttft": 0.04,
+   "decode": 264.1,
+   "prefill": 1339,
+   "text": "```rust\n// ──────────────────────────────────────────────────────────────\n//  Generic Binary Search Tree — Rust\n// ──────────────────────────────────────────────────────────────\n\nuse std::iter::IntoIterator;\n\n/// A node inside the [`Tree`].\nstruct Node<T> {\n    value: T,\n    left: Option<Box<Node<T>",
+   "log": "[Req #42] in=54(hit=13) out=1500 dec=264.1 tok/s | prefill=40ms | spec=673 m1=0 acc=1.23 | T=0.60 stream=1",
+   "k": "code_rust",
+   "think": false
+  },
+  {
+   "in": 54,
+   "out": 1500,
+   "ttft": 0.04,
+   "decode": 252.5,
+   "prefill": 1329,
+   "text": "```typescript\n// ──────────────────────────────────────────────\n// src/types.ts\n// ──────────────────────────────────────────────\nexport interface Todo {\n  id: string;\n  title: string;\n  description: string;\n  completed: boolean;\n  createdAt: Date;\n  updatedAt: Date;\n}\n\nexport type CreateTodoInput =",
+   "log": "[Req #43] in=54(hit=13) out=1500 dec=252.5 tok/s | prefill=40ms | spec=718 m1=0 acc=1.09 | T=0.60 stream=1",
+   "k": "code_refactor",
+   "think": false
+  },
+  {
+   "in": 59,
+   "out": 1500,
+   "ttft": 0.04,
+   "decode": 291.1,
+   "prefill": 1447,
+   "text": "# Tiled Matrix Multiplication in CUDA C++\n\n## Complete Source Code\n\n```cuda\n%%writefile matmul_tiled.cu\n#include <cstdio>\n#include <cstdlib>\n#include <cmath>\n#include <cuda_runtime.h>\n\n// ──────────────────────────────────────────────\n//  Error-check macro\n// ────────────────────────────────────────",
+   "log": "[Req #44] in=59(hit=13) out=1500 dec=291.1 tok/s | prefill=40ms | spec=591 m1=0 acc=1.54 | T=0.60 stream=1",
+   "k": "code_cuda",
+   "think": false
+  },
+  {
+   "in": 50,
+   "out": 1138,
+   "ttft": 0.04,
+   "decode": 174.1,
+   "prefill": 1255,
+   "text": "# The Correspondence\n\nEdmund Haze had kept the Thornmouth Light for eleven years without ever questioning its habits. He knew the precise rotation of the lens, the smell of kerosene that clung to his cardigan like a second skin, and the way the beam swept its arc across dark water every seven second",
+   "log": "[Req #45] in=50(hit=13) out=1138 dec=174.1 tok/s | prefill=39ms | spec=789 m1=74 acc=0.35 | T=0.60 stream=1",
+   "k": "prose_story",
+   "think": false
+  },
+  {
+   "in": 49,
+   "out": 1204,
+   "ttft": 0.04,
+   "decode": 191.5,
+   "prefill": 1212,
+   "text": "# Why Mixture-of-Experts Architectures Changed Local LLM Inference Economics\n\n## The Problem MoE Solves\n\nRunning large language models on your own hardware has always been a negotiation between quality and cost. A 70-billion-parameter dense model delivers impressive output, but it demands enough VRA",
+   "log": "[Req #46] in=49(hit=13) out=1204 dec=191.5 tok/s | prefill=40ms | spec=336 m1=699 acc=0.50 | T=0.60 stream=1",
+   "k": "prose_essay",
+   "think": false
+  },
+  {
+   "in": 45,
+   "out": 791,
+   "ttft": 0.04,
+   "decode": 188.9,
+   "prefill": 1167,
+   "text": "# Chợ quê ngày Tết\n\nĐêm giao thừa vừa qua, gà gáy lần đầu trên rặng cau sau lũy, thì sáng mồng một Tết, chợ quê đã rộn ràng tiếng người từ khi ông mặt trời còn chưa mọc hẳn lên khỏi rặng tre. Tôi theo bà ngoại đi chợ từ sớm, khi con đường đất đỏ còn đẫm sương và mùi khói bếp ai đó nhóm lửa bay lẫn t",
+   "log": "[Req #47] in=45(hit=13) out=791 dec=188.9 tok/s | prefill=38ms | spec=113 m1=656 acc=0.19 | T=0.60 stream=1",
+   "k": "prose_vi",
+   "think": false
+  }
+ ],
+ "power_limit_w": 350,
+ "nefon_version": "0.4.1"
+}

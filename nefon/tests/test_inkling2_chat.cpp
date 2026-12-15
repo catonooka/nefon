@@ -80,6 +80,35 @@ int main(int argc, char** argv) {
         check(parsed.tool_calls.size() == 1 &&
               parsed.tool_calls[0]["function"]["name"] == "get_weather",
               "Parsed tool_calls JSON");
+
+        // Consecutive turns must produce distinct tool_call IDs
+        auto parsed2 = parse_inkling2_response(
+            "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"arguments\":{\"path\":\"a.rs\"}}<|end_message|>");
+        check(parsed2.tool_calls.size() == 1 &&
+              parsed2.tool_calls[0]["id"] != parsed.tool_calls[0]["id"] &&
+              parsed2.tool_calls[0]["function"]["arguments"] == "{\"path\":\"a.rs\"}",
+              "Distinct tool_call IDs across turns and 'arguments' fallback");
+    }
+
+    // 3b. Duplicate tool_call_id across turns resolves to the most recent tool name (no concatenation)
+    {
+        nlohmann::json msgs = {
+            {{"role", "user"}, {"content", "check"}},
+            {{"role", "assistant"}, {"content", ""}, {"tool_calls", {{
+                {"id", "dup_1"}, {"type", "function"},
+                {"function", {{"name", "read"}, {"arguments", "{}"}}}
+            }}}},
+            {{"role", "tool"}, {"tool_call_id", "dup_1"}, {"content", "r1"}},
+            {{"role", "assistant"}, {"content", ""}, {"tool_calls", {{
+                {"id", "dup_1"}, {"type", "function"},
+                {"function", {{"name", "bash"}, {"arguments", "{}"}}}
+            }}}},
+            {{"role", "tool"}, {"tool_call_id", "dup_1"}, {"content", "r2"}}
+        };
+        std::string got = format_inkling2_chat_prompt(msgs, nlohmann::json(), "none");
+        check(got.find("<|message_tool|>readbash<|content_text|>") == std::string::npos &&
+              got.find("<|message_tool|>bash<|content_text|>r2<|end_message|>") != std::string::npos,
+              "Duplicate tool_call_id resolves cleanly to most recent tool name without concatenating");
     }
 
     // 4. Optional real tokenizer.json round-trip check when dir is passed

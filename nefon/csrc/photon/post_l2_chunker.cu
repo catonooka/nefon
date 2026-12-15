@@ -548,6 +548,74 @@ void photon_skip_v3_conv_diff_rmsnorm_kernel(
 // quantize per-32-group INT8 K & V, and write into VRAM or Tier-2 Cold KV!
 // Grid: (T_tile, 2 KV-heads), 256 threads/CTA
 __global__ __launch_bounds__(256)
+void photon_skip_kv_fuse_f16_kernel(
+    const float* __restrict__ k_coarse_raw,
+    const float* __restrict__ v_coarse,
+    const float* __restrict__ skip_out,
+    const float* __restrict__ k_norm_p1,
+    const float* __restrict__ coarse_alpha,
+    half* __restrict__ k_out,
+    half* __restrict__ v_out,
+    int base_token_pos,
+    int tile_token_offset,
+    int T_tile
+) {
+    constexpr int D = 256;
+    constexpr int R = 64;
+    constexpr int HALF_R = 32;
+    const int lt = blockIdx.x;
+    const int h  = blockIdx.y;
+    if (lt >= T_tile) return;
+    const int d    = threadIdx.x;
+    const int grp  = d >> 5;
+    const int lane = d & 31;
+
+    const int rel_t  = tile_token_offset + lt;
+    const int m      = rel_t >> 3;
+    const int m_prev = (m > 0) ? (m - 1) : 0;
+    const int r      = rel_t & 7;
+    const int pos    = base_token_pos + rel_t;
+
+    const float ak = coarse_alpha ? coarse_alpha[r * 3 + 0] : 1.0f;
+    const float av = coarse_alpha ? coarse_alpha[r * 3 + 1] : 1.0f;
+    const float kc = (1.0f - ak) * k_coarse_raw[static_cast<size_t>(m_prev) * 512 + h * D + d]
+                   + ak          * k_coarse_raw[static_cast<size_t>(m)      * 512 + h * D + d];
+    const float vc = (1.0f - av) * v_coarse[static_cast<size_t>(m_prev) * 512 + h * D + d]
+                   + av          * v_coarse[static_cast<size_t>(m)      * 512 + h * D + d];
+
+    const float kv = kc + skip_out[static_cast<size_t>(lt) * 1152 + h * D + d];
+    const float vv = vc + skip_out[static_cast<size_t>(lt) * 1152 + 512 + h * D + d];
+
+    float sq = kv * kv;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    __shared__ float s_red[8];
+    __shared__ float s_k[R];
+    if (lane == 0) s_red[grp] = sq;
+    __syncthreads();
+    if (d == 0) {
+        float tot = s_red[0]+s_red[1]+s_red[2]+s_red[3]+s_red[4]+s_red[5]+s_red[6]+s_red[7];
+        s_red[0] = rsqrtf(tot / float(D) + ModelConfig::RMS_NORM_EPS);
+    }
+    __syncthreads();
+
+    float kn = kv * s_red[0] * k_norm_p1[d];
+    if (d < R) s_k[d] = kn;
+    __syncthreads();
+    if (d < R) {
+        const int pair = (d < HALF_R) ? d : (d - HALF_R);
+        const float inv_freq = powf(ModelConfig::QSA_ROPE_THETA, -2.0f * float(pair) / float(R));
+        float cs, sn;
+        sincosf(float(pos) * inv_freq, &sn, &cs);
+        kn = (d < HALF_R) ? (s_k[pair] * cs - s_k[pair + HALF_R] * sn)
+                          : (s_k[pair + HALF_R] * cs + s_k[pair] * sn);
+    }
+    const size_t dst = (static_cast<size_t>(lt) * 2 + h) * D + d;
+    k_out[dst] = __float2half(kn);
+    v_out[dst] = __float2half(vv);
+}
+
+__global__ __launch_bounds__(256)
 void photon_skip_kv_fuse_quant_store_kernel(
     const float* __restrict__ k_coarse_raw, // [M_c, 512]
     const float* __restrict__ v_coarse,     // [M_c, 512]
@@ -950,6 +1018,8 @@ void launch_photon_skip_kv_write_mode_a(
     auto* d_xn       = sb.alloc_typed<half>(static_cast<size_t>(T_TILE) * 2048);
     auto* d_mid      = sb.alloc_typed<half>(static_cast<size_t>(T_TILE) * SH);
     auto* d_skip_out = sb.alloc_typed<float>(static_cast<size_t>(T_TILE) * 1152);
+    half* d_kvarn_k  = (kv.kvarn_mode != kvarn::KVarNMode::OFF) ? sb.alloc_typed<half>(static_cast<size_t>(T_TILE) * 512) : nullptr;
+    half* d_kvarn_v  = (kv.kvarn_mode != kvarn::KVarNMode::OFF) ? sb.alloc_typed<half>(static_cast<size_t>(T_TILE) * 512) : nullptr;
 
     const size_t l_kv_stride  = static_cast<size_t>(kv.max_tokens) * 2 * 256;
     const size_t l_sc_stride  = static_cast<size_t>(kv.max_tokens) * 2 * 8;
@@ -1025,12 +1095,30 @@ void launch_photon_skip_kv_write_mode_a(
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
         const float* c_alpha = skip.is_v3 ? skip.coarse_alpha : nullptr;
-        photon_skip_kv_fuse_quant_store_kernel<<<dim3(cur, 2), 256, 0, stream>>>(
-            k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
-            vram_k, vram_v, vram_ks, vram_vs, kv.max_tokens,
-            t2_k, t2_v, t2_ks, t2_vs, t2_cap,
-            base_token_pos, off, cur,
-            t2_rk, t2_rv, t2_rks, t2_rvs);
+        if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
+            photon_skip_kv_fuse_f16_kernel<<<dim3(cur, 2), 256, 0, stream>>>(
+                k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
+                d_kvarn_k, d_kvarn_v, base_token_pos, off, cur);
+            const size_t l_tile_stride = static_cast<size_t>(kv.kvarn_num_tiles) * 2ULL * kv.kvarn_tile_bytes;
+            const size_t l_sink_stride = 128ULL * 2ULL * 256ULL;
+            const size_t l_tail_stride = 256ULL * 2ULL * 256ULL;
+            launch_qsa_kvarn_write_and_flush(
+                d_kvarn_k, d_kvarn_v,
+                kv.k_kvarn_sink + qsa_ord * l_sink_stride,
+                kv.v_kvarn_sink + qsa_ord * l_sink_stride,
+                kv.k_kvarn_tail + qsa_ord * l_tail_stride,
+                kv.v_kvarn_tail + qsa_ord * l_tail_stride,
+                kv.kvarn_tiles  + qsa_ord * l_tile_stride,
+                kv.kvarn_rot_scratch,
+                cur, base_token_pos + off, nullptr, kv.max_tokens, kv.kvarn_mode, stream);
+        } else {
+            photon_skip_kv_fuse_quant_store_kernel<<<dim3(cur, 2), 256, 0, stream>>>(
+                k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
+                vram_k, vram_v, vram_ks, vram_vs, kv.max_tokens,
+                t2_k, t2_v, t2_ks, t2_vs, t2_cap,
+                base_token_pos, off, cur,
+                t2_rk, t2_rv, t2_rks, t2_rvs);
+        }
 
         photon_skip_idx_pool_store_kernel<<<cur / 4, 128, 0, stream>>>(
             idx_qk_coarse, d_skip_out, qsa.idx_k_norm_p1, c_alpha,

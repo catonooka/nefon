@@ -7,6 +7,7 @@
 #define CPPHTTPLIB_TCP_NODELAY true
 #include "httplib.h"
 #include "json.hpp"
+#include "web_tools.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -531,7 +532,8 @@ int64_t OpenAiHttpServer::sample_token_from_logits(
 
 void OpenAiHttpServer::record_request(size_t in, int hit, int out, double prefill_ms, double decode_ms,
                                       int spec_steps, int spec_accepted, int m1_steps,
-                                      const std::string& reason, bool think_forced, int reasoning) {
+                                      const std::string& reason, bool think_forced, int reasoning,
+                                      uint64_t req_id, const char* api, bool stream) {
     ++stats_.completed;
     // out == 0: the client was gone when the first token was ready (the prefill still ran in full).
     if (out == 0) ++stats_.zero_output;
@@ -549,8 +551,23 @@ void OpenAiHttpServer::record_request(size_t in, int hit, int out, double prefil
     stats_.spec_accepted += spec_accepted;
     stats_.m1_steps += m1_steps;
     if (think_forced) ++stats_.think_forced;
-    std::lock_guard<std::mutex> lk(finish_mtx_);
-    ++finish_[reason];
+    {
+        std::lock_guard<std::mutex> lk(finish_mtx_);
+        ++finish_[reason];
+    }
+    LiveTelemetry::RequestRecord rec;
+    rec.id = req_id;
+    rec.api = api ? api : "openai";
+    rec.in_tokens = in;
+    rec.prefix_hit = hit > 0 ? static_cast<size_t>(hit) : 0;
+    rec.out_tokens = out > 0 ? static_cast<size_t>(out) : 0;
+    rec.prefill_ms = prefill_ms;
+    rec.decode_ms = decode_ms;
+    rec.spec_steps = spec_steps;
+    rec.spec_accepted = spec_accepted;
+    rec.finish_reason = reason;
+    rec.stream = stream;
+    telemetry_.record_history(std::move(rec));
 }
 
 void OpenAiHttpServer::stop() {
@@ -579,9 +596,85 @@ void OpenAiHttpServer::run() {
         return std::max(1, cap);
     };
 
-    svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
+    auto serve_web_ui = [](const httplib::Request&, httplib::Response& res) {
+        const auto html = web_ui_html();
+        res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
+    };
+    svr.Get("/", serve_web_ui);
+    svr.Get("/ui", serve_web_ui);
+    web_tools::register_web_tool_routes(svr, cfg_.web_fetch_enabled, cfg_.web_search_enabled);
+
+    svr.Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
-        cudaMemGetInfo(&free_b, &tot_b);
+        (void)cudaMemGetInfo(&free_b, &tot_b);
+        const char* drafter = engine_.has_dflash2() ? "dflash2"
+                            : (engine_.has_dfly2() ? "dfly2"
+                            : (engine_.has_mtp() ? "mtp"
+                            : (cfg_.ngram_draft ? "ngram" : "none")));
+        const auto& s = stats_;
+        nlohmann::json j = {
+            {"engine", "qwen4"},
+            {"version", NEFON_VERSION},
+#if defined(NEFON_USE_HIP)
+            {"backend", "hip"},
+#else
+            {"backend", "cuda"},
+#endif
+            {"model_id", cfg_.model_id},
+            {"kv_cache", engine_.kv_cache_mode_name()},
+            {"drafter", drafter},
+            {"photon_enabled", engine_.has_photon()},
+            {"web_fetch_enabled", cfg_.web_fetch_enabled},
+            {"web_search_enabled", cfg_.web_search_enabled},
+            {"busy", busy_.load()},
+            {"uptime_s", telemetry_.uptime_seconds()},
+            {"vram", {
+                {"used_mib", std::round((tot_b - free_b) / 104857.6) / 10.0},
+                {"total_mib", std::round(tot_b / 104857.6) / 10.0},
+                {"arena_mib", std::round(engine_.vram_total_mib() * 10.0) / 10.0},
+                {"weights_mib", std::round(engine_.vram_weights_mib() * 10.0) / 10.0}
+            }},
+            {"context", {
+                {"seq_len", engine_.seq_len()},
+                {"max_context", effective_max_ctx()}
+            }},
+            {"prefix_ring", {
+                {"enabled", engine_.prefix_ring().enabled()},
+                {"kv_live", engine_.prefix_ring().live_kv_slots()},
+                {"kv_slots", engine_.prefix_ring().num_kv_slots()},
+                {"state_live", engine_.prefix_ring().live_state_slots()},
+                {"state_slots", engine_.prefix_ring().num_state_slots()},
+                {"spill_enabled", engine_.prefix_ring().disk_spill().enabled()},
+                {"l3_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
+                {"l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
+                {"spill_mib", std::round(engine_.prefix_ring().disk_spill().total_bytes() / 104857.6) / 10.0}
+            }},
+            {"totals", {
+                {"requests", req_count_.load()},
+                {"completed", s.completed.load()},
+                {"errors", err_count_.load()},
+                {"cancelled", s.cancelled.load()},
+                {"prompt_tokens", s.prompt_tokens.load()},
+                {"prefix_hit_tokens", s.prefix_hit_tokens.load()},
+                {"output_tokens", s.output_tokens.load()},
+                {"reasoning_tokens", s.reasoning_tokens.load()},
+                {"prefill_s", s.prefill_us.load() / 1e6},
+                {"decode_s", s.decode_us.load() / 1e6},
+                {"decode_tokens", s.decode_tokens.load()},
+                {"spec_steps", s.spec_steps.load()},
+                {"spec_accepted", s.spec_accepted.load()}
+            }},
+            {"active", telemetry_.active_json()},
+            {"recent", telemetry_.recent_json()}
+        };
+        res.set_content(j.dump(), "application/json");
+    });
+
+    svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
+        size_t free_b = 0, tot_b = 0;
+        (void)cudaMemGetInfo(&free_b, &tot_b);
         nlohmann::json j = {
             {"status", "ok"},
             {"engine", "hyperfold-3090"},
@@ -682,6 +775,7 @@ void OpenAiHttpServer::run() {
     // Prometheus text exposition. Counters are cumulative, so rates (decode tok/s, prefill tok/s,
     // draft acceptance) come from deltas between scrapes.
     svr.Get("/metrics", [&](const httplib::Request&, httplib::Response& res) {
+        (void)cudaSetDevice(cfg_.device_id);
         size_t free_b = 0, tot_b = 0;
         (void)cudaMemGetInfo(&free_b, &tot_b);
         std::string o;
@@ -913,6 +1007,8 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                LiveTelemetry::ActiveGuard tguard(telemetry_);
+                telemetry_.begin_prefill(rseq, false, prompt_ids.size());
                 VisualOverrideGuard vguard(engine_);
                 if (has_visuals && !visual_rows.empty()) {
                     vguard.arm(); // from here every exit path clears both engine overrides
@@ -928,6 +1024,7 @@ void OpenAiHttpServer::run() {
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())),
                     req_tenant_salt);
                 vguard.clear();
+                telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
@@ -947,6 +1044,7 @@ void OpenAiHttpServer::run() {
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     if (req.is_connection_closed()) { finish_reason = "stop"; return false; }
                     ++out_tokens;
+                    telemetry_.add_output_tokens(1);
                     think.observe(tok_id);
                     force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
@@ -1016,6 +1114,7 @@ void OpenAiHttpServer::run() {
                     if (cont && think.due()) {
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
                                                  force_tool.consume_for_think_close());
+                        spec.notify_phase_transition();
                     }
                 }
                 if (spec.m1_seeded) calibrated_m1_ms_[spec_bucket] = spec.m1_ms_per_tok;
@@ -1071,7 +1170,8 @@ void OpenAiHttpServer::run() {
                 };
                 res.set_content(resp.dump(), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
-                               spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used);
+                               spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
+                               rseq, "openai", false);
                 std::fprintf(stderr,
                     "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=0%s\n",
                     static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms,
@@ -1152,6 +1252,8 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
+                    LiveTelemetry::ActiveGuard tguard(telemetry_);
+                    telemetry_.begin_prefill(rseq, false, pids.size());
                     VisualOverrideGuard vguard(engine_);
                     if (has_visuals_stream && !sp_visual_rows->empty()) {
                         vguard.arm(); // from here every exit path clears both engine overrides
@@ -1167,6 +1269,7 @@ void OpenAiHttpServer::run() {
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())),
                         req_tenant_salt);
                     vguard.clear();
+                    telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
                     t_prefill = std::chrono::steady_clock::now();
                     int out_tokens = 0;
 
@@ -1209,6 +1312,7 @@ void OpenAiHttpServer::run() {
                             return false;
                         }
                         ++out_tokens;
+                        telemetry_.add_output_tokens(1);
                         think.observe(tok_id);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) {
@@ -1295,6 +1399,7 @@ void OpenAiHttpServer::run() {
                         if (cont && think.due()) {
                             cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
                                                      force_tool.consume_for_think_close());
+                            spec.notify_phase_transition();
                             flush_sse();
                         }
                     }
@@ -1361,7 +1466,8 @@ void OpenAiHttpServer::run() {
                     sink.done();
                     completed = true;
                     record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
-                                   spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used);
+                                   spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
+                                   rseq, "openai", true);
                     std::fprintf(stderr,
                         "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=1\n",
                         static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms,
@@ -1560,6 +1666,8 @@ void OpenAiHttpServer::run() {
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
+                LiveTelemetry::ActiveGuard tguard(telemetry_);
+                telemetry_.begin_prefill(rseq, true, prompt_ids.size());
                 VisualOverrideGuard vguard(engine_);
                 if (has_visuals && !visual_rows.empty()) {
                     vguard.arm(); // from here every exit path clears both engine overrides
@@ -1575,6 +1683,7 @@ void OpenAiHttpServer::run() {
                     static_cast<int>(chat_.system_prefix_len(prompt_ids.data(), prompt_ids.size())),
                     req_tenant_salt);
                 vguard.clear();
+                telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
 
                 auto think = ThinkBudget::make(start_in_think, cfg_.think_budget, client_think, max_tokens, tok_);
                 auto force_tool = ToolChoiceForce::make(start_in_think, forced_tool_ids, tok_);
@@ -1595,6 +1704,7 @@ void OpenAiHttpServer::run() {
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     if (req.is_connection_closed()) { stop_reason = "end_turn"; return false; }
                     ++out_tokens;
+                    telemetry_.add_output_tokens(1);
                     think.observe(tok_id);
                     force_tool.observe(tok_id);
                     if (tok_.is_stop_token(tok_id)) {
@@ -1656,6 +1766,7 @@ void OpenAiHttpServer::run() {
                     if (cont && think.due()) {
                         cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_token,
                                                  force_tool.consume_for_think_close());
+                        spec.notify_phase_transition();
                     }
                 }
                 if (spec.m1_seeded) calibrated_m1_ms_[spec_bucket] = spec.m1_ms_per_tok;
@@ -1725,7 +1836,8 @@ void OpenAiHttpServer::run() {
                 };
                 res.set_content(resp.dump(), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
-                               spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used);
+                               spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
+                               rseq, "anthropic", false);
                 std::fprintf(stderr,
                     "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=0%s\n",
                     static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str(), visual_ms_tag(has_visuals, visual_ms).c_str());
@@ -1803,6 +1915,8 @@ void OpenAiHttpServer::run() {
                     };
 
                     auto t_start = std::chrono::steady_clock::now();
+                    LiveTelemetry::ActiveGuard tguard(telemetry_);
+                    telemetry_.begin_prefill(rseq, true, pids.size());
                     VisualOverrideGuard vguard(engine_);
                     if (has_visuals_stream && !sp_visual_rows->empty()) {
                         vguard.arm(); // from here every exit path clears both engine overrides
@@ -1818,6 +1932,7 @@ void OpenAiHttpServer::run() {
                         static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size())),
                         req_tenant_salt);
                     vguard.clear();
+                    telemetry_.mark_prefill_done(restored > 0 ? static_cast<size_t>(restored) : 0, 0);
                     auto t_prefill = std::chrono::steady_clock::now();
 
                     const size_t uncached_in = (pids.size() > static_cast<size_t>(restored))
@@ -1934,6 +2049,7 @@ void OpenAiHttpServer::run() {
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) { stop_reason = "end_turn"; return false; }
                         ++out_tokens;
+                        telemetry_.add_output_tokens(1);
                         think.observe(tok_id);
                         force_tool.observe(tok_id);
                         if (tok_.is_stop_token(tok_id)) { stop_reason = "end_turn"; return false; }
@@ -2006,6 +2122,7 @@ void OpenAiHttpServer::run() {
                         if (cont && think.due()) {
                             cont = think.force_close(engine_, pending, sp, step_ctr, max_ctx, emit_sse_tok,
                                                      force_tool.consume_for_think_close());
+                            spec.notify_phase_transition();
                             flush_ev();
                         }
                     }
@@ -2047,7 +2164,8 @@ void OpenAiHttpServer::run() {
                     double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
                     double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
                     record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
-                                   spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used);
+                                   spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
+                                   rseq, "anthropic", true);
                     std::fprintf(stderr,
                         "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=1\n",
                         static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str());
@@ -2426,8 +2544,8 @@ void OpenAiHttpServer::run() {
         }
     });
 
-    std::fprintf(stderr, "[Server] HyperFold-3090 (100%% C++20/CUDA) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, model=%s)\n",
-                 cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
+    std::fprintf(stderr, "[Server] HyperFold-3090 (100%% C++20/CUDA) listening on http://%s:%d/v1 (OpenAI + Anthropic Messages API, Web UI: http://%s:%d/, model=%s)\n",
+                 cfg_.host.c_str(), cfg_.port, cfg_.host.c_str(), cfg_.port, cfg_.model_id.c_str());
     svr.listen(cfg_.host, cfg_.port);
     svr_ptr_ = nullptr;
 }

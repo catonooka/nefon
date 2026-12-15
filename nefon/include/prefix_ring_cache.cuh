@@ -53,7 +53,7 @@ public:
     // Initialize ring pools inside the pre-allocated HugePage region (`host_dma.prefix_ring_ptr()`).
     // `kv_pct` defaults to 67 (2/3 KV / 1/3 state); raise to 85 for 200K+ multi-user workloads.
     void init(void* hugepage_base, size_t total_bytes, int kv_pct = 67);
-    bool init_disk_spill(const std::string& spill_dir, size_t max_bytes);
+    bool init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag = 0);
     void spill_all_live_to_disk();
     void flush_disk_spill();
     void clear(bool clear_disk = false);

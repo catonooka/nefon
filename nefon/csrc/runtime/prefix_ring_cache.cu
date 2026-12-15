@@ -358,18 +358,143 @@ void unpack_host_chunk_to_tier2(
     }
 }
 
+__global__ __launch_bounds__(256)
+void prefix_pack_kvarn_chunk_kernel(
+    const uint8_t* __restrict__ kvarn_tiles,
+    const half* __restrict__ k_sink,
+    const half* __restrict__ v_sink,
+    const half* __restrict__ idx_pool,
+    uint8_t* __restrict__ packed_dst,
+    int kvarn_num_tiles,
+    int kvarn_tile_bytes,
+    int max_blocks,
+    int tok_start
+) {
+    constexpr int TILES_CHUNK = PrefixRingCache::BLOCK_TOKENS / 128; // 16
+    constexpr int B = PrefixRingCache::BLOCK_IDX_BLKS;               // 512
+    const int l = blockIdx.y; // 0..9
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+
+    // 1. KVarN tiles: 16 tiles * 2 KV heads * kvarn_tile_bytes per layer (<= 10.7 MiB total)
+    const size_t layer_chunk_bytes = static_cast<size_t>(TILES_CHUNK) * 2ULL * kvarn_tile_bytes;
+    const size_t tile_u4 = layer_chunk_bytes / 16;
+    const size_t l_tile_stride = static_cast<size_t>(kvarn_num_tiles) * 2ULL * kvarn_tile_bytes;
+    const int tile_start = tok_start >> 7;
+    const uint4* src_t = reinterpret_cast<const uint4*>(
+        kvarn_tiles + l * l_tile_stride + static_cast<size_t>(tile_start) * 2ULL * kvarn_tile_bytes);
+    uint4* dst_t = reinterpret_cast<uint4*>(packed_dst + static_cast<size_t>(l) * layer_chunk_bytes);
+    for (size_t i = tid; i < tile_u4; i += stride) {
+        dst_t[i] = src_t[i];
+    }
+
+    // 2. Indexer pool at fixed 16 MiB offset: 512 * 128 halfs = 131,072 B per layer (1.25 MiB total)
+    constexpr size_t IDX_BASE = 16ULL << 20;
+    constexpr int IDX_U4 = (B * 128 * 2) / 16;
+    const size_t l_idx_stride = static_cast<size_t>(max_blocks) * 128;
+    const int blk_start = tok_start >> 2;
+    const uint4* src_idx = reinterpret_cast<const uint4*>(idx_pool + l * l_idx_stride + static_cast<size_t>(blk_start) * 128);
+    uint4* dst_idx = reinterpret_cast<uint4*>(packed_dst + IDX_BASE + static_cast<size_t>(l) * B * 128 * 2);
+    for (int i = tid; i < IDX_U4; i += stride) {
+        dst_idx[i] = src_idx[i];
+    }
+
+    // 3. Rotated FP16 sink tile 0 (only when tok_start == 0) at fixed 18 MiB offset (2.5 MiB total)
+    if (tok_start == 0) {
+        constexpr size_t SINK_BASE = 18ULL << 20;
+        constexpr size_t SINK_LAYER_BYTES = 128ULL * 2ULL * 256ULL * sizeof(half); // 131,072 B
+        constexpr size_t SINK_U4 = SINK_LAYER_BYTES / 16;
+        const uint4* src_ks = reinterpret_cast<const uint4*>(k_sink + l * (128ULL * 2ULL * 256ULL));
+        const uint4* src_vs = reinterpret_cast<const uint4*>(v_sink + l * (128ULL * 2ULL * 256ULL));
+        uint4* dst_ks = reinterpret_cast<uint4*>(packed_dst + SINK_BASE + static_cast<size_t>(l) * SINK_LAYER_BYTES);
+        uint4* dst_vs = reinterpret_cast<uint4*>(packed_dst + SINK_BASE + 10ULL * SINK_LAYER_BYTES + static_cast<size_t>(l) * SINK_LAYER_BYTES);
+        for (size_t i = tid; i < SINK_U4; i += stride) {
+            dst_ks[i] = src_ks[i];
+            dst_vs[i] = src_vs[i];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void prefix_unpack_kvarn_chunk_kernel(
+    const uint8_t* __restrict__ packed_src,
+    uint8_t* __restrict__ kvarn_tiles,
+    half* __restrict__ k_sink,
+    half* __restrict__ v_sink,
+    half* __restrict__ idx_pool,
+    int kvarn_num_tiles,
+    int kvarn_tile_bytes,
+    int max_blocks,
+    int tok_start
+) {
+    constexpr int TILES_CHUNK = PrefixRingCache::BLOCK_TOKENS / 128; // 16
+    constexpr int B = PrefixRingCache::BLOCK_IDX_BLKS;               // 512
+    const int l = blockIdx.y; // 0..9
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+
+    const size_t layer_chunk_bytes = static_cast<size_t>(TILES_CHUNK) * 2ULL * kvarn_tile_bytes;
+    const size_t tile_u4 = layer_chunk_bytes / 16;
+    const size_t l_tile_stride = static_cast<size_t>(kvarn_num_tiles) * 2ULL * kvarn_tile_bytes;
+    const int tile_start = tok_start >> 7;
+    const uint4* src_t = reinterpret_cast<const uint4*>(packed_src + static_cast<size_t>(l) * layer_chunk_bytes);
+    uint4* dst_t = reinterpret_cast<uint4*>(
+        kvarn_tiles + l * l_tile_stride + static_cast<size_t>(tile_start) * 2ULL * kvarn_tile_bytes);
+    for (size_t i = tid; i < tile_u4; i += stride) {
+        dst_t[i] = src_t[i];
+    }
+
+    constexpr size_t IDX_BASE = 16ULL << 20;
+    constexpr int IDX_U4 = (B * 128 * 2) / 16;
+    const size_t l_idx_stride = static_cast<size_t>(max_blocks) * 128;
+    const int blk_start = tok_start >> 2;
+    const uint4* src_idx = reinterpret_cast<const uint4*>(packed_src + IDX_BASE + static_cast<size_t>(l) * B * 128 * 2);
+    uint4* dst_idx = reinterpret_cast<uint4*>(idx_pool + l * l_idx_stride + static_cast<size_t>(blk_start) * 128);
+    for (int i = tid; i < IDX_U4; i += stride) {
+        dst_idx[i] = src_idx[i];
+    }
+
+    if (tok_start == 0) {
+        constexpr size_t SINK_BASE = 18ULL << 20;
+        constexpr size_t SINK_LAYER_BYTES = 128ULL * 2ULL * 256ULL * sizeof(half);
+        constexpr size_t SINK_U4 = SINK_LAYER_BYTES / 16;
+        const uint4* src_ks = reinterpret_cast<const uint4*>(packed_src + SINK_BASE + static_cast<size_t>(l) * SINK_LAYER_BYTES);
+        const uint4* src_vs = reinterpret_cast<const uint4*>(packed_src + SINK_BASE + 10ULL * SINK_LAYER_BYTES + static_cast<size_t>(l) * SINK_LAYER_BYTES);
+        uint4* dst_ks = reinterpret_cast<uint4*>(k_sink + l * (128ULL * 2ULL * 256ULL));
+        uint4* dst_vs = reinterpret_cast<uint4*>(v_sink + l * (128ULL * 2ULL * 256ULL));
+        for (size_t i = tid; i < SINK_U4; i += stride) {
+            dst_ks[i] = src_ks[i];
+            dst_vs[i] = src_vs[i];
+        }
+    }
+}
+
 } // namespace
 
 void kv_chunk_pack(const QsaPagedKvCache& kv, int tok_start, uint8_t* d_dst, cudaStream_t stream) {
+    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
+        prefix_pack_kvarn_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
+            kv.kvarn_tiles, kv.k_kvarn_sink, kv.v_kvarn_sink, kv.idx_pool, d_dst,
+            kv.kvarn_num_tiles, kv.kvarn_tile_bytes, max_blocks, tok_start);
+        return;
+    }
     prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
         kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool, d_dst,
-        kv.max_tokens, kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE, tok_start);
+        kv.max_tokens, max_blocks, tok_start);
 }
 
 void kv_chunk_unpack(QsaPagedKvCache& kv, int tok_start, const uint8_t* d_src, cudaStream_t stream) {
+    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
+    if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
+        prefix_unpack_kvarn_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
+            d_src, kv.kvarn_tiles, kv.k_kvarn_sink, kv.v_kvarn_sink, kv.idx_pool,
+            kv.kvarn_num_tiles, kv.kvarn_tile_bytes, max_blocks, tok_start);
+        return;
+    }
     prefix_unpack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream>>>(
         d_src, kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-        kv.max_tokens, kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE, tok_start);
+        kv.max_tokens, max_blocks, tok_start);
 }
 
 Hash128 blake3_128_chain(const Hash128& parent, const int64_t* tokens, int count) {
@@ -486,9 +611,9 @@ void PrefixRingCache::init(void* hugepage_base, size_t total_bytes, int kv_pct) 
                  num_kv_slots_, double(num_kv_slots_ * BLOCK_TOKENS) / 1e6, num_state_slots_);
 }
 
-bool PrefixRingCache::init_disk_spill(const std::string& spill_dir, size_t max_bytes) {
+bool PrefixRingCache::init_disk_spill(const std::string& spill_dir, size_t max_bytes, uint32_t kv_layout_tag) {
     if (!enabled_ || spill_dir.empty()) return false;
-    return spill_.init(spill_dir, max_bytes, KV_CHUNK_BYTES, STATE_TOTAL_BYTES);
+    return spill_.init(spill_dir, max_bytes, KV_CHUNK_BYTES, STATE_TOTAL_BYTES, kv_layout_tag);
 }
 
 void PrefixRingCache::spill_all_live_to_disk() {
@@ -1003,7 +1128,6 @@ int PrefixRingCache::restore_prefix(
         out_exact_blk_mask->assign(static_cast<size_t>(num_chunks) * BLOCK_IDX_BLKS, 1u);
     }
 
-    const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
     const bool use_tier2 = (tier2 != nullptr) && tier2->enabled && leaf_meta.prefix_len > kv.max_tokens;
     if (use_tier2) {
         // Tier-2 pages are addressed cold-token-relative; drop stale CLOCK cache lines first.
@@ -1031,9 +1155,7 @@ int PrefixRingCache::restore_prefix(
             HF_CUDA_CHECK(cudaEventRecord(ev_dma_done[buf], stream_dma));
 
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream_compute, ev_dma_done[buf], 0));
-            prefix_unpack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
-                stage[buf], kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-                kv.max_tokens, max_blocks, tok_start);
+            kv_chunk_unpack(kv, tok_start, stage[buf], stream_compute);
             HF_CUDA_CHECK(cudaEventRecord(ev_gpu_done[buf], stream_compute));
             ++gpu_stage_idx;
         } else if (use_tier2) {
@@ -1135,10 +1257,7 @@ bool PrefixRingCache::update_kv_chunk_exact(
     if (fits_vram) {
         ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
         uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
-        const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
-        prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
-            kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-            stage, kv.max_tokens, max_blocks, tok_start);
+        kv_chunk_pack(kv, tok_start, stage, stream_compute);
         HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
     } else {
@@ -1313,10 +1432,7 @@ void PrefixRingCache::capture_boundary(
         if (fits_vram) {
             ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
             uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
-            const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
-            prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
-                kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-                stage, kv.max_tokens, max_blocks, tok_start);
+            kv_chunk_pack(kv, tok_start, stage, stream_compute);
             HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
         } else {
             pack_tier2_chunk_to_host(*tier2, tok_start - kv.max_tokens, h_kv, stream_compute);
@@ -1394,10 +1510,7 @@ void PrefixRingCache::capture_kv_only_boundary(
     if (fits_vram) {
         ScratchBumpAllocator sb(gpu_scratch, 32ULL << 20);
         uint8_t* stage = static_cast<uint8_t*>(sb.alloc(KV_CHUNK_BYTES, 256));
-        const int max_blocks = kv.num_pages * QsaPagedKvCache::BLOCKS_PAGE;
-        prefix_pack_kv_chunk_kernel<<<dim3(64, 10), 256, 0, stream_compute>>>(
-            kv.k_int8, kv.v_int8, kv.k_scale, kv.v_scale, kv.idx_pool,
-            stage, kv.max_tokens, max_blocks, tok_start);
+        kv_chunk_pack(kv, tok_start, stage, stream_compute);
         HF_CUDA_CHECK(cudaMemcpyAsync(h_kv, stage, KV_CHUNK_BYTES, cudaMemcpyDeviceToHost, stream_compute));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute));
     } else {

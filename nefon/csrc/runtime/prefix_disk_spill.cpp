@@ -94,11 +94,13 @@ std::string PrefixDiskSpill::gdn_path(Hash128 root_h, int pos) const {
 }
 
 bool PrefixDiskSpill::init(const std::string& dir, size_t max_bytes,
-                           size_t kv_payload_bytes, size_t state_payload_bytes) {
+                           size_t kv_payload_bytes, size_t state_payload_bytes,
+                           uint32_t kv_layout_tag) {
     release();
     if (dir.empty() || max_bytes < (kv_payload_bytes + state_payload_bytes) * 2) {
         return false;
     }
+    kv_layout_tag_ = kv_layout_tag & KV_LAYOUT_MASK;
     try {
         fs::create_directories(dir);
         kv_dir_  = dir + "/kv";
@@ -197,6 +199,12 @@ void PrefixDiskSpill::scan_existing() {
             ::unlink(p.c_str());
             continue;
         }
+        const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
+        if (file_layout != kv_layout_tag_) {
+            // Written under a different --kv-cache mode; skip without indexing so we never
+            // unpack mismatched KV bytes (and keep the file intact if the user switches back).
+            continue;
+        }
         Hash128 h{hdr.hash_hi, hdr.hash_lo};
         KvDiskMeta m{};
         m.parent_hash = Hash128{hdr.parent_hi, hdr.parent_lo};
@@ -230,6 +238,12 @@ void PrefixDiskSpill::scan_existing() {
         ::close(fd);
         if (!ok) {
             ::unlink(p.c_str());
+            continue;
+        }
+        const uint32_t file_layout = (hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK;
+        if (file_layout != kv_layout_tag_) {
+            // Written under a different --kv-cache mode; skip without indexing so we never
+            // unpack mismatched KV bytes (and keep the file intact if the user switches back).
             continue;
         }
         Hash128 h{hdr.hash_hi, hdr.hash_lo};
@@ -351,7 +365,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.parent_hi = pw.kv_meta.parent_hash.hi;
         hdr.parent_lo = pw.kv_meta.parent_hash.lo;
         hdr.prefix_tokens = pw.kv_meta.prefix_tokens;
-        hdr.flags = pw.kv_meta.has_exact_mask ? 1u : 0u;
+        hdr.flags = (pw.kv_meta.has_exact_mask ? 1u : 0u) | (kv_layout_tag_ << KV_LAYOUT_SHIFT);
         std::memcpy(hdr.exact_mask, pw.kv_meta.exact_mask, sizeof(hdr.exact_mask));
         hdr.payload_bytes = pw.payload.size();
 
@@ -381,7 +395,7 @@ void PrefixDiskSpill::write_one(const PendingWrite& pw) {
         hdr.comp_start = pw.st_meta.comp_start;
         hdr.comp_end = pw.st_meta.comp_end;
         hdr.n_tiles = std::clamp(pw.st_meta.n_tiles, 0, MAX_HDR_TILES);
-        hdr.flags = pw.st_meta.kv_has_exact_mask ? 1u : 0u;
+        hdr.flags = (pw.st_meta.kv_has_exact_mask ? 1u : 0u) | (kv_layout_tag_ << KV_LAYOUT_SHIFT);
         hdr.ple_last_ids[0] = pw.st_meta.ple_last_ids[0];
         hdr.ple_last_ids[1] = pw.st_meta.ple_last_ids[1];
         hdr.payload_bytes = pw.payload.size();
@@ -494,7 +508,13 @@ bool PrefixDiskSpill::read_kv(Hash128 hash, void* dst_payload, size_t payload_by
 
     int fd = ::open(kv_path(hash).c_str(), O_RDONLY);
     if (fd < 0) return false;
-    bool ok = pread_all_fd(fd, dst_payload, payload_bytes, static_cast<off_t>(sizeof(DiskKvHeader)));
+    DiskKvHeader hdr{};
+    bool ok = pread_all_fd(fd, &hdr, sizeof(hdr), 0) &&
+              hdr.magic == KV_MAGIC &&
+              hdr.version == FORMAT_VER &&
+              hdr.payload_bytes == payload_bytes &&
+              (((hdr.flags >> KV_LAYOUT_SHIFT) & KV_LAYOUT_MASK) == kv_layout_tag_) &&
+              pread_all_fd(fd, dst_payload, payload_bytes, static_cast<off_t>(sizeof(DiskKvHeader)));
     ::close(fd);
     if (!ok) return false;
     if (out_meta) *out_meta = meta;

@@ -3,6 +3,7 @@
 
 #include "inkling2_chat.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -145,12 +146,15 @@ std::string format_inkling2_chat_prompt(
                     header += msg["name"].get<std::string>();
                 } else if (msg.contains("tool_call_id") && msg["tool_call_id"].is_string()) {
                     const std::string tcid = msg["tool_call_id"].get<std::string>();
-                    for (size_t pi = 0; pi < mi; ++pi) {
+                    bool matched = false;
+                    for (size_t pi = mi; pi-- > 0 && !matched;) {
                         const auto& prev = messages[pi];
                         if (prev.value("role", "") == "assistant" && prev.contains("tool_calls") && prev["tool_calls"].is_array()) {
                             for (const auto& tc : prev["tool_calls"]) {
                                 if (tc.value("id", "") == tcid && tc.contains("function") && tc["function"].contains("name")) {
                                     header += tc["function"]["name"].get<std::string>();
+                                    matched = true;
+                                    break;
                                 }
                             }
                         }
@@ -230,7 +234,6 @@ ParsedInkling2Response parse_inkling2_response(std::string_view raw_text) {
     constexpr std::string_view kEndSamp  = "<|content_model_end_sampling|>";
 
     size_t pos = 0;
-    int tc_idx = 0;
 
     // Strip trailing end_sampling marker if present
     size_t samp = raw_text.find(kEndSamp);
@@ -270,12 +273,29 @@ ParsedInkling2Response parse_inkling2_response(std::string_view raw_text) {
         } else if (kind == 1) {
             res.content.append(body);
         } else {
+            static std::atomic<uint64_t> g_inkling2_call_seq{0};
             try {
                 auto j = nlohmann::json::parse(body);
                 std::string name = j.value("name", "");
-                std::string args_str = j.contains("args") ? j["args"].dump() : "{}";
+                std::string args_str = "{}";
+                const nlohmann::json* arg_val = nullptr;
+                if (j.contains("args")) arg_val = &j["args"];
+                else if (j.contains("arguments")) arg_val = &j["arguments"];
+                if (arg_val) {
+                    if (arg_val->is_string()) {
+                        try {
+                            auto parsed_args = nlohmann::json::parse(arg_val->get<std::string>());
+                            args_str = parsed_args.dump();
+                        } catch (...) {
+                            args_str = arg_val->get<std::string>();
+                        }
+                    } else if (!arg_val->is_null()) {
+                        args_str = arg_val->dump();
+                    }
+                }
+                uint64_t seq = ++g_inkling2_call_seq;
                 res.tool_calls.push_back({
-                    {"id", "call_inkling2_" + std::to_string(++tc_idx)},
+                    {"id", "call_inkling2_" + std::to_string(seq)},
                     {"type", "function"},
                     {"function", {{"name", name}, {"arguments", args_str}}}
                 });

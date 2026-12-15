@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "hyperfold_config.hpp"
+#include "kvarn_kv.cuh"
 #include "model_weights.cuh"
 
 namespace hf {
@@ -85,7 +86,18 @@ struct QsaPagedKvCache {
     int max_tokens = 0;
     int seq_len = 0;            // committed token count currently in KV cache
 
-    void init_from_remaining_arena(StaticGpuArena& arena);
+    // Optional KVarN (K4V2 / K4V4, G=128) KV cache storage (replaces k_int8/v_int8/k_scale/v_scale):
+    kvarn::KVarNMode kvarn_mode = kvarn::KVarNMode::OFF;
+    int kvarn_num_tiles   = 0;  // num_pages * 2 (128 tokens/tile)
+    int kvarn_tile_bytes  = 0;
+    uint8_t* kvarn_tiles  = nullptr; // [10][kvarn_num_tiles][2][kvarn_tile_bytes]
+    half* k_kvarn_sink    = nullptr; // [10][128][2][256] rotated FP16 sink tile 0
+    half* v_kvarn_sink    = nullptr; // [10][128][2][256] rotated FP16 sink tile 0
+    half* k_kvarn_tail    = nullptr; // [10][256][2][256] rotated FP16 256-slot tail ring
+    half* v_kvarn_tail    = nullptr; // [10][256][2][256] rotated FP16 256-slot tail ring
+    float* kvarn_rot_scratch = nullptr; // [16 * 2][128][256] FP32 shared quantizer scratch
+
+    void init_from_remaining_arena(StaticGpuArena& arena, kvarn::KVarNMode mode = kvarn::KVarNMode::OFF);
     void reset() { seq_len = 0; }
 };
 
@@ -309,6 +321,23 @@ void launch_commit_recurrent_state(
 // (see qsa_paged_int8.cu). d_table: [count][3] = (t, h, w) per prompt slot in device
 // memory (must stay valid until cleared); nullptr restores plain text behaviour.
 void qsa_set_rope_override(const int32_t* d_table, int32_t count, int32_t delta);
+
+void launch_qsa_kvarn_write_and_flush(
+    const half* k_new,
+    const half* v_new,
+    half* k_sink,
+    half* v_sink,
+    half* k_tail,
+    half* v_tail,
+    uint8_t* kvarn_tiles,
+    float* rot_scratch,
+    int M,
+    int past_len,
+    const int32_t* d_past_len,
+    int max_tokens,
+    kvarn::KVarNMode mode,
+    cudaStream_t stream
+);
 
 void launch_qsa_forward(
     const half* x_f16,                   // [M, 2048]

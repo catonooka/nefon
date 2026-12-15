@@ -28,6 +28,8 @@ public:
     static constexpr uint32_t KV_MAGIC      = 0x4E464B56u; // "NFKV"
     static constexpr uint32_t STATE_MAGIC   = 0x4E465354u; // "NFST"
     static constexpr uint32_t FORMAT_VER    = 1u;
+    static constexpr uint32_t KV_LAYOUT_SHIFT = 1u;
+    static constexpr uint32_t KV_LAYOUT_MASK  = 0x7u; // bits [3:1] of DiskKvHeader::flags (0=int8, 1=kvarn-k4v2, 2=kvarn-k4v4)
     static constexpr int      MAX_HDR_TILES = 256;
 
     struct KvDiskMeta {
@@ -61,7 +63,10 @@ public:
     PrefixDiskSpill& operator=(const PrefixDiskSpill&) = delete;
 
     // Initialize L3 directory and scan existing headers. Returns true if enabled.
-    bool init(const std::string& dir, size_t max_bytes, size_t kv_payload_bytes, size_t state_payload_bytes);
+    // `kv_layout_tag` identifies the KV byte layout (0=int8, 1=kvarn-k4v2, 2=kvarn-k4v4) so
+    // files written under a different --kv-cache mode are never loaded into an incompatible layout.
+    bool init(const std::string& dir, size_t max_bytes, size_t kv_payload_bytes, size_t state_payload_bytes,
+              uint32_t kv_layout_tag = 0);
     void release();
     void flush();
     void clear();
@@ -148,6 +153,7 @@ private:
     std::string st_dir_;
     std::string gdn_dir_;
     size_t max_bytes_ = 0;
+    uint32_t kv_layout_tag_ = 0;
     size_t kv_payload_bytes_ = 0;
     size_t state_payload_bytes_ = 0;
 

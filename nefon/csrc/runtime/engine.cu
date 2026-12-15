@@ -1085,6 +1085,25 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     if (cfg_.photon_lazy_bursts >= 0) lazy_max_triggers_    = cfg_.photon_lazy_bursts;
     if (cfg_.photon_lazy_tiles  >= 1) lazy_max_tiles_burst_ = cfg_.photon_lazy_tiles;
 
+    kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF;
+    (void)kvarn::parse_kvarn_mode(cfg_.kv_cache_mode, kv_mode);
+    if (kv_mode == kvarn::KVarNMode::OFF) {
+        if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+            (void)kvarn::parse_kvarn_mode(env_kv, kv_mode);
+        }
+    }
+    if (kv_mode != kvarn::KVarNMode::OFF) {
+        if (cfg_.alloc_tier2_cold_kv || cfg_.load_dfly2 || cfg_.photon_mode_b) {
+            std::fprintf(stderr,
+                         "[Engine] KVarN KV mode (%s): disabling INT8-only Tier2/DFly2/ModeB (PrefixRing, PHOTON Mode-A & DFlash-2 supported)\n",
+                         kvarn::kvarn_mode_name(kv_mode));
+        }
+        cfg_.alloc_tier2_cold_kv = false;
+        cfg_.load_dfly2          = false;
+        cfg_.photon_mode_b       = false;
+        lazy_max_triggers_       = 0;
+    }
+
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_compute_, cudaStreamNonBlocking));
     HF_CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux_,     cudaStreamNonBlocking));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
@@ -1160,7 +1179,10 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     if (cfg_.alloc_prefix_ring && host_dma_.prefix_ring_ptr() != nullptr) {
         prefix_ring_.init(host_dma_.prefix_ring_ptr(), host_dma_.prefix_ring_bytes(), cfg_.prefix_kv_pct);
         if (!cfg_.prefix_spill_dir.empty()) {
-            prefix_ring_.init_disk_spill(cfg_.prefix_spill_dir, cfg_.prefix_spill_gib << 30);
+            const uint32_t kv_layout_tag =
+                (kv_mode == kvarn::KVarNMode::K4V2) ? 1u
+                : ((kv_mode == kvarn::KVarNMode::K4V4) ? 2u : 0u);
+            prefix_ring_.init_disk_spill(cfg_.prefix_spill_dir, cfg_.prefix_spill_gib << 30, kv_layout_tag);
         }
     }
     HF_CUDA_CHECK(cudaHostGetDevicePointer(
@@ -1278,7 +1300,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     }
 
     // 7. Claim 100% of remaining GPU VRAM for Dedicated QSA Paged KV Cache Pool (Arena Partition 6)
-    kv_.init_from_remaining_arena(arena_);
+    kv_.init_from_remaining_arena(arena_, kv_mode);
     if (cfg_.vram_kv_cap_override > 0 && cfg_.vram_kv_cap_override < kv_.max_tokens) {
         const int capped_pages = std::max(1, cfg_.vram_kv_cap_override / QsaPagedKvCache::PAGE_SIZE);
         kv_.num_pages  = capped_pages;
@@ -5117,6 +5139,7 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
     const float p1 = dflash2_.last_slot0_p1();
     const float p2 = dflash2_.last_slot0_p2();
     const bool can_tree = tree_en && !diag_prof_df2 && use_m1_cuda_graph_ && host_dma_.has_disjoint_heads()
+        && (kv_.kvarn_mode == kvarn::KVarNMode::OFF)
         && (kv_.seq_len + draft_k + 1 <= kv_.max_tokens)
         && draft_k >= 2 && alt0 >= 0 && alt0 != draft_tokens[0]
         && p1 < tree_max_p1 && p2 >= tree_min_p2;

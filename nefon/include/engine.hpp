@@ -228,6 +228,9 @@ public:
 
     bool has_dfly2() const { return dfly2_.loaded; }
     bool has_dflash2() const { return dflash2_.loaded(); }
+    const char* kv_cache_mode_name() const {
+        return cfg_.kv_cache_mode.empty() ? "int8" : cfg_.kv_cache_mode.c_str();
+    }
     // In-place session resume and guest requests are active for this server.
     bool session_resume_enabled() const {
         return initialized_ && !cfg_.photon_mode_b && cfg_.session_resume && !tier2_kv_.enabled;

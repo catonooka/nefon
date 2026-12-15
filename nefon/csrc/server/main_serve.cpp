@@ -14,12 +14,18 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <unistd.h>
 
 using namespace hf;
 
 static OpenAiHttpServer* g_server = nullptr;
 static inkling2::Inkling2HttpServer* g_inkling2_server = nullptr;
-static void on_signal(int) {
+static volatile sig_atomic_t g_signal_count = 0;
+static void on_signal(int sig) {
+    g_signal_count = g_signal_count + 1;
+    if (g_signal_count >= 2) {
+        _exit(128 + sig);
+    }
     if (g_server) g_server->stop();
     if (g_inkling2_server) g_inkling2_server->stop();
 }
@@ -66,6 +72,11 @@ int main(int argc, char** argv) {
 
             const auto resolve_ink2_df2 = [&]() -> std::string {
                 std::error_code df_ec;
+                if (!opt.ecfg.dflash2_path.empty()) {
+                    std::string p = opt.ecfg.dflash2_path;
+                    if (std::filesystem::is_directory(p, df_ec)) p += "/dflash2.safetensors";
+                    return p;
+                }
                 if (const char* env_df2 = std::getenv("NEFON_INK2_DFLASH2"); env_df2 && env_df2[0] != '\0') {
                     std::string p(env_df2);
                     if (std::filesystem::is_directory(p, df_ec)) p += "/dflash2.safetensors";
@@ -78,6 +89,16 @@ int main(int argc, char** argv) {
             inkling2::Inkling2Engine engine;
             inkling2::Inkling2EngineOptions iopt;
             iopt.device_id = opt.ecfg.device_id;
+            {
+                kvarn::KVarNMode kv_mode = kvarn::KVarNMode::OFF;
+                (void)kvarn::parse_kvarn_mode(opt.ecfg.kv_cache_mode, kv_mode);
+                if (kv_mode == kvarn::KVarNMode::OFF) {
+                    if (const char* env_kv = std::getenv("NEFON_KV_CACHE"); env_kv && env_kv[0]) {
+                        (void)kvarn::parse_kvarn_mode(env_kv, kv_mode);
+                    }
+                }
+                iopt.kvarn_mode = kv_mode;
+            }
             if (opt.scfg.max_context_override > 0) {
                 iopt.max_seq_len = opt.scfg.max_context_override;
             }
@@ -112,7 +133,12 @@ int main(int argc, char** argv) {
                 }
                 const bool bf16_kv = (std::getenv("NEFON_INK2_BF16_KV") != nullptr &&
                                       std::getenv("NEFON_INK2_BF16_KV")[0] == '1');
-                const size_t kv_est = size_t(iopt.max_seq_len) * (bf16_kv ? (18ULL * 1024) : (18ULL * 544));
+                if (bf16_kv) iopt.kvarn_mode = kvarn::KVarNMode::OFF;
+                const size_t bytes_per_tok = bf16_kv ? (18ULL * 1024)
+                    : (iopt.kvarn_mode == kvarn::KVarNMode::K4V2) ? (18ULL * 224)
+                    : (iopt.kvarn_mode == kvarn::KVarNMode::K4V4) ? (18ULL * 288)
+                    : (18ULL * 544);
+                const size_t kv_est = size_t(iopt.max_seq_len) * bytes_per_tok;
                 const size_t scratch_est = 2100ULL << 20; // chunk scratch + SWA-512 rings + conv states + 2 snaps
                 size_t drafter_est = 0;
                 if (std::getenv("NEFON_NO_DFLASH2") == nullptr &&

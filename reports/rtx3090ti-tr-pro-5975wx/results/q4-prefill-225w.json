@@ -1,0 +1,89 @@
+{
+ "label": "q4-prefill-225w",
+ "time": "2026-12-14 10:26:22",
+ "prefill": [
+  {
+   "in": 4518,
+   "out": 40,
+   "ttft": 1.29,
+   "decode": 155.3,
+   "prefill": 3502,
+   "log": "[Req #17] in=4518(hit=0) out=40 dec=155.3 tok/s | prefill=1275ms | spec=24 m1=0 acc=0.62 | T=0.60 stream=1"
+  },
+  {
+   "in": 9144,
+   "out": 40,
+   "ttft": 2.72,
+   "decode": 137.1,
+   "prefill": 3362,
+   "log": "[Req #18] in=9144(hit=13) out=40 dec=137.1 tok/s | prefill=2717ms | spec=13 m1=21 acc=0.38 | T=0.60 stream=1"
+  },
+  {
+   "in": 21293,
+   "out": 40,
+   "ttft": 6.54,
+   "decode": 131.0,
+   "prefill": 3257,
+   "log": "[Req #19] in=21293(hit=13) out=40 dec=131.0 tok/s | prefill=6532ms | spec=15 m1=18 acc=0.40 | T=0.60 stream=1"
+  },
+  {
+   "in": 21279,
+   "out": 40,
+   "ttft": 6.59,
+   "decode": 129.0,
+   "prefill": 3227,
+   "log": "[Req #20] in=21279(hit=13) out=40 dec=128.9 tok/s | prefill=6587ms | spec=14 m1=21 acc=0.29 | T=0.60 stream=1"
+  },
+  {
+   "in": 31286,
+   "out": 40,
+   "ttft": 8.3,
+   "decode": 124.4,
+   "prefill": 3769,
+   "log": "[Req #21] in=31286(hit=13) out=40 dec=124.3 tok/s | prefill=8292ms | spec=12 m1=25 acc=0.17 | T=0.60 stream=1"
+  },
+  {
+   "in": 42713,
+   "out": 40,
+   "ttft": 9.28,
+   "decode": 123.7,
+   "prefill": 4601,
+   "log": "[Req #22] in=42713(hit=13) out=40 dec=123.7 tok/s | prefill=9272ms | spec=12 m1=25 acc=0.17 | T=0.60 stream=1"
+  },
+  {
+   "in": 62923,
+   "out": 40,
+   "ttft": 9.95,
+   "decode": 134.9,
+   "prefill": 6322,
+   "log": "[Req #23] in=62923(hit=13) out=40 dec=134.9 tok/s | prefill=9936ms | spec=19 m1=10 acc=0.58 | T=0.60 stream=1"
+  },
+  {
+   "in": 78057,
+   "out": 40,
+   "ttft": 11.44,
+   "decode": 136.0,
+   "prefill": 6823,
+   "log": "[Req #24] in=78057(hit=13) out=40 dec=136.0 tok/s | prefill=11420ms | spec=19 m1=11 acc=0.47 | T=0.60 stream=1"
+  },
+  {
+   "in": 104025,
+   "out": 40,
+   "ttft": 14.12,
+   "decode": 119.4,
+   "prefill": 7370,
+   "log": "[Req #25] in=104025(hit=13) out=40 dec=119.4 tok/s | prefill=14089ms | spec=12 m1=25 acc=0.17 | T=0.60 stream=1"
+  },
+  {
+   "in": 174034,
+   "out": 40,
+   "ttft": 20.22,
+   "decode": 117.9,
+   "prefill": 8606,
+   "log": "[Req #26] in=174034(hit=13) out=40 dec=117.9 tok/s | prefill=20187ms | spec=14 m1=18 acc=0.50 | T=0.60 stream=1"
+  }
+ ],
+ "decode": [],
+ "power_limit_w": 225,
+ "nefon_version": "0.4.1"
+}
