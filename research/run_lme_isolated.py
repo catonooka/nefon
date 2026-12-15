@@ -74,6 +74,7 @@ def run_benchmark(
     data_file: Path,
     limit: int,
     use_photon: bool,
+    compact: bool = True,
 ) -> int:
     if not acl_path.is_file():
         raise FileNotFoundError(f"ACL file not found: {acl_path}")
@@ -206,8 +207,17 @@ def run_benchmark(
         total_ingest_s = time.perf_counter() - t_ingest_start
         print(
             f"\n  Total Ingest: {total_sessions} sessions, {total_tokens:,} tokens in {total_ingest_s:.1f}s "
-            f"({total_ingest_s / max(1, total_sessions):.2f}s/session, {total_tokens / max(total_ingest_s, 0.01):.0f} tok/s)\n"
+            f"({total_ingest_s / max(1, total_sessions):.2f}s/session, {total_tokens / max(total_ingest_s, 0.01):.0f} tok/s)"
         )
+
+        if compact:
+            t_c0 = time.perf_counter()
+            for qid, (scope, tok) in bench_tokens.items():
+                st_c, rc = http_req(f"{base_url}/v1/memory/compact", "POST", {}, token=tok)
+                assert st_c == 200 and rc.get("compacted") is True, f"Compact failed for {scope}: {st_c} {rc}"
+            print(f"  Compacted {len(bench_tokens)} scopes (global Ward re-centering) in {(time.perf_counter() - t_c0) * 1000:.0f}ms\n")
+        else:
+            print()
 
         # 4. Evaluate Recall in pure neural `lsa`, lexical `bm25`, and fused `hybrid` modes
         for mode in ["lsa", "bm25", "hybrid"]:
@@ -319,6 +329,7 @@ def main() -> int:
     )
     ap.add_argument("--limit", type=int, default=10, help="Number of LongMemEval instances to evaluate")
     ap.add_argument("--no-photon", action="store_true", help="Disable PHOTON Mode-A compression during ingest")
+    ap.add_argument("--no-compact", action="store_true", help="Skip /v1/memory/compact global re-centering after ingest")
     args = ap.parse_args()
 
     mem_dir = Path(args.memory_dir).expanduser().resolve() if args.memory_dir else None
@@ -329,6 +340,7 @@ def main() -> int:
         data_file=Path(args.data).expanduser().resolve(),
         limit=args.limit,
         use_photon=not args.no_photon,
+        compact=not args.no_compact,
     )
 
 

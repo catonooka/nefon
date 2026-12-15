@@ -2255,8 +2255,11 @@ void OpenAiHttpServer::run() {
         auto t0 = std::chrono::steady_clock::now();
         try {
             std::string full_text = text;
+            // Scope-invariant episode header: keep the canonical "[Episode <ts> | user: default]"
+            // structure for consistent GDN warmup, without embedding raw target_scope (long/hex
+            // scopes like session:<user>:<id> pollute early states; scopes are isolated structurally).
             if (!timestamp.empty() && text.rfind("[Episode ", 0) != 0) {
-                full_text = "[Episode " + timestamp + " | user: " + target_scope + "]\n" + text;
+                full_text = "[Episode " + timestamp + " | user: default]\n" + text;
             }
             std::vector<int64_t> ids = tok_.tokenize_segment(full_text, /*allow_special=*/true);
             const int max_ep_toks = std::min(effective_max_ctx() - 64, 32768);
@@ -2356,9 +2359,10 @@ void OpenAiHttpServer::run() {
             int n_q_vecs = 0;
             double gpu_q_ms = 0.0;
             if (mode != "bm25") {
-                // Clean query prompt WITHOUT trailing '\nassistant:' so the last 2 tokens are
-                // the exact semantic summary tokens of the question (content word + '?')!
-                const std::string q_prompt = "[Query | user: " + pol->principal_id + "]\nuser: " + query;
+                // Scope-invariant query prompt WITHOUT raw principal_id or trailing '\nassistant:':
+                // keeps canonical GDN warmup header while staying invariant to long/hex principal IDs,
+                // so the last 2 tokens remain clean semantic summary tokens (content word + '?').
+                const std::string q_prompt = "[Query | user: default]\nuser: " + query;
                 std::vector<int64_t> q_ids = tok_.tokenize_segment(q_prompt, /*allow_special=*/true);
                 if (q_ids.size() > 512) q_ids.resize(512);
                 std::vector<uint16_t> k_dummy, q_full_f16;
