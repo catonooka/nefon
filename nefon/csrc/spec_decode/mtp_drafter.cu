@@ -145,7 +145,7 @@ void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_t
     mtp_kv.idx_pool       = arena.alloc_typed<half>(idx_elem, "mtp_kv_idx");
     mtp_kv.idx_raw        = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw");
     mtp_kv.idx_raw_saved  = arena.alloc_typed<half>(4 * 128, "mtp_kv_raw_sav");
-    mtp_kv.idx_raw_replay = arena.alloc_typed<half>(8 * 128, "mtp_kv_raw_rep");
+    mtp_kv.idx_raw_replay = arena.alloc_typed<half>(DualSlotRecurrentState::MAX_VERIFY_TOK * 128, "mtp_kv_raw_rep");
 }
 
 // Run 1 autoregressive MTP draft step:

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace hf {
@@ -304,10 +305,11 @@ void photon_silu_f16_inplace_kernel(half* __restrict__ x, size_t n) {
 }
 
 // Per-stream C=8 content-gated weighted pool + RMSNorm prep for bottleneck refinement
+template <typename GateT = float>
 __global__ __launch_bounds__(256)
 void photon_gated_pool_c8_stream_kernel(
     const float* __restrict__ streams_in,   // [8*M_c, 4, 2048] FP32
-    const float* __restrict__ gate_logits,  // [8*M_c, 4] FP32
+    const GateT* __restrict__ gate_logits,  // [8*M_c, 4] FP32 or FP16
     const float* __restrict__ gate_pbias,   // [4, 8] FP32
     const float* __restrict__ ref_norm_w,   // [2048] FP32 for stream `s`
     float* __restrict__ coarse_out,         // [M_c, 4, 2048] FP32
@@ -326,7 +328,14 @@ void photon_gated_pool_c8_stream_kernel(
         float g[8];
         float mx = -1e30f;
         for (int r = 0; r < 8; ++r) {
-            g[r] = gate_logits[static_cast<size_t>(m * 8 + r) * 4 + s] + gate_pbias[s * 8 + r];
+            const float gl = [&]() -> float {
+                if constexpr (std::is_same_v<GateT, half>) {
+                    return __half2float(gate_logits[static_cast<size_t>(m * 8 + r) * 4 + s]);
+                } else {
+                    return gate_logits[static_cast<size_t>(m * 8 + r) * 4 + s];
+                }
+            }();
+            g[r] = gl + gate_pbias[s * 8 + r];
             if (g[r] > mx) mx = g[r];
         }
         float sm = 0.0f;
@@ -397,11 +406,12 @@ void photon_gated_pool_c8_stream_kernel(
     for (int i = 0; i < 8; ++i) dst_n[i] = __float2half(acc[i] * inv * ref_norm_w[d0 + i]);
 }
 
-// Add refinement residual [M_c, 2048] FP32 into stream `s` of coarse_out [M_c, 4, 2048]
+// Add refinement residual [M_c, 2048] FP32/FP16 into stream `s` of coarse_out [M_c, 4, 2048]
+template <typename DeltaT = float>
 __global__ __launch_bounds__(256)
 void photon_add_stream_residual_kernel(
-    float* __restrict__ coarse_out, // [M_c, 4, 2048]
-    const float* __restrict__ delta,// [M_c, 2048]
+    float* __restrict__ coarse_out,  // [M_c, 4, 2048]
+    const DeltaT* __restrict__ delta,// [M_c, 2048]
     int M_c, int s
 ) {
     constexpr int D = 2048;
@@ -410,7 +420,10 @@ void photon_add_stream_residual_kernel(
     if (idx >= total) return;
     const size_t m = idx / D;
     const size_t d = idx % D;
-    coarse_out[(m * 4 + s) * D + d] += delta[idx];
+    float dv;
+    if constexpr (std::is_same_v<DeltaT, half>) dv = __half2float(delta[idx]);
+    else dv = delta[idx];
+    coarse_out[(m * 4 + s) * D + d] += dv;
 }
 
 // ============================================================================
@@ -547,11 +560,12 @@ void photon_skip_v3_conv_diff_rmsnorm_kernel(
 // Fuse Causal-Interpolated K_coarse_raw + dK[t], apply EXACT k_norm_p1 + EXACT position-(base+t) NEOX RoPE-64,
 // quantize per-32-group INT8 K & V, and write into VRAM or Tier-2 Cold KV!
 // Grid: (T_tile, 2 KV-heads), 256 threads/CTA
+template <typename SkipT = float>
 __global__ __launch_bounds__(256)
 void photon_skip_kv_fuse_f16_kernel(
     const float* __restrict__ k_coarse_raw,
     const float* __restrict__ v_coarse,
-    const float* __restrict__ skip_out,
+    const SkipT* __restrict__ skip_out,
     const float* __restrict__ k_norm_p1,
     const float* __restrict__ coarse_alpha,
     half* __restrict__ k_out,
@@ -583,8 +597,12 @@ void photon_skip_kv_fuse_f16_kernel(
     const float vc = (1.0f - av) * v_coarse[static_cast<size_t>(m_prev) * 512 + h * D + d]
                    + av          * v_coarse[static_cast<size_t>(m)      * 512 + h * D + d];
 
-    const float kv = kc + skip_out[static_cast<size_t>(lt) * 1152 + h * D + d];
-    const float vv = vc + skip_out[static_cast<size_t>(lt) * 1152 + 512 + h * D + d];
+    auto rd_skip = [&](size_t idx) -> float {
+        if constexpr (std::is_same_v<SkipT, half>) return __half2float(skip_out[idx]);
+        else return skip_out[idx];
+    };
+    const float kv = kc + rd_skip(static_cast<size_t>(lt) * 1152 + h * D + d);
+    const float vv = vc + rd_skip(static_cast<size_t>(lt) * 1152 + 512 + h * D + d);
 
     float sq = kv * kv;
     #pragma unroll
@@ -615,11 +633,12 @@ void photon_skip_kv_fuse_f16_kernel(
     v_out[dst] = __float2half(vv);
 }
 
+template <typename SkipT = float>
 __global__ __launch_bounds__(256)
 void photon_skip_kv_fuse_quant_store_kernel(
     const float* __restrict__ k_coarse_raw, // [M_c, 512]
     const float* __restrict__ v_coarse,     // [M_c, 512]
-    const float* __restrict__ skip_out,     // [T_tile, 1152] (0..511 dK, 512..1023 dV, 1024..1151 dIdxK)
+    const SkipT* __restrict__ skip_out,     // [T_tile, 1152] (0..511 dK, 512..1023 dV, 1024..1151 dIdxK)
     const float* __restrict__ k_norm_p1,    // [256]
     const float* __restrict__ coarse_alpha, // optional [8, 3] causal left-chunk interp weights (K, V, IdxK)
     int8_t* __restrict__ vram_k,            // [vram_cap, 2, 256]
@@ -663,8 +682,12 @@ void photon_skip_kv_fuse_quant_store_kernel(
     const float vc = (1.0f - av) * v_coarse[static_cast<size_t>(m_prev) * 512 + h * D + d]
                    + av          * v_coarse[static_cast<size_t>(m)      * 512 + h * D + d];
 
-    const float kv = kc + skip_out[static_cast<size_t>(lt) * 1152 + h * D + d];
-    const float vv = vc + skip_out[static_cast<size_t>(lt) * 1152 + 512 + h * D + d];
+    auto rd_skip = [&](size_t idx) -> float {
+        if constexpr (std::is_same_v<SkipT, half>) return __half2float(skip_out[idx]);
+        else return skip_out[idx];
+    };
+    const float kv = kc + rd_skip(static_cast<size_t>(lt) * 1152 + h * D + d);
+    const float vv = vc + rd_skip(static_cast<size_t>(lt) * 1152 + 512 + h * D + d);
 
     // Exact k_norm (+1.0)
     float sq = kv * kv;
@@ -740,10 +763,11 @@ void photon_skip_kv_fuse_quant_store_kernel(
 // Pool every 4 consecutive exact tokens' idx_k_raw = idx_k_coarse[t/8] + dIdxK[t]
 // -> exact idx_k_norm_p1 + exact NEOX RoPE at block start position 4*b -> FP16 idx_pool[b]!
 // Grid: T_tile / 4 blocks, 128 threads/CTA
+template <typename SkipT = float>
 __global__ __launch_bounds__(128)
 void photon_skip_idx_pool_store_kernel(
     const float* __restrict__ idx_qk_coarse, // [M_c, 640] (raw K at cols 512..639)
-    const float* __restrict__ skip_out,      // [T_tile, 1152] (dIdxK at cols 1024..1151)
+    const SkipT* __restrict__ skip_out,      // [T_tile, 1152] (dIdxK at cols 1024..1151)
     const float* __restrict__ idx_k_norm_p1, // [128]
     const float* __restrict__ coarse_alpha,  // optional [8, 3] causal left-chunk interp weights
     half* __restrict__ vram_idx_pool,        // [vram_blocks, 128]
@@ -776,11 +800,15 @@ void photon_skip_idx_pool_store_kernel(
         : 1.0f;
     const float base_k = (1.0f - ai) * idx_qk_coarse[static_cast<size_t>(m_prev) * ModelConfig::QSA_IDX_OUT_DIM + 512 + d]
                        + ai          * idx_qk_coarse[static_cast<size_t>(m)      * ModelConfig::QSA_IDX_OUT_DIM + 512 + d];
+    auto rd_skip = [&](size_t idx) -> float {
+        if constexpr (std::is_same_v<SkipT, half>) return __half2float(skip_out[idx]);
+        else return skip_out[idx];
+    };
     float avg = base_k + 0.25f * (
-        skip_out[static_cast<size_t>(lt0 + 0) * 1152 + 1024 + d] +
-        skip_out[static_cast<size_t>(lt0 + 1) * 1152 + 1024 + d] +
-        skip_out[static_cast<size_t>(lt0 + 2) * 1152 + 1024 + d] +
-        skip_out[static_cast<size_t>(lt0 + 3) * 1152 + 1024 + d]);
+        rd_skip(static_cast<size_t>(lt0 + 0) * 1152 + 1024 + d) +
+        rd_skip(static_cast<size_t>(lt0 + 1) * 1152 + 1024 + d) +
+        rd_skip(static_cast<size_t>(lt0 + 2) * 1152 + 1024 + d) +
+        rd_skip(static_cast<size_t>(lt0 + 3) * 1152 + 1024 + d));
 
     float sq = avg * avg;
     #pragma unroll
@@ -941,10 +969,18 @@ void launch_photon_chunk_post_l2(
     ScratchBumpAllocator sb(d_scratch, 64ULL << 20);
     auto* d_hbar_norm = sb.alloc_typed<half>(static_cast<size_t>(N_sub) * 2048);
     auto* d_gate_mid  = sb.alloc_typed<half>(static_cast<size_t>(N_sub) * 256);
+#if defined(__HIP_PLATFORM_AMD__)
+    // On AMD HIP, FP16 output with FP32 accumulation avoids rocBLAS's slower F16->F32 fallback!
+    auto* d_gate_out  = sb.alloc_typed<half>(static_cast<size_t>(N_sub) * 4);
+    auto* d_ref_in    = sb.alloc_typed<half>(static_cast<size_t>(M_c) * 2048);
+    auto* d_ref_mid   = sb.alloc_typed<half>(static_cast<size_t>(M_c) * 512);
+    auto* d_ref_out   = sb.alloc_typed<half>(static_cast<size_t>(M_c) * 2048);
+#else
     auto* d_gate_out  = sb.alloc_typed<float>(static_cast<size_t>(N_sub) * 4);
     auto* d_ref_in    = sb.alloc_typed<half>(static_cast<size_t>(M_c) * 2048);
     auto* d_ref_mid   = sb.alloc_typed<half>(static_cast<size_t>(M_c) * 512);
     auto* d_ref_out   = sb.alloc_typed<float>(static_cast<size_t>(M_c) * 2048);
+#endif
 
     // 1. Collapse 4-stream H^(2) -> h_bar^(2) [N_sub, 2048] + RMSNorm
     photon_collapse_and_rmsnorm_kernel<<<N_sub, 256, 0, stream>>>(
@@ -961,18 +997,33 @@ void launch_photon_chunk_post_l2(
                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     const size_t gate_elems = static_cast<size_t>(N_sub) * 256;
     photon_silu_f16_inplace_kernel<<<(gate_elems + 255) / 256, 256, 0, stream>>>(d_gate_mid, gate_elems);
+#if defined(__HIP_PLATFORM_AMD__)
+    cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                 4, N_sub, 256,
+                 &one, ph.gate_w2, CUDA_R_16F, 256,
+                 d_gate_mid, CUDA_R_16F, 256,
+                 &zero, d_gate_out, CUDA_R_16F, 4,
+                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+#else
     cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                  4, N_sub, 256,
                  &one, ph.gate_w2, CUDA_R_16F, 256,
                  d_gate_mid, CUDA_R_16F, 256,
                  &zero, d_gate_out, CUDA_R_32F, 4,
                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+#endif
 
     // 3. Per-stream C=8 content-gated pooling + bottleneck refinement (2048 -> 512 SiLU -> 2048)
     for (int s = 0; s < 4; ++s) {
-        photon_gated_pool_c8_stream_kernel<<<M_c, 256, 0, stream>>>(
+#if defined(__HIP_PLATFORM_AMD__)
+        photon_gated_pool_c8_stream_kernel<half><<<M_c, 256, 0, stream>>>(
             d_streams_in, d_gate_out, ph.gate_pos_bias, ph.refine_norm_w[s],
             d_coarse_streams_out, d_ref_in, M_c, s);
+#else
+        photon_gated_pool_c8_stream_kernel<float><<<M_c, 256, 0, stream>>>(
+            d_streams_in, d_gate_out, ph.gate_pos_bias, ph.refine_norm_w[s],
+            d_coarse_streams_out, d_ref_in, M_c, s);
+#endif
 
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                      512, M_c, 2048,
@@ -982,6 +1033,17 @@ void launch_photon_chunk_post_l2(
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         const size_t mid_elems = static_cast<size_t>(M_c) * 512;
         photon_silu_f16_inplace_kernel<<<(mid_elems + 255) / 256, 256, 0, stream>>>(d_ref_mid, mid_elems);
+#if defined(__HIP_PLATFORM_AMD__)
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     2048, M_c, 512,
+                     &one, ph.refine_up[s], CUDA_R_16F, 512,
+                     d_ref_mid, CUDA_R_16F, 512,
+                     &zero, d_ref_out, CUDA_R_16F, 2048,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        const size_t out_elems = static_cast<size_t>(M_c) * 2048;
+        photon_add_stream_residual_kernel<half><<<(out_elems + 255) / 256, 256, 0, stream>>>(
+            d_coarse_streams_out, d_ref_out, M_c, s);
+#else
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                      2048, M_c, 512,
                      &one, ph.refine_up[s], CUDA_R_16F, 512,
@@ -989,8 +1051,9 @@ void launch_photon_chunk_post_l2(
                      &zero, d_ref_out, CUDA_R_32F, 2048,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         const size_t out_elems = static_cast<size_t>(M_c) * 2048;
-        photon_add_stream_residual_kernel<<<(out_elems + 255) / 256, 256, 0, stream>>>(
+        photon_add_stream_residual_kernel<float><<<(out_elems + 255) / 256, 256, 0, stream>>>(
             d_coarse_streams_out, d_ref_out, M_c, s);
+#endif
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -1017,7 +1080,11 @@ void launch_photon_skip_kv_write_mode_a(
     ScratchBumpAllocator sb(d_scratch, 48ULL << 20);
     auto* d_xn       = sb.alloc_typed<half>(static_cast<size_t>(T_TILE) * 2048);
     auto* d_mid      = sb.alloc_typed<half>(static_cast<size_t>(T_TILE) * SH);
+#if defined(__HIP_PLATFORM_AMD__)
+    auto* d_skip_out = sb.alloc_typed<half>(static_cast<size_t>(T_TILE) * 1152);
+#else
     auto* d_skip_out = sb.alloc_typed<float>(static_cast<size_t>(T_TILE) * 1152);
+#endif
     half* d_kvarn_k  = (kv.kvarn_mode != kvarn::KVarNMode::OFF) ? sb.alloc_typed<half>(static_cast<size_t>(T_TILE) * 512) : nullptr;
     half* d_kvarn_v  = (kv.kvarn_mode != kvarn::KVarNMode::OFF) ? sb.alloc_typed<half>(static_cast<size_t>(T_TILE) * 512) : nullptr;
 
@@ -1087,16 +1154,17 @@ void launch_photon_skip_kv_write_mode_a(
         const size_t mid_n = static_cast<size_t>(cur) * SH;
         photon_silu_f16_inplace_kernel<<<(mid_n + 255) / 256, 256, 0, stream>>>(d_mid, mid_n);
 
+#if defined(__HIP_PLATFORM_AMD__)
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                      1152, cur, SH,
                      &one, skip.w2, CUDA_R_16F, SH,
                      d_mid, CUDA_R_16F, SH,
-                     &zero, d_skip_out, CUDA_R_32F, 1152,
+                     &zero, d_skip_out, CUDA_R_16F, 1152,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
         const float* c_alpha = skip.is_v3 ? skip.coarse_alpha : nullptr;
         if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
-            photon_skip_kv_fuse_f16_kernel<<<dim3(cur, 2), 256, 0, stream>>>(
+            photon_skip_kv_fuse_f16_kernel<half><<<dim3(cur, 2), 256, 0, stream>>>(
                 k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
                 d_kvarn_k, d_kvarn_v, base_token_pos, off, cur);
             const size_t l_tile_stride = static_cast<size_t>(kv.kvarn_num_tiles) * 2ULL * kv.kvarn_tile_bytes;
@@ -1112,7 +1180,7 @@ void launch_photon_skip_kv_write_mode_a(
                 kv.kvarn_rot_scratch,
                 cur, base_token_pos + off, nullptr, kv.max_tokens, kv.kvarn_mode, stream);
         } else {
-            photon_skip_kv_fuse_quant_store_kernel<<<dim3(cur, 2), 256, 0, stream>>>(
+            photon_skip_kv_fuse_quant_store_kernel<half><<<dim3(cur, 2), 256, 0, stream>>>(
                 k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
                 vram_k, vram_v, vram_ks, vram_vs, kv.max_tokens,
                 t2_k, t2_v, t2_ks, t2_vs, t2_cap,
@@ -1120,10 +1188,48 @@ void launch_photon_skip_kv_write_mode_a(
                 t2_rk, t2_rv, t2_rks, t2_rvs);
         }
 
-        photon_skip_idx_pool_store_kernel<<<cur / 4, 128, 0, stream>>>(
+        photon_skip_idx_pool_store_kernel<half><<<cur / 4, 128, 0, stream>>>(
             idx_qk_coarse, d_skip_out, qsa.idx_k_norm_p1, c_alpha,
             vram_idx, vram_blocks, t2_idx, t2_blocks,
             base_token_pos, off, cur / 4, t2_idx_i8, t2_idx_sc);
+#else
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     1152, cur, SH,
+                     &one, skip.w2, CUDA_R_16F, SH,
+                     d_mid, CUDA_R_16F, SH,
+                     &zero, d_skip_out, CUDA_R_32F, 1152,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+
+        const float* c_alpha = skip.is_v3 ? skip.coarse_alpha : nullptr;
+        if (kv.kvarn_mode != kvarn::KVarNMode::OFF) {
+            photon_skip_kv_fuse_f16_kernel<float><<<dim3(cur, 2), 256, 0, stream>>>(
+                k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
+                d_kvarn_k, d_kvarn_v, base_token_pos, off, cur);
+            const size_t l_tile_stride = static_cast<size_t>(kv.kvarn_num_tiles) * 2ULL * kv.kvarn_tile_bytes;
+            const size_t l_sink_stride = 128ULL * 2ULL * 256ULL;
+            const size_t l_tail_stride = 256ULL * 2ULL * 256ULL;
+            launch_qsa_kvarn_write_and_flush(
+                d_kvarn_k, d_kvarn_v,
+                kv.k_kvarn_sink + qsa_ord * l_sink_stride,
+                kv.v_kvarn_sink + qsa_ord * l_sink_stride,
+                kv.k_kvarn_tail + qsa_ord * l_tail_stride,
+                kv.v_kvarn_tail + qsa_ord * l_tail_stride,
+                kv.kvarn_tiles  + qsa_ord * l_tile_stride,
+                kv.kvarn_rot_scratch,
+                cur, base_token_pos + off, nullptr, kv.max_tokens, kv.kvarn_mode, stream);
+        } else {
+            photon_skip_kv_fuse_quant_store_kernel<float><<<dim3(cur, 2), 256, 0, stream>>>(
+                k_coarse_raw, v_coarse, d_skip_out, qsa.k_norm_p1, c_alpha,
+                vram_k, vram_v, vram_ks, vram_vs, kv.max_tokens,
+                t2_k, t2_v, t2_ks, t2_vs, t2_cap,
+                base_token_pos, off, cur);
+        }
+
+        photon_skip_idx_pool_store_kernel<float><<<cur / 4, 128, 0, stream>>>(
+            idx_qk_coarse, d_skip_out, qsa.idx_k_norm_p1, c_alpha,
+            vram_idx, vram_blocks, t2_idx, t2_blocks,
+            base_token_pos, off, cur / 4, t2_idx_i8, t2_idx_sc);
+#endif
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

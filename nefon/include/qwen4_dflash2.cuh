@@ -134,16 +134,44 @@ public:
     // Copy one captured tap token slot `src_slot` -> `dst_slot` (for 2-branch tree verify Branch B win).
     void copy_tap_slot(int src_slot, int dst_slot, cudaStream_t stream);
 
+    // Zero-GPU-cost bilinear CandidateSelector rollout for a multi-token Branch B starting at
+    // `fork_depth` (0..draft_k-1) with alternative token `alt_tok`, using the host-staged Top-16
+    // candidates and selector hiddens already populated by select_candidates().
+    // Writes `out_branch_b[0] = alt_tok` and continuations `out_branch_b[1..n-1]`; returns n >= 1.
+    // Also uploads Branch B's candidate probabilities for slots [fork_depth+1 ..] when temperature > 0.
+    int rollout_branch_b(
+        int fork_depth,
+        int64_t alt_tok,
+        int max_b_len,
+        float temperature,
+        uint64_t rng_seed,
+        int64_t* out_branch_b,
+        float* out_branch_confs = nullptr,
+        float top_p = 1.0f,
+        int top_k = 0);
+
+    // Upload Branch B candidate probabilities to GPU (for stochastic Leviathan verification of Branch B)
+    // and return device pointers [MAX_DRAFT, SEL_TOP_K].
+    void upload_branch_b_probs(int fork_depth, int b_len, cudaStream_t stream);
+    const int32_t* branch_b_cand_ids(int fork_depth) const {
+        return d_cand_ids_ + static_cast<size_t>(fork_depth + 1) * SEL_TOP_K;
+    }
+    const float* branch_b_cand_probs() const { return d_branch_b_probs_; }
+
     // Device buffers populated by select_candidates() for exact stochastic Leviathan verification:
     //   draft_cand_ids():   [draft_k, SEL_TOP_K] int32 candidate vocab IDs
     //   draft_cand_probs(): [draft_k, SEL_TOP_K] float32 normalized q(c | prev) probabilities (when T > 0)
     const int32_t* draft_cand_ids()   const { return d_cand_ids_; }
     const float*   draft_cand_probs() const { return d_cand_vals_; }
 
-    // Slot-0 candidate stats from last select_candidates() for 2-branch tree verification:
-    int64_t last_slot0_alt_tok() const { return last_slot0_alt_tok_; }
-    float   last_slot0_p1()      const { return last_slot0_p1_; }
-    float   last_slot0_p2()      const { return last_slot0_p2_; }
+    // Per-slot candidate stats from last select_candidates():
+    int64_t      last_slot0_alt_tok() const { return last_slot_alt_tok_[0]; }
+    float        last_slot0_p1()      const { return last_slot_p1_[0]; }
+    float        last_slot0_p2()      const { return last_slot_p2_[0]; }
+    int64_t      last_slot_alt_tok(int e) const { return last_slot_alt_tok_[e]; }
+    float        last_slot_p1(int e)      const { return last_slot_p1_[e]; }
+    float        last_slot_p2(int e)      const { return last_slot_p2_[e]; }
+    const float* last_slot_confs()    const { return last_slot_confs_; }
 
 private:
     enum class WeightPrec { Q4 = 0, Q8 = 1, BF16 = 2 };
@@ -191,9 +219,12 @@ private:
     int ctx_len_ = 0;
     int ctx_valid_start_ = 0;
     PinnedStage* h_stage_ = nullptr; // ~5 KiB pinned host DMA staging (zero pageable copies)
-    int64_t last_slot0_alt_tok_ = -1;
-    float   last_slot0_p1_ = 1.0f;
-    float   last_slot0_p2_ = 0.0f;
+    int64_t last_slot_alt_tok_[MAX_DRAFT] = {};
+    float   last_slot_p1_[MAX_DRAFT] = {};
+    float   last_slot_p2_[MAX_DRAFT] = {};
+    float   last_slot_confs_[MAX_DRAFT] = {};
+    int     last_draft_k_ = 0;
+    float   h_branch_b_probs_[MAX_DRAFT][SEL_TOP_K] = {};
     int mask_token_id_ = MASK_TOKEN_ID;
     int tap_layers_[NUM_TAPS] = {19, 23, 27, 31, 35};
     float rope_theta_ = 10000000.0f;
@@ -233,20 +264,23 @@ private:
     __nv_bfloat16* d_gate_        = nullptr; // [8, INTER]
     __nv_bfloat16* d_up_          = nullptr; // [8, INTER]
     __nv_bfloat16* d_sel_h_       = nullptr; // [7, SEL_RANK] BF16
+    int8_t*        d_act_q8_      = nullptr; // [8, max(INTER, NUM_TAPS * H)] group-32 INT8 activations
+    float*         d_act_sc_      = nullptr; // [8, max(INTER, NUM_TAPS * H) / 32] FP32 scales
 
     // Top-16 selector scratch
     int32_t*       d_topk_blk_id_ = nullptr; // [7, 64, 16]
     float*         d_topk_blk_v_  = nullptr; // [7, 64, 16]
     int32_t*       d_cand_ids_    = nullptr; // [7, 16]
     float*         d_cand_vals_   = nullptr; // [7, 16]
+    float*         d_branch_b_probs_ = nullptr; // [7, 16] Branch B stochastic q_probs
 
     // Cached HIP/CUDA graph for 5-layer Block-8 draft forward (94 kernels -> 1 launch)
     cudaGraphExec_t graph_blk8_exec_  = nullptr;
     const __nv_bfloat16* graph_embed_ = nullptr;
     half*           graph_out_fp16_   = nullptr;
 
-    // Cached HIP/CUDA graphs for ingest_taps(M=1..5, tap_offset=0): 22 kernels -> 1 launch
-    cudaGraphExec_t graph_ingest_exec_[6] = {};
+    // Cached HIP/CUDA graphs for ingest_taps(M=1..8, tap_offset=0): 22 kernels -> 1 launch
+    cudaGraphExec_t graph_ingest_exec_[9] = {};
 };
 
 } // namespace hf

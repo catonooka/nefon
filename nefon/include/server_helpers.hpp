@@ -739,10 +739,10 @@ struct AdaptiveSpecController {
         if (k <= 1) return 1.45f;
         if (k == 2) return 1.60f;
         if (k == 3) return 1.75f;
-        if (k == 4) return 2.00f;
-        if (k == 5) return 2.20f;
-        if (k == 6) return 2.35f;
-        return 2.50f;
+        if (k == 4) return 1.85f;
+        if (k == 5) return 1.95f;
+        if (k == 6) return 2.00f;
+        return 2.05f;
     }
 
     void init(bool has_dfly2, int cfg_k, float temperature, int prompt_len = 0,
@@ -813,10 +813,11 @@ struct AdaptiveSpecController {
                     k_ms[cur_k] = sms;
                     spec_drift_strikes = 0;
                 }
-                // Keep m1_ms_per_tok tracking thermal drift while in spec mode so a cold-calibrated
-                // M=1 baseline never falsely triggers M=1 fallback after the GPU throttles.
+                // Keep m1_ms_per_tok tracking severe thermal throttling while in spec mode without
+                // letting minor per-arch spec/M=1 ratio differences overwrite a calibrated M=1 baseline.
                 const float implied_m1 = ema_step_ms / expected_spec_to_m1_ratio(cur_k);
-                if (implied_m1 > m1_ms_per_tok * 1.15f) {
+                const float drift_thresh = m1_seeded ? 1.45f : 1.15f;
+                if (implied_m1 > m1_ms_per_tok * drift_thresh) {
                     m1_ms_per_tok = 0.85f * m1_ms_per_tok + 0.15f * implied_m1;
                 }
             }
@@ -825,6 +826,33 @@ struct AdaptiveSpecController {
         ema_emitted = 0.78f * ema_emitted + 0.22f * static_cast<float>(emitted);
         ++steps_in_mode;
         if (steps_in_mode < 6) return;
+
+        // DFlash-2 (max_k >= 6): select_candidates already truncates per step by confidence and
+        // verify cost is nearly flat across M=3..8, so keep cur_k = max_k and fall back straight to M=1
+        // whenever steady-state spec throughput underperforms M=1.
+        if (max_k >= 6) {
+            if (deterministic) {
+                if (ema_acc < 0.72f) {
+                    use_spec = false;
+                    m1_cooldown = m1_backoff;
+                    m1_backoff = std::min(18, m1_backoff + 4);
+                    steps_in_mode = 0;
+                } else if (ema_acc >= 0.90f) {
+                    m1_backoff = 10;
+                }
+            } else {
+                const float true_ms_per_tok = ema_step_ms / std::max(1.0f, ema_emitted);
+                if (true_ms_per_tok > m1_ms_per_tok * 1.03f) {
+                    use_spec = false;
+                    m1_cooldown = m1_backoff;
+                    m1_backoff = std::min(18, m1_backoff + 4);
+                    steps_in_mode = 0;
+                } else if (true_ms_per_tok < m1_ms_per_tok * 0.96f) {
+                    m1_backoff = 10;
+                }
+            }
+            return;
+        }
 
         if (cur_k >= 4 && ema_acc < 1.45f) {
             cur_k = std::min(max_k, 3);
@@ -894,10 +922,10 @@ struct AdaptiveSpecController {
         }
         if (enabled && m1_cooldown > 0 && --m1_cooldown == 0) {
             use_spec = true;
-            cur_k = std::min(max_k, 2);
-            ema_acc = 0.85f;
+            cur_k = (max_k >= 6) ? max_k : std::min(max_k, 2);
+            ema_acc = (max_k >= 6) ? 1.10f : 0.85f;
             ema_step_ms = k_ms[cur_k];
-            ema_emitted = 1.85f;
+            ema_emitted = 1.0f + ema_acc;
             steps_in_mode = 0;
         }
     }
@@ -910,7 +938,7 @@ struct AdaptiveSpecController {
         if (!use_spec) {
             use_spec = true;
             m1_cooldown = 0;
-            cur_k = std::min(max_k, 3);
+            cur_k = (max_k >= 6) ? max_k : std::min(max_k, 3);
             ema_acc = 1.0f;
             ema_step_ms = k_ms[cur_k];
             ema_emitted = 2.0f;

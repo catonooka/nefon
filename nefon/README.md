@@ -216,10 +216,11 @@ Confirm active settings at runtime via `GET /health`: it reports `photon_dsa_ena
 
 | Machine | Build | Model that fits | Best Recorded Speeds |
 | :--- | :--- | :--- | :--- |
+| AMD 24 GB (RX 7900 XTX, `gfx1100`, 96 CUs) | HIP | Qwen4-35B-A3B or Inkling-2-Mini EXL3 + PHOTON + KVarN + DFlash-2/D-Spark + `--max-batch 1..8` | Qwen4: **19,845 tok/s** PHOTON prefill (142K), **131–220 tok/s** tree decode, **555 tok/s** B=8 GPU; Inkling-2: **12,390 tok/s** PHOTON, **116–191.5 tok/s** tree decode, **374 tok/s** B=8 GPU |
 | NVIDIA 24 GB (RTX 3090 Ti, `sm_86`, 350 W) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON-DSA + DFly2, ~400K tokens of KV | prefill up to **14,419 tok/s** (174K PHOTON-DSA), decode **252–291 tok/s** code / **174–191 tok/s** prose ([report](../reports/rtx3090ti-tr-pro-5975wx/README.md)) |
 | NVIDIA 24 GB (RTX 3090, `sm_86`) | CUDA | Qwen4-35B-A3B EXL3 4.0bpw + PHOTON + DFly2, ~455K tokens of KV | prefill up to **11,750 tok/s** (205K PHOTON-DSA), decode up to **256.3 tok/s** (mean 190.8 tok/s with DFly2) |
 | NVIDIA 32 GB (RTX 5090, `sm_120`) | CUDA, `--vram-arena-mib 30720` | same, larger KV | community report welcome |
-| AMD APU, shared memory (Radeon 890M `gfx1150`, 62 GiB) | HIP, `--vram-arena-mib 20480` | Qwen4-35B-A3B or Inkling-2-Mini (up to 949K QSA tokens with KVarN) | Qwen4: up to **1,231 tok/s** prefill, **30.1 tok/s** decode (DFlash-2); Inkling-2: up to **1,140 tok/s** prefill, **19.9 tok/s** decode |
+| AMD APU, shared memory (Radeon 890M `gfx1150`, UMA) | HIP, `--vram-arena-mib 20480` | Qwen4-35B-A3B or Inkling-2-Mini (up to 1M QSA tokens with KVarN K4V4) | Qwen4: up to **1,553.6 tok/s** prefill, **30.1 tok/s** decode (DFlash-2); Inkling-2: up to **1,254.8 tok/s** prefill, **31.48 tok/s** short / **20.8–22.9 tok/s** flat up to 50K |
 
 See the root [README.md](../README.md#best-recorded-speeds-by-gpu) for the full GPU leaderboard and [Contributors](../README.md#contributors) table.
 

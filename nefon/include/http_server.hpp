@@ -66,6 +66,7 @@ public:
     OpenAiHttpServer(HyperFoldEngine& engine,
                      const Qwen4Tokenizer& tokenizer,
                      const ServerConfig& cfg);
+    ~OpenAiHttpServer();
 
     // Blocking listen loop (handles SIGINT/SIGTERM cleanly).
     void run();
@@ -128,6 +129,9 @@ private:
                         const std::string& reason, bool think_forced, int reasoning,
                         uint64_t req_id = 0, const char* api = "openai", bool stream = false);
     void* svr_ptr_ = nullptr;
+    struct BatchScheduler;
+    std::unique_ptr<BatchScheduler> scheduler_;
+    std::atomic<int> exclusive_waiters_{0};
 };
 
 } // namespace hf

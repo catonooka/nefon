@@ -15,6 +15,9 @@
 namespace hf {
 namespace inkling2 {
 
+struct SconvCommitEntry;
+struct Ink2BranchBCompactEntry;
+
 struct Inkling2EngineOptions {
     int device_id = 0;
     int max_seq_len = 32768;
@@ -22,6 +25,7 @@ struct Inkling2EngineOptions {
     size_t vram_budget_bytes = 24ULL << 30; // 24 GiB default (weights ~18.2 GiB + KV + scratch)
     bool int8_global_kv = true;             // Per-group-32 INT8 KV cache for the 18 global layers
     kvarn::KVarNMode kvarn_mode = kvarn::KVarNMode::OFF; // Optional KVarN (K4V2/K4V4, G=128) global KV cache
+    int max_batch_slots = 0;                // 0 = auto (4 on discrete GPU w/ INT8 global KV & >=8K ctx, else 1); 1..8 explicit
 };
 
 // Complete 48-logical-layer looped inference engine for thinkingmachines/Inkling-2-Mini.
@@ -49,15 +53,35 @@ public:
     // Convenience: greedy argmax of last token logits.
     int32_t forward_greedy(const int32_t* h_tokens, int num_tokens);
 
-    // Speculative verification (1 <= K <= MAX_VERIFY_K = 8):
+    // Speculative verification (1 <= K <= MAX_VERIFY_K):
     //   Snapshots conv states, runs K tokens in parallel, returns all K logits [K, vocab_size].
+    //   Optional branch_b_spec = branch_b_idx | (fork_depth << 8) runs Branch B starting at slot
+    //   branch_b_idx forking from Branch A slot fork_depth inside the same verify pass.
     //   Caller MUST follow with commit_verify(num_accepted) where 1 <= num_accepted <= K.
+#if defined(__HIP_PLATFORM_AMD__) && defined(NEFON_HIP_WMMA_GFX11)
+    static constexpr int MAX_VERIFY_K = 10;
+#else
     static constexpr int MAX_VERIFY_K = 8;
-    void forward_verify(const int32_t* h_tokens, int K, float* h_logits_out);
+#endif
+    void forward_verify(const int32_t* h_tokens, int K, float* h_logits_out, int branch_b_spec = 0);
+    void forward_verify_argmax(const int32_t* h_tokens, int K, int32_t* h_argmax_out, int branch_b_spec = 0);
+    void compact_verify_branch_b(int branch_b_idx, int fork_depth);
     void commit_verify(int num_accepted);
 
     int seq_len() const { return cur_pos_; }
     int max_seq_len() const { return opts_.max_seq_len; }
+    static constexpr int MAX_BATCH_SLOTS = 8;
+    int max_batch_slots() const { return max_batch_slots_; }
+    int slot_kv_cap() const { return slot_kv_cap_; }
+    int slot_seq_len(int slot) const { return (slot == 0) ? cur_pos_ : ((slot > 0 && slot < max_batch_slots_) ? slot_pos_[slot] : 0); }
+    void reset_slot(int slot);
+    void prefill_slot(int slot, const int32_t* h_tokens, int num_tokens, float* h_logits_out = nullptr);
+    void forward_batch_decode(
+        const int32_t* slot_ids,
+        const int32_t* h_tokens,
+        int B,
+        float* h_logits_out,
+        int32_t* h_argmax_out = nullptr);
     bool int8_global_kv() const { return opts_.int8_global_kv; }
     kvarn::KVarNMode kvarn_mode() const { return opts_.kvarn_mode; }
     int vocab_size() const { return weights_.cfg.unpadded_vocab_size; }
@@ -143,10 +167,12 @@ private:
         __nv_bfloat16* d_block_states,    // [MAX_BLOCKS, T, H] BF16
         int& num_blocks,
         const __nv_bfloat16* d_messages,  // nullable [4, T, H] BF16 (q, k, v, mlp)
-        bool record_conv_hist = false);
+        bool record_conv_hist = false,
+        bool batch_decode = false);
 
     void run_decode_step_body();
     void run_verify_step_body(int K);
+    void run_batch_decode_step_body(int B);
 
     void apply_message_gate_norm(
         const MessageGateWeights& gw,
@@ -204,9 +230,18 @@ private:
     cudaGraphExec_t decode_graph_exec_ = nullptr;
     cudaGraph_t verify_graphs_[MAX_VERIFY_K + 1] = {};
     cudaGraphExec_t verify_graph_execs_[MAX_VERIFY_K + 1] = {};
+    cudaGraph_t batch_graphs_[MAX_BATCH_SLOTS + 1] = {};
+    cudaGraphExec_t batch_graph_execs_[MAX_BATCH_SLOTS + 1] = {};
+    int max_batch_slots_ = 1;
+    int slot_kv_cap_ = 0;
+    int slot_pos_[MAX_BATCH_SLOTS] = {};
+    int active_prefill_slot_ = 0;
+    int32_t* d_batch_slot_ids_ = nullptr; // [MAX_BATCH_SLOTS]
+    int32_t* d_batch_pos_      = nullptr; // [MAX_BATCH_SLOTS]
     int cur_pos_ = 0;
     int verify_saved_pos_ = 0;
     int verify_k_ = 0;
+    int verify_branch_b_spec_ = 0;
 
     struct PrefixSnapshot {
         uint8_t* buf = nullptr;
@@ -218,6 +253,7 @@ private:
     // Pre-allocated scratch buffers (for up to max_chunk_tokens)
     int32_t* d_token_ids_       = nullptr; // [T]
     int32_t* d_cur_pos_         = nullptr; // [1] device scalar for HIP graph decode
+    int32_t* d_branch_b_spec_   = nullptr; // [1] device scalar: branch_b | (fork_d << 8) for tree verify
     float* d_hidden_                  = nullptr; // [T, H] FP32
     __nv_bfloat16* d_block_states_    = nullptr; // [MAX_BLOCKS, T, H] BF16
     float* d_pre_loop_hidden_         = nullptr; // [T, H] FP32
@@ -243,7 +279,8 @@ private:
     __nv_bfloat16* d_rel_log_   = nullptr; // [T, H_q * rel_extent]
     __nv_bfloat16* d_sinks_     = nullptr; // [T, H_q]
     __nv_bfloat16* d_attn_out_  = nullptr; // [T, H_q * D]
-    float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, 8, 130] Split-KV decode scratch
+    float* d_attn_split_        = nullptr; // [MAX_VERIFY_K, H_q, attn_max_splits_, 130] Split-KV decode scratch
+    int attn_max_splits_        = 8;
     int32_t* d_sparse_blocks_   = nullptr; // [H_kv, 128] Quest sparse selected block indices
     bool sparse_global_kv_      = true;    // Quest Min-Max sparse block attention for global INT8 layers
     float* d_kvarn_rot_scratch_ = nullptr; // [kvarn_max_batch_tiles_ * H_kv, 128, 128] FP32
@@ -257,6 +294,7 @@ private:
     __nv_bfloat16* d_mg_concat_ = nullptr; // [T, 2 * H]
     float* d_mg_z_              = nullptr; // [T, gate_rank]
     float* d_mg_sq_             = nullptr; // [T]
+    int32_t* d_sync_cnt_        = nullptr; // [64] self-resetting block arrival counters for fused M=1 kernels
     float* d_mg_forget_         = nullptr; // [T, H]
     float* d_mg_gain_           = nullptr; // [T, H]
 
@@ -270,6 +308,10 @@ private:
 
     // Final logits (up to MAX_VERIFY_K tokens for speculative verify)
     float* d_logits_            = nullptr; // [MAX_VERIFY_K * unpadded_vocab_size]
+    int32_t* d_argmax_out_      = nullptr; // [MAX_VERIFY_K] GPU greedy argmax results
+    SconvCommitEntry* d_sconv_commit_entries_ = nullptr; // [num_logical_layers * 4] batched commit table
+    int sconv_commit_count_     = 0;
+    Ink2BranchBCompactEntry* d_compact_entries_ = nullptr; // [num_logical_layers] batched Branch-B compaction table
 
     // Optional native EXL3 scratch buffers (allocated only when weights_.has_exl3_linears() is true)
     void*  d_exl3_scratch_      = nullptr; // 64 MiB workspace for launch_exl3_linear

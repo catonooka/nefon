@@ -55,7 +55,9 @@ void launch_l2_clip_bf16(
     float log_alpha,
     float log_n_floor,
     cudaStream_t stream,
-    const int32_t* d_pos = nullptr);
+    const int32_t* d_pos = nullptr,
+    const int32_t* d_branch_b_spec = nullptr,
+    const int32_t* d_batch_pos = nullptr);
 
 // Static causal depthwise short convolution (kernel_size = 4):
 //   weight: [C, 4] FP32 in PyTorch Conv1d order (weight[c*4 + 0] = lag 3, weight[c*4 + 3] = lag 0)
@@ -70,7 +72,8 @@ void launch_sconv_static_bf16(
     int num_tokens,
     int channels,
     cudaStream_t stream,
-    float* hist_out = nullptr);
+    float* hist_out = nullptr,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Dynamic causal depthwise short convolution (kernel_size = 4):
 //   static_w: [4, C] FP32 where static_w[lag * C + c] weights x[t - lag] (lag 0 = current)
@@ -87,7 +90,8 @@ void launch_sconv_dynamic_bf16(
     int num_heads,
     int head_dim,
     cudaStream_t stream,
-    float* hist_out = nullptr);
+    float* hist_out = nullptr,
+    const int32_t* d_branch_b_spec = nullptr);
 
 // Reconstruct exact conv_state[C, 3] after accepting `num_accepted` tokens (1..K) from a verify step:
 //   pre_state: [C, 3] saved before verify
@@ -99,6 +103,56 @@ void launch_sconv_commit_state(
     float* state_out,
     int channels,
     int num_accepted,
+    cudaStream_t stream);
+
+struct SconvCommitEntry {
+    const float* pre_state;
+    const float* hist;
+    float* state_out;
+    int channels;
+};
+
+void launch_sconv_commit_state_batched(
+    const SconvCommitEntry* d_entries,
+    int num_entries,
+    int max_channels,
+    int num_accepted,
+    cudaStream_t stream);
+
+// Batched conv-state snapshot across all logical layers before speculative verify (192 memcpys -> 1 launch).
+void launch_sconv_snapshot_state_batched(
+    const SconvCommitEntry* d_entries,
+    int num_entries,
+    int max_channels,
+    cudaStream_t stream);
+
+struct Ink2BranchBCompactEntry {
+    __nv_bfloat16* k_cache;
+    __nv_bfloat16* v_cache;
+    int8_t*        k_cache_i8;
+    int8_t*        v_cache_i8;
+    __nv_bfloat16* k_scale;
+    __nv_bfloat16* v_scale;
+    __nv_bfloat16* k_blk_min;
+    __nv_bfloat16* k_blk_max;
+    float*         k_conv_hist;
+    float*         v_conv_hist;
+    float*         attn_conv_hist;
+    float*         mlp_conv_hist;
+    int            cache_slots;
+    int            use_int8_kv;
+    int            is_global;
+};
+
+// Batched Branch-B slot compaction across all 48 logical layers (KV + scales + Quest MinMax + 4x conv_hist).
+void launch_inkling2_compact_verify_branch_b(
+    const Ink2BranchBCompactEntry* d_entries,
+    int num_layers,
+    int num_kv_heads,
+    int hidden_size,
+    int base_pos,
+    int branch_b_idx,
+    int fork_depth,
     cudaStream_t stream);
 
 // Block Attention Residual (Inkling2LoopBlockAttentionResidual & MessageAttentionResidual):
@@ -257,11 +311,11 @@ void launch_message_gate_prep_m_bf16(
     float eps,
     cudaStream_t stream);
 
-// Fused M=1 MessageGate reading BF16 messages m:
+// Fused M=1 MessageGate reading BF16 messages m and BF16 forget/gain weights:
 void launch_message_gate_fused_m1_m_bf16(
     const float* z,                    // [R]
-    const float* forget_w,             // [H, R]
-    const float* gain_w,               // [H, R]
+    const __nv_bfloat16* forget_w,     // [H, R] BF16
+    const __nv_bfloat16* gain_w,       // [H, R] BF16
     const float* h,                    // [H] FP32
     const __nv_bfloat16* m,            // [H] BF16
     float* out,                        // [H] FP32
@@ -272,8 +326,8 @@ void launch_message_gate_fused_m1_m_bf16(
 // Fused MessageGate -> BF16 output + per-token sum-of-squares, followed by in-place BF16 RMSNorm:
 void launch_message_gate_fused_batch_bf16_norm(
     const float* z,                    // [T, R]
-    const float* forget_w,             // [H, R]
-    const float* gain_w,               // [H, R]
+    const __nv_bfloat16* forget_w,     // [H, R] BF16
+    const __nv_bfloat16* gain_w,       // [H, R] BF16
     const float* h,                    // [T, H] FP32
     const __nv_bfloat16* m,            // [T, H] BF16
     const __nv_bfloat16* norm_w,       // [H] BF16
@@ -397,6 +451,20 @@ void launch_exl3_dequant_to_bf16(
     int bits,
     cudaStream_t stream);
 
+// Chunked variant: dequantizes 128-aligned row slice [n_start, n_start + n_chunk) of [N, K]
+// into contiguous [n_chunk, K] BF16 without allocating full [N, K] temporary FP32/BF16 buffers.
+void launch_exl3_dequant_rows_to_bf16(
+    const uint16_t* trellis, // [K/16, N/16, 16*bits]
+    const half* suh,         // [K]
+    const half* svh,         // [N]
+    __nv_bfloat16* out_chunk_bf16, // [n_chunk, K] row-major BF16
+    int K,
+    int N_total,
+    int n_start,
+    int n_chunk,
+    int bits,
+    cudaStream_t stream);
+
 // ExLlamaV3 tail-biting ring embedding table dequantizer (embed.trellis + embed.signs) -> [vocab, H] BF16.
 void launch_exl3_embed_dequant_bf16(
     const int16_t* trellis_rows, // [vocab, groups * (1 + group_dim * K_bits / 16)]
@@ -423,6 +491,55 @@ void launch_router_topk_f32(
     int num_experts,
     int top_k,
     float route_scale,
+    cudaStream_t stream);
+
+void launch_router_topk_bf16(
+    const __nv_bfloat16* logits,
+    const float* bias,
+    int32_t* out_indices,
+    float* out_weights,
+    int num_tokens,
+    int num_experts,
+    int top_k,
+    float route_scale,
+    cudaStream_t stream);
+
+// Fused M=1 BF16 Router GEMV + Wave32 Top-K (single launch, self-resetting done_cnt, 2x less DRAM than FP32 router).
+void launch_router_gemv_topk_m1_bf16(
+    const __nv_bfloat16* x_bf16,
+    const __nv_bfloat16* router_w_bf16,
+    const float* bias,
+    float* logits_scratch,
+    int32_t* done_cnt,
+    int32_t* out_indices,
+    float* out_weights,
+    int num_experts,
+    int hidden_size,
+    int top_k,
+    float route_scale,
+    cudaStream_t stream);
+
+// Fused M=1 wr_du + sink_proj + L2Clip(d_rel<=32) + rel_proj -> rel_logits & sinks in ONE launch.
+void launch_rel_sinks_l2clip_logits_m1_bf16(
+    const __nv_bfloat16* q_in,
+    const __nv_bfloat16* wr_du,
+    const __nv_bfloat16* sink_proj,
+    const __nv_bfloat16* rel_l2_scale,
+    const __nv_bfloat16* rel_proj,
+    __nv_bfloat16* rel_st_scratch,
+    __nv_bfloat16* sinks_out,
+    __nv_bfloat16* rel_log_out,
+    int32_t* done_cnts,
+    int hidden_size,
+    int num_q_heads,
+    int rel_extent,
+    int d_rel,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    const int32_t* d_pos,
+    float log_alpha,
+    float log_n_floor,
     cudaStream_t stream);
 
 // Softcap in-place: x = tanh(x / cap) * cap
@@ -471,7 +588,12 @@ void launch_inkling2_attention_bf16(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr,
     float* split_scratch = nullptr,
-    const float* kv_logit_bias = nullptr);
+    const float* kv_logit_bias = nullptr,
+    int max_splits = 8,
+    const int32_t* d_branch_b_spec = nullptr,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_pos = nullptr,
+    int slot_kv_cap = 0);
 
 // Training-free PHOTON C=4 RMS-preserving pooling (4 consecutive tokens -> 1 coarse token):
 void launch_photon_rms_pool4_f32(
@@ -568,7 +690,12 @@ void launch_inkling2_attention_int8kv(
     const float* kv_logit_bias = nullptr,
     const __nv_bfloat16* k_blk_min = nullptr,
     const __nv_bfloat16* k_blk_max = nullptr,
-    int32_t* sparse_blk_scratch = nullptr);
+    int32_t* sparse_blk_scratch = nullptr,
+    int max_splits = 8,
+    const int32_t* d_branch_b_spec = nullptr,
+    const int32_t* d_batch_slot_ids = nullptr,
+    const int32_t* d_batch_pos = nullptr,
+    int slot_kv_cap = 0);
 
 // Relative position logits: out[t, h, e] = sum_{r=0..d_rel-1} rel_st[t, h, r] * rel_proj[r, e]
 // Replaces hipblasGemmEx for M=1 decode so the entire decode pass is 100% HIP-graph capturable.
@@ -623,7 +750,444 @@ void launch_inkling2_attention_kvarn(
     cudaStream_t stream,
     const int32_t* d_pos = nullptr,
     float* split_scratch = nullptr,
-    const float* kv_logit_bias = nullptr);
+    const float* kv_logit_bias = nullptr,
+    int max_splits = 8,
+    int32_t* sparse_tile_scratch = nullptr);
+
+// Fused BlockAttnRes (BF16 block_states + FP32 partial) + RMSNorm -> BF16 (1 or 3 queries).
+void launch_block_attn_res_rmsnorm_bf16(
+    const __nv_bfloat16* block_states,
+    const float* partial,
+    const float* queries,
+    const __nv_bfloat16* norm_w0,
+    const __nv_bfloat16* norm_w1,
+    const __nv_bfloat16* norm_w2,
+    __nv_bfloat16* out0,
+    __nv_bfloat16* out1,
+    __nv_bfloat16* out2,
+    int num_blocks,
+    int num_tokens,
+    int hidden_size,
+    int num_queries,
+    float eps,
+    cudaStream_t stream);
+
+// Fused Q+K+V Q4 GEMM for small M (1 <= M <= 8, K % 32 == 0): 1 launch instead of 3.
+void launch_gemm_q4_qkv_bf16(
+    const __nv_bfloat16* Aq,
+    const __nv_bfloat16* Ak,
+    const __nv_bfloat16* Av,
+    const uint8_t* Wq, const __nv_bfloat16* Sq,
+    const uint8_t* Wk, const __nv_bfloat16* Sk,
+    const uint8_t* Wv, const __nv_bfloat16* Sv,
+    __nv_bfloat16* Cq,
+    __nv_bfloat16* Ck,
+    __nv_bfloat16* Cv,
+    int M, int Nq, int Nkv, int K,
+    cudaStream_t stream);
+
+// Fused M=1..16 SWA ShortConv + L2Clip(K) + RMSNorm(V) + KV Ring Write (5 launches -> 1 launch).
+void launch_sconv_kv_write_small_m_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state,
+    float* v_conv_state,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int num_tokens,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream,
+    const int32_t* d_branch_b_spec = nullptr);
+
+// Fused M=1 SWA ShortConv + L2Clip(K) + RMSNorm(V) + KV Ring Write (5 launches -> 1 launch).
+void launch_sconv_kv_write_m1_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state,
+    float* v_conv_state,
+    __nv_bfloat16* k_cache,
+    __nv_bfloat16* v_cache,
+    int start_pos,
+    const int32_t* d_pos,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+// Fused Static ShortConv + Residual Add (FP32): out_f32 = residual_f32 + sconv_bf16(x).
+void launch_sconv_static_add_f32(
+    const __nv_bfloat16* x,
+    const float* weight,
+    float* state,
+    const float* residual_f32,
+    float* out_f32,
+    int num_tokens,
+    int channels,
+    cudaStream_t stream,
+    float* hist_out = nullptr,
+    const int32_t* d_branch_b_spec = nullptr);
+
+// Fused M=1..16 L2Clip(d_rel<=32) + Relative Position Logits (2 launches -> 1 launch).
+void launch_rel_l2clip_logits_small_m_bf16(
+    const __nv_bfloat16* rel_st,
+    const __nv_bfloat16* rel_l2_scale,
+    const __nv_bfloat16* rel_proj,
+    __nv_bfloat16* rel_log_out,
+    int num_tokens,
+    int num_q_heads,
+    int rel_extent,
+    int d_rel,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    const int32_t* d_pos,
+    float log_alpha,
+    float log_n_floor,
+    cudaStream_t stream,
+    const int32_t* d_branch_b_spec = nullptr,
+    const int32_t* d_batch_pos = nullptr);
+
+// Fused M=1 L2Clip(d_rel=16) + Relative Position Logits (2 launches -> 1 launch).
+void launch_rel_l2clip_logits_m1_bf16(
+    const __nv_bfloat16* rel_st,
+    const __nv_bfloat16* rel_l2_scale,
+    const __nv_bfloat16* rel_proj,
+    __nv_bfloat16* rel_log_out,
+    int num_q_heads,
+    int rel_extent,
+    int d_rel,
+    float threshold,
+    bool log_scaling,
+    int start_pos,
+    const int32_t* d_pos,
+    float log_alpha,
+    float log_n_floor,
+    cudaStream_t stream);
+
+// Quantize a [rows, cols] BF16 matrix on GPU to per-row symmetric INT8 + FP32 scale.
+void launch_quantize_bf16_to_i8_rowwise(
+    const __nv_bfloat16* src,
+    int8_t* dst,
+    float* scales,
+    int rows,
+    int cols,
+    cudaStream_t stream);
+
+// Fused BlockAttnRes + Batched small-M (1 <= M <= 8) MessageGate + RMSNorm for 3 controllers (Q, K, V)
+// with optional per-row INT8 weights (2x less DRAM, eliminates rocBLAS BF16->F32 fallback on verify).
+void launch_bar_message_gate_qkv_small_m_norm(
+    const __nv_bfloat16* block_states, // [num_blocks, M, H] BF16
+    const float* partial,              // [M, H] FP32
+    const float* queries,              // [num_queries, H] FP32 (nullable)
+    int num_blocks,
+    int num_queries,                   // 1 (sliding) or 3 (global)
+    int num_tokens,                    // 1..8
+    float* h_out_buf,                  // [num_queries, M, H] FP32 scratch
+    const __nv_bfloat16* m0, const __nv_bfloat16* m1, const __nv_bfloat16* m2, // each [M, H]
+    const __nv_bfloat16* dw0, const __nv_bfloat16* dw1, const __nv_bfloat16* dw2,
+    const __nv_bfloat16* fw0, const __nv_bfloat16* fw1, const __nv_bfloat16* fw2,
+    const __nv_bfloat16* gw0, const __nv_bfloat16* gw1, const __nv_bfloat16* gw2,
+    const int8_t* dw0_i8, const float* dw0_sc,
+    const int8_t* dw1_i8, const float* dw1_sc,
+    const int8_t* dw2_i8, const float* dw2_sc,
+    const int8_t* fw0_i8, const float* fw0_sc,
+    const int8_t* fw1_i8, const float* fw1_sc,
+    const int8_t* fw2_i8, const float* fw2_sc,
+    const int8_t* gw0_i8, const float* gw0_sc,
+    const int8_t* gw1_i8, const float* gw1_sc,
+    const int8_t* gw2_i8, const float* gw2_sc,
+    const __nv_bfloat16* nw0, const __nv_bfloat16* nw1, const __nv_bfloat16* nw2,
+    __nv_bfloat16* concat_scratch, // [3 * M * 2 * H]
+    float* z_scratch,              // [3 * M * R]
+    __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2, // each [M, H]
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
+// Fused BlockAttnRes + Single small-M (1 <= M <= 8) MessageGate + RMSNorm (for MLP controller).
+void launch_bar_message_gate_single_small_m_norm(
+    const __nv_bfloat16* block_states, // [num_blocks, M, H] BF16
+    const float* partial,              // [M, H] FP32
+    const float* query,                // [H] FP32
+    int num_blocks,
+    int num_tokens,                    // 1..8
+    float* h_out_buf,                  // [M, H] FP32 scratch
+    const __nv_bfloat16* m,            // [M, H]
+    const __nv_bfloat16* down_w,
+    const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* gain_w,
+    const int8_t* down_i8, const float* down_sc,
+    const int8_t* forget_i8, const float* forget_sc,
+    const int8_t* gain_i8, const float* gain_sc,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* concat_scratch, // [M * 2 * H]
+    float* z_scratch,              // [M * R]
+    __nv_bfloat16* out_bf16,       // [M, H]
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
+// Fused BlockAttnRes + Batched M=1 MessageGate + RMSNorm for 3 controllers (Q, K, V) in 4 launches
+// (bar_mg_prep + mg_down + mg_apply + mg_rmsnorm), with optional per-row INT8 weights (2x less DRAM).
+void launch_bar_message_gate_qkv_m1_norm(
+    const __nv_bfloat16* block_states, // [num_blocks, H] BF16
+    const float* partial,              // [H] FP32
+    const float* queries,              // [num_queries, H] FP32 (nullable -> skips BlockAttnRes, uses partial)
+    int num_blocks,
+    int num_queries,                   // 1 (sliding) or 3 (global)
+    float* h_out_buf,                  // [num_queries, H] FP32 scratch
+    const __nv_bfloat16* m0, const __nv_bfloat16* m1, const __nv_bfloat16* m2,
+    const __nv_bfloat16* dw0, const __nv_bfloat16* dw1, const __nv_bfloat16* dw2,
+    const __nv_bfloat16* fw0, const __nv_bfloat16* fw1, const __nv_bfloat16* fw2,
+    const __nv_bfloat16* gw0, const __nv_bfloat16* gw1, const __nv_bfloat16* gw2,
+    const int8_t* dw0_i8, const float* dw0_sc,
+    const int8_t* dw1_i8, const float* dw1_sc,
+    const int8_t* dw2_i8, const float* dw2_sc,
+    const int8_t* fw0_i8, const float* fw0_sc,
+    const int8_t* fw1_i8, const float* fw1_sc,
+    const int8_t* fw2_i8, const float* fw2_sc,
+    const int8_t* gw0_i8, const float* gw0_sc,
+    const int8_t* gw1_i8, const float* gw1_sc,
+    const int8_t* gw2_i8, const float* gw2_sc,
+    const __nv_bfloat16* nw0, const __nv_bfloat16* nw1, const __nv_bfloat16* nw2,
+    __nv_bfloat16* concat_scratch,
+    float* z_scratch,
+    float* sq_scratch,
+    __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
+// Fused BlockAttnRes + Single M=1 MessageGate + RMSNorm (for MLP controller) in 4 launches,
+// with optional per-row INT8 weights (2x less DRAM).
+void launch_bar_message_gate_single_m1_norm(
+    const __nv_bfloat16* block_states, // [num_blocks, H] BF16
+    const float* partial,              // [H] FP32
+    const float* query,                // [H] FP32
+    int num_blocks,
+    float* h_out_buf,                  // [H] FP32 scratch
+    const __nv_bfloat16* m,
+    const __nv_bfloat16* down_w,
+    const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* gain_w,
+    const int8_t* down_i8, const float* down_sc,
+    const int8_t* forget_i8, const float* forget_sc,
+    const int8_t* gain_i8, const float* gain_sc,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* concat_scratch,
+    float* z_scratch,
+    float* sq_scratch,
+    __nv_bfloat16* out_bf16,
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
+// Batched M=1 MessageGate + RMSNorm for 3 controllers (Q, K, V) in 4 launches instead of 12 (BF16 weights)!
+void launch_message_gate_qkv_m1_norm(
+    const float* h0, const float* h1, const float* h2,
+    const __nv_bfloat16* m0, const __nv_bfloat16* m1, const __nv_bfloat16* m2,
+    const __nv_bfloat16* dw0, const __nv_bfloat16* dw1, const __nv_bfloat16* dw2,
+    const __nv_bfloat16* fw0, const __nv_bfloat16* fw1, const __nv_bfloat16* fw2,
+    const __nv_bfloat16* gw0, const __nv_bfloat16* gw1, const __nv_bfloat16* gw2,
+    const __nv_bfloat16* nw0, const __nv_bfloat16* nw1, const __nv_bfloat16* nw2,
+    __nv_bfloat16* concat_scratch, // [3 * 2 * H] (uses d_mg_concat_, needs T >= 3!)
+    float* z_scratch,              // [3 * R]
+    float* sq_scratch,             // [3]
+    __nv_bfloat16* out0, __nv_bfloat16* out1, __nv_bfloat16* out2,
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
+// High-occupancy M=1 single MessageGate + RMSNorm (for MLP controller, BF16 weights).
+void launch_message_gate_single_m1_norm(
+    const float* h,
+    const __nv_bfloat16* m,
+    const __nv_bfloat16* down_w,
+    const __nv_bfloat16* forget_w,
+    const __nv_bfloat16* gain_w,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* concat_scratch,
+    float* z_scratch,
+    float* sq_scratch,
+    __nv_bfloat16* out_bf16,
+    int hidden_size,
+    int gate_rank,
+    float eps,
+    cudaStream_t stream);
+
+// Fused M=1 Global Attention Dynamic ShortConv + L2Clip(K) + RMSNorm(V) + INT8 KV Cache Write + MinMax Update
+// (collapses 8 launches including 2 hipBLAS calls into 2 lightweight fused launches).
+void launch_sconv_dynamic_kv_write_int8_m1_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state,
+    float* v_conv_state,
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int start_pos,
+    const int32_t* d_pos,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+// Fused small-M (2 <= M <= 16) Global Attention Dynamic ShortConv + L2Clip(K) + RMSNorm(V) +
+// INT8 KV Cache Write + MinMax Update (with optional speculative conv history recording).
+void launch_sconv_dynamic_kv_write_int8_small_m_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state,
+    float* v_conv_state,
+    float* k_conv_hist,
+    float* v_conv_hist,
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int num_tokens,
+    int start_pos,
+    const int32_t* d_pos,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream,
+    const int32_t* d_branch_b_spec = nullptr);
+
+// Fused M=1 Q4 output projection + Static ShortConv + Residual Add (FP32) (2 launches -> 1 launch).
+void launch_gemv_q4_sconv_add_m1_f32(
+    const __nv_bfloat16* A,
+    const uint8_t* W_q4,
+    const __nv_bfloat16* blk_scale,
+    const float* sconv_w,
+    float* conv_state,
+    const float* residual_f32,
+    float* out_f32,
+    int N, int K,
+    cudaStream_t stream);
+
+// Fused MessageGate apply + RMSNorm for prefill (T > 32) after hipBLAS/cuBLAS forget & gain GEMMs:
+// out = rmsnorm((1 - tanh(forget)) * h + tanh(gain) * m, norm_w) in 1 pass (zero DRAM temp round-trip).
+void launch_message_gate_apply_rmsnorm_bf16(
+    const float* h,
+    const __nv_bfloat16* m,
+    const __nv_bfloat16* forget,
+    const __nv_bfloat16* gain,
+    const __nv_bfloat16* norm_w,
+    __nv_bfloat16* out_bf16,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+// Continuous-batching (B = 1..8 independent requests) ShortConv & KV write kernels:
+void launch_sconv_kv_write_batch_bf16(
+    const __nv_bfloat16* k_in,
+    const __nv_bfloat16* v_in,
+    const float* k_sconv_w,
+    const float* v_sconv_w,
+    float* k_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    float* v_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    __nv_bfloat16* k_cache_slots,    // [max_slots, cache_slots, H_kv, 128]
+    __nv_bfloat16* v_cache_slots,    // [max_slots, cache_slots, H_kv, 128]
+    int B,
+    const int32_t* d_batch_slot_ids, // [B]
+    const int32_t* d_batch_pos,      // [B]
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_dynamic_kv_write_int8_batch_bf16(
+    const __nv_bfloat16* k_in_norm,
+    const __nv_bfloat16* v_in_norm,
+    const __nv_bfloat16* k_proj_w,
+    const __nv_bfloat16* v_proj_w,
+    const __nv_bfloat16* k_raw,
+    const __nv_bfloat16* v_raw,
+    const float* k_sconv_static,
+    const float* v_sconv_static,
+    float* k_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    float* v_conv_state_slots,       // [max_slots, H_kv * 128, 3]
+    __nv_bfloat16* dyn_w_scratch,
+    int8_t* k_cache_i8,
+    int8_t* v_cache_i8,
+    __nv_bfloat16* k_scale,
+    __nv_bfloat16* v_scale,
+    __nv_bfloat16* k_blk_min,
+    __nv_bfloat16* k_blk_max,
+    int B,
+    const int32_t* d_batch_slot_ids, // [B]
+    const int32_t* d_batch_pos,      // [B]
+    int slot_kv_cap,
+    int hidden_size,
+    int num_kv_heads,
+    int cache_slots,
+    float qk_clip_threshold,
+    float rms_eps,
+    cudaStream_t stream);
+
+void launch_sconv_static_batch_bf16(
+    const __nv_bfloat16* x,          // [B, C]
+    const float* weight,             // [C, 4]
+    float* state_slots,              // [max_slots, C, 3]
+    __nv_bfloat16* out,              // [B, C]
+    int B,
+    const int32_t* d_batch_slot_ids, // [B]
+    int channels,
+    cudaStream_t stream);
+
+void launch_sconv_static_add_batch_f32(
+    const __nv_bfloat16* x,          // [B, C]
+    const float* weight,             // [C, 4]
+    float* state_slots,              // [max_slots, C, 3]
+    const float* residual_f32,       // [B, C]
+    float* out_f32,                  // [B, C]
+    int B,
+    const int32_t* d_batch_slot_ids, // [B]
+    int channels,
+    cudaStream_t stream);
 
 } // namespace inkling2
 } // namespace hf

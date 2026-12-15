@@ -137,6 +137,8 @@ struct EngineRuntimeConfig {
     int photon_lazy_tiles  = -1;
     // KV cache quantization mode ("int8" default, "kvarn-k4v2", or "kvarn-k4v4")
     std::string kv_cache_mode = "int8";
+    // Continuous batching concurrent request slots (0 = auto: 4 on discrete GPU >= 20 GiB INT8 KV, else 1; 1 = off; 2..8 = explicit)
+    int max_batch_slots = 0;
 };
 
 } // namespace hf

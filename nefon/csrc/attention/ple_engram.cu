@@ -3,6 +3,7 @@
 #include "arena_allocator.cuh"
 
 #include <cmath>
+#include <type_traits>
 
 namespace hf {
 
@@ -87,9 +88,10 @@ void ngram_gather_emb_kernel(
 // ============================================================================
 
 // Step 2a: Grouped RMSNorm on key [M, 4, 2048] & query (streams) [M, 4, 2048] + per-stream dot -> gate_alpha [M, 4]
+template <typename KeyT = float>
 __global__ __launch_bounds__(256)
 void ple_norm_dot_gate_kernel(
-    const float* __restrict__ key_raw,     // [M, 4, 2048] fp32
+    const KeyT* __restrict__ key_raw,      // [M, 4, 2048] fp32 or fp16
     const float* __restrict__ streams,     // [M, 4, 2048] fp32
     const float* __restrict__ norm_key_p1, // [4, 2048] fp32
     const float* __restrict__ norm_q_p1,   // [4, 2048] fp32
@@ -106,8 +108,19 @@ void ple_norm_dot_gate_kernel(
     const size_t base = (static_cast<size_t>(m) * 4 + h) * D + d0;
     const size_t wbase = static_cast<size_t>(h) * D + d0;
 
-    float4 k0 = *reinterpret_cast<const float4*>(key_raw + base);
-    float4 k1 = *reinterpret_cast<const float4*>(key_raw + base + 4);
+    float4 k0, k1;
+    if constexpr (std::is_same_v<KeyT, half>) {
+        uint4 kv = *reinterpret_cast<const uint4*>(key_raw + base);
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&kv.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&kv.y));
+        float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&kv.z));
+        float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&kv.w));
+        k0 = make_float4(f0.x, f0.y, f1.x, f1.y);
+        k1 = make_float4(f2.x, f2.y, f3.x, f3.y);
+    } else {
+        k0 = *reinterpret_cast<const float4*>(key_raw + base);
+        k1 = *reinterpret_cast<const float4*>(key_raw + base + 4);
+    }
     float4 q0 = *reinterpret_cast<const float4*>(streams + base);
     float4 q1 = *reinterpret_cast<const float4*>(streams + base + 4);
 
@@ -166,10 +179,11 @@ void ple_norm_dot_gate_kernel(
 }
 
 // Step 2b: Broadcast gated = alpha[m, h] * value[m, d] (fp32) + grouped RMSNorm -> normed_conv [M, 8192] (fp16)
+template <typename ValT = float>
 __global__ __launch_bounds__(256)
 void ple_gate_and_conv_norm_kernel(
     const float* __restrict__ gate_alpha,    // [M, 4]
-    const float* __restrict__ val_f32,       // [M, 2048]
+    const ValT* __restrict__ val_raw,        // [M, 2048] fp32 or fp16
     const float* __restrict__ norm_conv_p1,  // [4, 2048]
     float* __restrict__ gated_f32,           // [M, 4, 2048]
     half* __restrict__ normed_conv_f16,      // [M, 8192]
@@ -183,8 +197,19 @@ void ple_gate_and_conv_norm_kernel(
     const int tid = threadIdx.x;
     const int d0 = tid * 8;
     const float alpha = gate_alpha[m * 4 + h];
-    float4 v0 = *reinterpret_cast<const float4*>(val_f32 + m * D + d0);
-    float4 v1 = *reinterpret_cast<const float4*>(val_f32 + m * D + d0 + 4);
+    float4 v0, v1;
+    if constexpr (std::is_same_v<ValT, half>) {
+        uint4 vv = *reinterpret_cast<const uint4*>(val_raw + static_cast<size_t>(m) * D + d0);
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&vv.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&vv.y));
+        float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&vv.z));
+        float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&vv.w));
+        v0 = make_float4(f0.x, f0.y, f1.x, f1.y);
+        v1 = make_float4(f2.x, f2.y, f3.x, f3.y);
+    } else {
+        v0 = *reinterpret_cast<const float4*>(val_raw + static_cast<size_t>(m) * D + d0);
+        v1 = *reinterpret_cast<const float4*>(val_raw + static_cast<size_t>(m) * D + d0 + 4);
+    }
     v0.x *= alpha; v0.y *= alpha; v0.z *= alpha; v0.w *= alpha;
     v1.x *= alpha; v1.y *= alpha; v1.z *= alpha; v1.w *= alpha;
 
@@ -239,7 +264,9 @@ void ple_dilated_conv_add_kernel(
     constexpr int C = ModelConfig::HC_FLAT_DIM;        // 8192
     constexpr int S = ModelConfig::PLE_CONV_STATE_LEN; // 9
     constexpr int DIL = ModelConfig::PLE_CONV_DILATION;// 3
-    const int branch_b = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int bspec    = d_branch_b_idx ? *d_branch_b_idx : 0;
+    const int branch_b = bspec & 0xFF;
+    const int fork_d   = (bspec >> 8) & 0xFF;
 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -256,19 +283,25 @@ void ple_dilated_conv_add_kernel(
     }
 
     auto read_at = [&](int pos_in_stream) -> float {
-        // pos_in_stream in [0 .. S + M - 1]
         if (pos_in_stream < S) return hist[pos_in_stream];
         return __half2float(normed_conv[static_cast<size_t>(pos_in_stream - S) * C + c]);
+    };
+    auto read_at_b = [&](int pos_in_stream) -> float {
+        if (pos_in_stream < S) return hist[pos_in_stream];
+        const int idx = pos_in_stream - S;
+        const int slot = (idx <= fork_d) ? idx : (branch_b + (idx - fork_d - 1));
+        return __half2float(normed_conv[static_cast<size_t>(slot) * C + c]);
     };
 
     for (int t = 0; t < M; ++t) {
         float y;
-        if (branch_b > 0 && t == branch_b) {
-            // Logical position is t_eff = 1 (parent = 0); dilated history taps (-8, -5, -2) come from hist[1, 4, 7]
-            y = w0 * hist[1] + w1 * hist[4] + w2 * hist[7]
-              + w3 * __half2float(normed_conv[static_cast<size_t>(t) * C + c]);
+        if (branch_b > 0 && t >= branch_b) {
+            const int cur_b = S + fork_d + 1 + (t - branch_b);
+            y = w0 * read_at_b(cur_b - 3 * DIL)
+              + w1 * read_at_b(cur_b - 2 * DIL)
+              + w2 * read_at_b(cur_b - 1 * DIL)
+              + w3 * read_at_b(cur_b);
         } else {
-            // Full padded stream index of current token t is S + t
             const int cur = S + t;
             y = w0 * read_at(cur - 3 * DIL)
               + w1 * read_at(cur - 2 * DIL)
@@ -288,6 +321,47 @@ void ple_dilated_conv_add_kernel(
                                : normed_conv[static_cast<size_t>(src_pos - S) * C + c];
         conv_state_out[c * S + i] = v;
     }
+}
+
+// Continuous-batching 1-token-per-request PLE dilated conv1d (k=4, dil=3, state_len=9) + SiLU + add!
+// Grid: (8192 / 256, B), 256 threads/CTA. Each item m in [0..B-1] updates its own slot's ple_conv in-place.
+__global__ __launch_bounds__(256)
+void ple_dilated_conv_add_batch_kernel(
+    const half* __restrict__ normed_conv,        // [B, 8192]
+    const float* __restrict__ gated_f32,         // [B, 8192]
+    const half* __restrict__ conv_w,             // [8192, 4]
+    half* const* __restrict__ conv_state_ptrs,   // [B] each -> [8192, 9]
+    float* __restrict__ streams_f32,             // [B, 8192] updated in-place!
+    int B
+) {
+    constexpr int C = ModelConfig::HC_FLAT_DIM;        // 8192
+    constexpr int S = ModelConfig::PLE_CONV_STATE_LEN; // 9
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (c >= C || m >= B) return;
+
+    const float w0 = __half2float(conv_w[c * 4 + 0]);
+    const float w1 = __half2float(conv_w[c * 4 + 1]);
+    const float w2 = __half2float(conv_w[c * 4 + 2]);
+    const float w3 = __half2float(conv_w[c * 4 + 3]);
+
+    half* st = conv_state_ptrs[m] + c * S;
+    half h[S];
+    #pragma unroll
+    for (int i = 0; i < S; ++i) h[i] = st[i];
+
+    const size_t off = static_cast<size_t>(m) * C + c;
+    const half xh = normed_conv[off];
+    const float y = w0 * __half2float(h[0])
+                  + w1 * __half2float(h[3])
+                  + w2 * __half2float(h[6])
+                  + w3 * __half2float(xh);
+    const float silu_y = y / (1.0f + __expf(-y));
+    streams_f32[off] += gated_f32[off] + silu_y;
+
+    #pragma unroll
+    for (int i = 0; i < S - 1; ++i) st[i] = h[i + 1];
+    st[S - 1] = xh;
 }
 
 // 100%-Parallel 2D Dilated Conv1d + SiLU + Add for Prefill (M > 8 -> 28x faster than sequential loop!)
@@ -432,7 +506,8 @@ void launch_ple_engram_forward(
     cudaStream_t stream,
     bool reset_per_64,
     uint32_t span_reset_mask,
-    const int32_t* d_branch_b_idx
+    const int32_t* d_branch_b_idx,
+    half* const* batch_ple_conv_ptrs
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
     auto* unique_f16  = sb.alloc_typed<half>(static_cast<size_t>(num_unique) * ModelConfig::PLE_HEAD_DIM);
@@ -451,25 +526,62 @@ void launch_ple_engram_forward(
         unique_f16, d_ngram_inv, emb_f16, M);
 
     // 2. Project key [M, 8192] = emb @ key_proj^T and value [M, 2048] = emb @ value_proj^T
-    if (M <= 8) {
+    // 3. Norm key/query -> per-stream dot -> signed_sqrt gate -> gated value -> conv norm
+    dim3 grid_mh(M, ModelConfig::HC_MULT);
+    if (M <= DualSlotRecurrentState::MAX_VERIFY_TOK) {
         const int total_rows = ModelConfig::HC_FLAT_DIM + ModelConfig::HIDDEN_SIZE; // 10,240
-        auto dispatch_ple = [&]<int MF>() {
-            ple_key_val_proj_decode_kernel<MF><<<total_rows / 8, 256, 0, stream>>>(
-                emb_f16, ple.key_proj, ple.value_proj, key_f32, val_f32);
-        };
-        switch (M) {
-            case 1: dispatch_ple.template operator()<1>(); break;
-            case 2: dispatch_ple.template operator()<2>(); break;
-            case 3: dispatch_ple.template operator()<3>(); break;
-            case 4: dispatch_ple.template operator()<4>(); break;
-            case 5: dispatch_ple.template operator()<5>(); break;
-            case 6: dispatch_ple.template operator()<6>(); break;
-            case 7: dispatch_ple.template operator()<7>(); break;
-            default: dispatch_ple.template operator()<8>(); break;
+        for (int off = 0; off < M; off += 8) {
+            const int mb = std::min(8, M - off);
+            auto dispatch_ple = [&]<int MF>() {
+                ple_key_val_proj_decode_kernel<MF><<<total_rows / 8, 256, 0, stream>>>(
+                    emb_f16 + static_cast<size_t>(off) * ModelConfig::PLE_EMBED_DIM,
+                    ple.key_proj, ple.value_proj,
+                    key_f32 + static_cast<size_t>(off) * ModelConfig::HC_FLAT_DIM,
+                    val_f32 + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE);
+            };
+            switch (mb) {
+                case 1: dispatch_ple.template operator()<1>(); break;
+                case 2: dispatch_ple.template operator()<2>(); break;
+                case 3: dispatch_ple.template operator()<3>(); break;
+                case 4: dispatch_ple.template operator()<4>(); break;
+                case 5: dispatch_ple.template operator()<5>(); break;
+                case 6: dispatch_ple.template operator()<6>(); break;
+                case 7: dispatch_ple.template operator()<7>(); break;
+                default: dispatch_ple.template operator()<8>(); break;
+            }
         }
+        ple_norm_dot_gate_kernel<float><<<grid_mh, 256, 0, stream>>>(
+            key_f32, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
+        ple_gate_and_conv_norm_kernel<float><<<grid_mh, 256, 0, stream>>>(
+            gate_alpha, val_f32, ple.norm_conv_p1, gated_f32, normed_conv, M);
     } else {
         cublasSetStream(cublas, stream);
         float alpha = 1.0f, beta = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+        // On AMD HIP, FP16 output with FP32 accumulation avoids rocBLAS's 6.8x slower F16->F32 fallback!
+        half* key_f16 = reinterpret_cast<half*>(key_f32);
+        half* val_f16 = reinterpret_cast<half*>(val_f32);
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::HC_FLAT_DIM, M, ModelConfig::PLE_EMBED_DIM,
+                     &alpha,
+                     ple.key_proj, CUDA_R_16F, ModelConfig::PLE_EMBED_DIM,
+                     emb_f16, CUDA_R_16F, ModelConfig::PLE_EMBED_DIM,
+                     &beta,
+                     key_f16, CUDA_R_16F, ModelConfig::HC_FLAT_DIM,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                     ModelConfig::HIDDEN_SIZE, M, ModelConfig::PLE_EMBED_DIM,
+                     &alpha,
+                     ple.value_proj, CUDA_R_16F, ModelConfig::PLE_EMBED_DIM,
+                     emb_f16, CUDA_R_16F, ModelConfig::PLE_EMBED_DIM,
+                     &beta,
+                     val_f16, CUDA_R_16F, ModelConfig::HIDDEN_SIZE,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        ple_norm_dot_gate_kernel<half><<<grid_mh, 256, 0, stream>>>(
+            key_f16, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
+        ple_gate_and_conv_norm_kernel<half><<<grid_mh, 256, 0, stream>>>(
+            gate_alpha, val_f16, ple.norm_conv_p1, gated_f32, normed_conv, M);
+#else
         cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                      ModelConfig::HC_FLAT_DIM, M, ModelConfig::PLE_EMBED_DIM,
                      &alpha,
@@ -486,14 +598,12 @@ void launch_ple_engram_forward(
                      &beta,
                      val_f32, CUDA_R_32F, ModelConfig::HIDDEN_SIZE,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        ple_norm_dot_gate_kernel<float><<<grid_mh, 256, 0, stream>>>(
+            key_f32, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
+        ple_gate_and_conv_norm_kernel<float><<<grid_mh, 256, 0, stream>>>(
+            gate_alpha, val_f32, ple.norm_conv_p1, gated_f32, normed_conv, M);
+#endif
     }
-
-    // 3. Norm key/query -> per-stream dot -> signed_sqrt gate -> gated value -> conv norm
-    dim3 grid_mh(M, ModelConfig::HC_MULT);
-    ple_norm_dot_gate_kernel<<<grid_mh, 256, 0, stream>>>(
-        key_f32, streams_f32, ple.norm_key_p1, ple.norm_query_p1, gate_alpha, M);
-    ple_gate_and_conv_norm_kernel<<<grid_mh, 256, 0, stream>>>(
-        gate_alpha, val_f32, ple.norm_conv_p1, gated_f32, normed_conv, M);
 
     // Save normed_conv into replay ring during speculative verify for exact partial-accept rollback
     if (speculative_verify && M <= DualSlotRecurrentState::MAX_VERIFY_TOK) {
@@ -504,18 +614,23 @@ void launch_ple_engram_forward(
     }
 
     // 4. Dilated conv1d (k=4, dil=3, state_len=9) + SiLU + add into streams in-place
-    const half* conv_in = state.ple_conv[state.committed];
-    half* conv_out = speculative_verify ? state.ple_conv[state.working] : state.ple_conv[state.committed];
-    if (M > 8) {
-        ple_dilated_conv_add_prefill_kernel<<<dim3(ModelConfig::HC_FLAT_DIM / 256, M), 256, 0, stream>>>(
-            normed_conv, gated_f32, ple.conv1d, conv_in, streams_f32, M, reset_per_64, span_reset_mask);
-        if (!reset_per_64) {
-            ple_conv_update_tail_kernel<<<ModelConfig::HC_FLAT_DIM / 256, 256, 0, stream>>>(
-                normed_conv, conv_in, conv_out, M);
-        }
+    if (batch_ple_conv_ptrs != nullptr) {
+        ple_dilated_conv_add_batch_kernel<<<dim3(ModelConfig::HC_FLAT_DIM / 256, M), 256, 0, stream>>>(
+            normed_conv, gated_f32, ple.conv1d, batch_ple_conv_ptrs, streams_f32, M);
     } else {
-        ple_dilated_conv_add_kernel<<<ModelConfig::HC_FLAT_DIM / 256, 256, 0, stream>>>(
-            normed_conv, gated_f32, ple.conv1d, conv_in, conv_out, streams_f32, M, d_branch_b_idx);
+        const half* conv_in = state.ple_conv[state.committed];
+        half* conv_out = speculative_verify ? state.ple_conv[state.working] : state.ple_conv[state.committed];
+        if (M > DualSlotRecurrentState::MAX_VERIFY_TOK) {
+            ple_dilated_conv_add_prefill_kernel<<<dim3(ModelConfig::HC_FLAT_DIM / 256, M), 256, 0, stream>>>(
+                normed_conv, gated_f32, ple.conv1d, conv_in, streams_f32, M, reset_per_64, span_reset_mask);
+            if (!reset_per_64) {
+                ple_conv_update_tail_kernel<<<ModelConfig::HC_FLAT_DIM / 256, 256, 0, stream>>>(
+                    normed_conv, conv_in, conv_out, M);
+            }
+        } else {
+            ple_dilated_conv_add_kernel<<<ModelConfig::HC_FLAT_DIM / 256, 256, 0, stream>>>(
+                normed_conv, gated_f32, ple.conv1d, conv_in, conv_out, streams_f32, M, d_branch_b_idx);
+        }
     }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());

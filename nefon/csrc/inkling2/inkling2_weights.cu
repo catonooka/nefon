@@ -308,16 +308,47 @@ void load_f32_host(const SafetensorsLoader& st, const std::string& name, std::ve
     }
 }
 
+void quantize_message_gate_i8(
+    MessageGateWeights& dst,
+    int hidden_size,
+    int gate_rank,
+    const std::string& tag,
+    StaticGpuArena& arena,
+    cudaStream_t stream)
+{
+    const char* env_bf16 = std::getenv("NEFON_INK2_MG_BF16");
+    if (env_bf16 && env_bf16[0] == '1') return;
+    const size_t down_elems   = size_t(gate_rank) * (2 * hidden_size);
+    const size_t fg_elems     = size_t(hidden_size) * gate_rank;
+    const size_t needed_bytes = down_elems + 2 * fg_elems + (size_t(gate_rank) + 2 * hidden_size) * sizeof(float) + (64ULL << 20);
+    if (arena.remaining() < needed_bytes) return;
+
+    dst.down_i8.w     = arena.alloc_typed<int8_t>(down_elems, (tag + ".down.i8").c_str());
+    dst.down_i8.scale = arena.alloc_typed<float>(gate_rank, (tag + ".down.i8s").c_str());
+    launch_quantize_bf16_to_i8_rowwise(dst.down_weight, dst.down_i8.w, dst.down_i8.scale, gate_rank, 2 * hidden_size, stream);
+
+    dst.forget_i8.w     = arena.alloc_typed<int8_t>(fg_elems, (tag + ".forget.i8").c_str());
+    dst.forget_i8.scale = arena.alloc_typed<float>(hidden_size, (tag + ".forget.i8s").c_str());
+    launch_quantize_bf16_to_i8_rowwise(dst.forget_weight, dst.forget_i8.w, dst.forget_i8.scale, hidden_size, gate_rank, stream);
+
+    dst.gain_i8.w     = arena.alloc_typed<int8_t>(fg_elems, (tag + ".gain.i8").c_str());
+    dst.gain_i8.scale = arena.alloc_typed<float>(hidden_size, (tag + ".gain.i8s").c_str());
+    launch_quantize_bf16_to_i8_rowwise(dst.gain_weight, dst.gain_i8.w, dst.gain_i8.scale, hidden_size, gate_rank, stream);
+}
+
 void load_message_gate(
     const SafetensorsLoader& st,
     const std::string& prefix,
     MessageGateWeights& dst,
+    int hidden_size,
+    int gate_rank,
     StaticGpuArena& arena,
     cudaStream_t stream)
 {
     dst.down_weight   = load_bf16(st, prefix + ".down_weight", arena, stream);
-    dst.forget_weight = load_f32(st, prefix + ".forget_weight", arena, stream);
-    dst.gain_weight   = load_f32(st, prefix + ".gain_weight", arena, stream);
+    dst.forget_weight = load_bf16(st, prefix + ".forget_weight", arena, stream);
+    dst.gain_weight   = load_bf16(st, prefix + ".gain_weight", arena, stream);
+    quantize_message_gate_i8(dst, hidden_size, gate_rank, prefix, arena, stream);
 }
 
 } // namespace
@@ -468,10 +499,10 @@ void Inkling2Weights::load(const std::string& model_dir, StaticGpuArena& arena, 
 
         // Cross-loop controllers
         if (lw.is_loop_core) {
-            load_message_gate(st, lp + ".controllers.attn", lw.ctrl_q,   arena, stream);
-            load_message_gate(st, lp + ".controllers.k",    lw.ctrl_k,   arena, stream);
-            load_message_gate(st, lp + ".controllers.v",    lw.ctrl_v,   arena, stream);
-            load_message_gate(st, lp + ".controllers.mlp",  lw.ctrl_mlp, arena, stream);
+            load_message_gate(st, lp + ".controllers.attn", lw.ctrl_q,   H, cfg.gate_rank, arena, stream);
+            load_message_gate(st, lp + ".controllers.k",    lw.ctrl_k,   H, cfg.gate_rank, arena, stream);
+            load_message_gate(st, lp + ".controllers.v",    lw.ctrl_v,   H, cfg.gate_rank, arena, stream);
+            load_message_gate(st, lp + ".controllers.mlp",  lw.ctrl_mlp, H, cfg.gate_rank, arena, stream);
         }
 
         // MoE Router
@@ -1066,8 +1097,9 @@ void Inkling2Weights::load_gguf(const std::string& gguf_path, StaticGpuArena& ar
         if (lw.is_loop_core) {
             auto load_ctrl = [&](const std::string& tag, MessageGateWeights& dst) {
                 dst.down_weight   = gg_copy_bf16(b + "loop_" + tag + "_down.weight");
-                dst.forget_weight = gg_copy_f32(b + "loop_" + tag + "_forget.weight");
-                dst.gain_weight   = gg_copy_f32(b + "loop_" + tag + "_gain.weight");
+                dst.forget_weight = gg_copy_bf16(b + "loop_" + tag + "_forget.weight");
+                dst.gain_weight   = gg_copy_bf16(b + "loop_" + tag + "_gain.weight");
+                quantize_message_gate_i8(dst, H, cfg.gate_rank, b + "loop_" + tag, arena, stream);
             };
             load_ctrl("attn", lw.ctrl_q);
             load_ctrl("k",    lw.ctrl_k);

@@ -314,9 +314,12 @@ int main() {
             float sum = 0.0f;
             for (int k = 0; k < K; ++k) sum += raw_sc[sc[k].second];
             for (int k = 0; k < K; ++k) {
-                if (h_idx[t * K + k] != sc[k].second) ok = false;
                 float ref_w = raw_sc[sc[k].second] / (sum + 1e-20f) * 8.0f;
-                if (std::fabs(h_w[t * K + k] - ref_w) > 1e-5f) ok = false;
+                if (h_idx[t * K + k] != sc[k].second || std::fabs(h_w[t * K + k] - ref_w) > 1e-5f) {
+                    std::fprintf(stderr, "  TopKRouter mismatch t=%d k=%d: got=(%d, %.7f) ref=(%d, %.7f)\n",
+                                 t, k, h_idx[t * K + k], h_w[t * K + k], sc[k].second, ref_w);
+                    ok = false;
+                }
             }
         }
         check(ok, "TopKRouter (128 experts, top-8, bias, scale=8.0) matches reference");

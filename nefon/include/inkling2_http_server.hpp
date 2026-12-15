@@ -34,6 +34,7 @@ struct Inkling2GenResult {
     double decode_ms = 0.0;
     int spec_steps = 0;
     int spec_accepted_total = 0;
+    int batch_steps = 0;
     bool aborted = false;
 };
 
@@ -46,7 +47,9 @@ public:
                        DSparkDrafter* dspark = nullptr,
                        DFlash2Drafter* dflash2 = nullptr,
                        bool is_igpu = false,
-                       std::string session_file = {});
+                       std::string session_file = {},
+                       bool use_photon = false);
+    ~Inkling2HttpServer();
 
     void run();
     void stop();
@@ -62,7 +65,8 @@ private:
 
     // Exact rejection-sampling verification for a deterministic draft token at temperature > 0.
     // Returns true if `draft_tok` is accepted; otherwise sets `resample_tok` from the exact
-    // residual distribution (p_target with draft_tok zeroed out and renormalized).
+    // residual distribution (norm(max(0, p_target - q_draft)) when q_ids/q_probs are given,
+    // or p_target with draft_tok zeroed for deterministic drafters).
     bool verify_draft_token_stochastic(
         const float* logits,
         int vocab_size,
@@ -71,7 +75,10 @@ private:
         float top_p,
         int top_k,
         uint64_t& rng_state,
-        int32_t& resample_tok) const;
+        int32_t& resample_tok,
+        const int32_t* q_ids = nullptr,
+        const float* q_probs = nullptr,
+        int q_count = 0) const;
 
     // Lossless multi-turn prefix cache helper (must be called under gen_mtx_).
     // Returns number of prefix tokens reused without recomputation.
@@ -102,6 +109,7 @@ private:
     DSparkDrafter* dspark_ = nullptr;
     DFlash2Drafter* dflash2_ = nullptr;
     bool is_igpu_ = false;
+    bool use_photon_ = false;
     std::string session_file_;
     std::mutex gen_mtx_;
     std::vector<int32_t> cached_tokens_;
@@ -128,6 +136,9 @@ private:
     int32_t tok_end_msg_ = -1;
     int32_t tok_model_ = -1;
     std::vector<int32_t> forced_close_think_;
+    struct BatchScheduler;
+    std::unique_ptr<BatchScheduler> scheduler_;
+    std::atomic<int> exclusive_waiters_{0};
 };
 
 } // namespace inkling2

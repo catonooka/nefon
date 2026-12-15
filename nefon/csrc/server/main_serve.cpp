@@ -105,6 +105,7 @@ int main(int argc, char** argv) {
             if (opt.prefill_chunk > 0) {
                 iopt.max_chunk_tokens = opt.prefill_chunk;
             }
+            iopt.max_batch_slots = opt.ecfg.max_batch_slots;
             if (opt.vram_arena_explicit && opt.ecfg.vram_arena_mib > 0) {
                 iopt.vram_budget_bytes = opt.ecfg.vram_arena_mib << 20;
             } else {
@@ -139,13 +140,27 @@ int main(int argc, char** argv) {
                     : (iopt.kvarn_mode == kvarn::KVarNMode::K4V4) ? (18ULL * 288)
                     : (18ULL * 544);
                 const size_t kv_est = size_t(iopt.max_seq_len) * bytes_per_tok;
-                const size_t scratch_est = 2100ULL << 20; // chunk scratch + SWA-512 rings + conv states + 2 snaps
+                int est_batch = iopt.max_batch_slots;
+                if (est_batch == 0) {
+                    if (const char* env_mb = std::getenv("NEFON_MAX_BATCH"); env_mb && env_mb[0]) {
+                        est_batch = std::atoi(env_mb);
+                    } else {
+                        cudaDeviceProp p_est{};
+                        (void)cudaGetDeviceProperties(&p_est, iopt.device_id);
+                        est_batch = (p_est.integrated == 0 && !bf16_kv && iopt.kvarn_mode == kvarn::KVarNMode::OFF && iopt.max_seq_len >= 8192) ? 4 : 1;
+                    }
+                }
+                const size_t batch_extra_est = (est_batch > 1) ? (size_t(est_batch - 1) * (48ULL << 20)) : 0;
+                const size_t scratch_est = (2100ULL << 20) + batch_extra_est; // chunk scratch + SWA-512 rings + conv states + 2 snaps + batch slots
+                const bool has_embedded_dspark =
+                    (!is_gguf && inkling2::DSparkDrafter::has_embedded_safetensors(resolved_model));
                 size_t drafter_est = 0;
                 if (std::getenv("NEFON_NO_DFLASH2") == nullptr &&
                     std::filesystem::exists(df2_path, ec)) {
                     drafter_est = 640ULL << 20;
                 } else if (std::getenv("NEFON_NO_DSPARK") == nullptr &&
-                           std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec)) {
+                           (std::filesystem::exists(tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf", ec) ||
+                            has_embedded_dspark)) {
                     drafter_est = 1280ULL << 20;
                 }
                 const size_t headroom = 384ULL << 20;
@@ -175,8 +190,14 @@ int main(int argc, char** argv) {
                     const bool force_on  = (std::getenv("NEFON_DSPARK") != nullptr);
                     const bool force_off = (std::getenv("NEFON_NO_DSPARK") != nullptr);
                     const bool want_dspark = force_on || (!force_off && !is_igpu);
-                    const std::string dspark_path = tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf";
-                    if (want_dspark && std::filesystem::exists(dspark_path)) {
+                    const std::string dspark_gguf = tok_dir + "/dspark-Inkling-2-Mini-Q8_0.gguf";
+                    const std::string dspark_path =
+                        std::filesystem::exists(dspark_gguf)
+                            ? dspark_gguf
+                            : ((!is_gguf && inkling2::DSparkDrafter::has_embedded_safetensors(resolved_model))
+                                   ? resolved_model
+                                   : std::string());
+                    if (want_dspark && !dspark_path.empty()) {
                         dspark.init(dspark_path, engine, iopt.max_seq_len);
                         engine.enable_tap_capture(true);
                         engine.set_tap_callback([&dspark](float* const taps[4], int p0, int M) {
@@ -206,7 +227,10 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file));
+            const bool ink2_photon = (opt.prefill_profile == "photon" ||
+                                      opt.prefill_profile == "photon-dsa" ||
+                                      opt.prefill_profile == "photon-dsa-fast");
+            inkling2::Inkling2HttpServer server(engine, tok, opt.scfg, dspark_ptr, dflash2_ptr, is_igpu, std::move(session_file), ink2_photon);
             g_inkling2_server = &server;
             std::signal(SIGPIPE, SIG_IGN);
             std::signal(SIGINT, on_signal);

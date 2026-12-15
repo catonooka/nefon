@@ -59,7 +59,9 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     } else if (opt.prefill_profile == "lossless") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
+#if !defined(NEFON_USE_HIP)
         setenv("HF_MOE_TILE_M", "32", 1);
+#endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         unsetenv("NEFON_INK2_PHOTON");
     } else if (opt.prefill_profile == "photon") {
@@ -67,14 +69,18 @@ inline void apply_serve_cli_env(const ServeCliOptions& opt) {
     } else if (opt.prefill_profile == "photon-dsa") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
+#if !defined(NEFON_USE_HIP)
         setenv("HF_MOE_TILE_M", "32", 1);
+#endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         setenv("HF_PHOTON_DSA", "1", 1);
         setenv("NEFON_INK2_PHOTON", "1", 1);
     } else if (opt.prefill_profile == "photon-dsa-fast") {
         setenv("HF_PREFILL_CHUNK", "2048", 1);
         setenv("HF_EXL3_CUBLAS", "3", 1);
+#if !defined(NEFON_USE_HIP)
         setenv("HF_MOE_TILE_M", "32", 1);
+#endif
         setenv("HF_MOE_FUSED_GATHER", "1", 1);
         setenv("HF_PHOTON_DSA", "1", 1);
         setenv("HF_PHOTON_DSA_MIN_TAIL", "12288", 1);
@@ -286,6 +292,11 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--memory-dir") opt.scfg.memory_dir = next();
         else if (a == "--memory-acl") opt.scfg.memory_acl = next();
         else if (a == "--memory-acl-strict-chat") opt.scfg.memory_acl_strict_chat = true;
+        else if (a == "--max-batch") {
+            int mb = std::stoi(next());
+            if (mb < 1 || mb > 8) throw std::invalid_argument("--max-batch must be in [1, 8]");
+            opt.ecfg.max_batch_slots = mb;
+        }
         else if (a == "--kv-cache") {
             std::string v = next();
             if (v != "int8" && v != "kvarn-k4v2" && v != "kvarn_k4v2_g128" && v != "k4v2" &&
@@ -334,7 +345,7 @@ inline void print_serve_usage() {
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
-                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] "
+                "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"

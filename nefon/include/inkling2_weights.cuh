@@ -12,15 +12,18 @@
 namespace hf {
 namespace inkling2 {
 
-struct MessageGateWeights {
-    __nv_bfloat16* down_weight = nullptr; // [gate_rank, 2 * H] BF16
-    float* forget_weight       = nullptr; // [H, gate_rank] FP32
-    float* gain_weight         = nullptr; // [H, gate_rank] FP32
-};
-
 struct Int8Matrix {
     int8_t* w     = nullptr; // [N, K] INT8
     float*  scale = nullptr; // [N] FP32 per-row scale
+};
+
+struct MessageGateWeights {
+    __nv_bfloat16* down_weight   = nullptr; // [gate_rank, 2 * H] BF16
+    __nv_bfloat16* forget_weight = nullptr; // [H, gate_rank] BF16
+    __nv_bfloat16* gain_weight   = nullptr; // [H, gate_rank] BF16
+    Int8Matrix     down_i8{};               // [gate_rank, 2 * H] per-row INT8 decode shadow
+    Int8Matrix     forget_i8{};             // [H, gate_rank] per-row INT8 decode shadow
+    Int8Matrix     gain_i8{};               // [H, gate_rank] per-row INT8 decode shadow
 };
 
 struct Q4Matrix {

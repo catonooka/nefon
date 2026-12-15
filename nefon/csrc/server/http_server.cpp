@@ -12,12 +12,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <thread>
 
 namespace hf {
 
@@ -576,6 +579,345 @@ void OpenAiHttpServer::stop() {
     }
 }
 
+struct BatchJob {
+    std::vector<int64_t> prompt_ids;
+    int system_prefix_len = 0;
+    Hash128 tenant_salt{};
+    SamplingParams sp{};
+    int max_tokens = 256;
+    bool has_explicit_seed = false;
+    bool is_anthropic = false;
+    uint64_t rseq = 0;
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<int64_t> token_q;
+    bool prefill_done = false;
+    int  restored_tokens = 0;
+    double prefill_ms = 0.0;
+    bool done = false;
+    bool cancelled_by_engine = false;
+    std::string error_msg;
+    int spec_steps = 0;
+    int spec_accepted = 0;
+    int m1_steps = 0;
+    int batch_steps = 0;
+
+    std::atomic<bool> cancel{false};
+
+    bool pop_next(int64_t& out_tok) {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv.wait(lk, [&]() { return !token_q.empty() || done; });
+        if (!token_q.empty()) {
+            out_tok = token_q.front();
+            token_q.pop_front();
+            return true;
+        }
+        if (cancelled_by_engine) throw RequestCancelled();
+        if (!error_msg.empty()) throw std::runtime_error(error_msg);
+        return false;
+    }
+};
+
+struct OpenAiHttpServer::BatchScheduler {
+    OpenAiHttpServer& owner;
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<BatchJob>> pending;
+    bool stop_flag = false;
+    std::thread worker;
+
+    struct ActiveSlot {
+        int slot = 0;
+        std::shared_ptr<BatchJob> job;
+        int64_t pending_tok = 0;
+        uint64_t step_ctr = 1;
+        int emitted = 0;
+        bool was_batched = false;
+        AdaptiveSpecController spec;
+        int spec_bucket = 0;
+    };
+
+    explicit BatchScheduler(OpenAiHttpServer& o) : owner(o) {}
+
+    ~BatchScheduler() { stop_and_join(); }
+
+    void start() {
+        stop_flag = false;
+        worker = std::thread([this]() { loop(); });
+    }
+
+    void stop_and_join() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop_flag = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+
+    void submit(std::shared_ptr<BatchJob> job) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            pending.push_back(std::move(job));
+        }
+        cv.notify_one();
+    }
+
+    void wake() { cv.notify_all(); }
+
+    void finish_job(const std::shared_ptr<BatchJob>& job, bool cancelled, const std::string& err = {}) {
+        std::lock_guard<std::mutex> jlk(job->mtx);
+        if (cancelled) job->cancelled_by_engine = true;
+        if (!err.empty()) job->error_msg = err;
+        job->done = true;
+        job->cv.notify_all();
+    }
+
+    void loop() {
+        (void)cudaSetDevice(owner.cfg_.device_id);
+        const int max_slots = owner.engine_.max_batch_slots();
+        const int slot_cap  = owner.engine_.slot_kv_cap();
+        std::vector<ActiveSlot> active;
+        std::vector<bool> slot_used(static_cast<size_t>(max_slots), false);
+
+        auto pick_free_slot = [&]() -> int {
+            for (int s = 0; s < max_slots; ++s) {
+                if (!slot_used[static_cast<size_t>(s)]) return s;
+            }
+            return -1;
+        };
+
+        auto evict_idx = [&](size_t idx, bool cancelled = false, const std::string& err = {}) {
+            auto& a = active[idx];
+            {
+                std::lock_guard<std::mutex> jlk(a.job->mtx);
+                a.job->spec_steps    = a.spec.total_spec_steps;
+                a.job->spec_accepted = a.spec.total_accepted;
+                a.job->m1_steps      = a.spec.total_m1_steps;
+                if (cancelled) a.job->cancelled_by_engine = true;
+                if (!err.empty()) a.job->error_msg = err;
+                a.job->done = true;
+                a.job->cv.notify_all();
+            }
+            if (!a.was_batched && a.spec.m1_seeded) {
+                owner.calibrated_m1_ms_[a.spec_bucket] = a.spec.m1_ms_per_tok;
+            }
+            slot_used[static_cast<size_t>(a.slot)] = false;
+            active.erase(active.begin() + static_cast<std::ptrdiff_t>(idx));
+        };
+
+        for (;;) {
+            // Wait for work when idle (do not hold gen_mtx_ while idle!)
+            if (active.empty()) {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&]() {
+                    return stop_flag || (!pending.empty() && owner.exclusive_waiters_.load(std::memory_order_acquire) == 0);
+                });
+                if (stop_flag && pending.empty()) break;
+                if (pending.empty()) continue;
+            }
+
+            // Hold gen_mtx_ for the duration of an active batch; release when active drains
+            std::unique_lock<std::mutex> glk(owner.gen_mtx_);
+            BusyGuard bg(owner.busy_);
+
+            while (true) {
+                // 1. Evict cancelled active jobs
+                for (size_t i = active.size(); i-- > 0;) {
+                    auto& a = active[i];
+                    if (a.job->cancel.load(std::memory_order_acquire)) {
+                        evict_idx(i, false);
+                    }
+                }
+
+                // 2. Admit pending jobs into free slots (stop admitting once an exclusive waiter arrives)
+                while (static_cast<int>(active.size()) < max_slots) {
+                    if (owner.exclusive_waiters_.load(std::memory_order_acquire) > 0) break;
+                    std::shared_ptr<BatchJob> next_job;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (pending.empty()) break;
+                        next_job = std::move(pending.front());
+                        pending.pop_front();
+                    }
+                    if (next_job->cancel.load(std::memory_order_acquire)) {
+                        finish_job(next_job, false);
+                        continue;
+                    }
+                    const int s = pick_free_slot();
+                    if (s < 0) {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        pending.push_front(std::move(next_job));
+                        break;
+                    }
+                    slot_used[static_cast<size_t>(s)] = true;
+                    try {
+                        auto tp0 = std::chrono::steady_clock::now();
+                        int restored = 0;
+                        CancelScope cancel(owner.engine_, [next_job]() {
+                            return next_job->cancel.load(std::memory_order_acquire);
+                        });
+                        if (s == 0 && active.empty()) {
+                            restored = owner.engine_.prefill_with_prefix_cache(
+                                next_job->prompt_ids.data(),
+                                static_cast<int>(next_job->prompt_ids.size()),
+                                /*compute_logits=*/true, /*save_imprints=*/true,
+                                /*use_prefix_cache=*/true, next_job->system_prefix_len,
+                                next_job->tenant_salt);
+                        } else {
+                            owner.engine_.reset_slot(s);
+                            owner.engine_.prefill_slot(
+                                s, next_job->prompt_ids.data(),
+                                static_cast<int>(next_job->prompt_ids.size()), true);
+                        }
+                        const int64_t first_id = owner.engine_.sample_token_gpu(next_job->sp, 0);
+                        const double prefill_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tp0).count();
+                        const bool stop_now = owner.tok_.is_stop_token(first_id) || (1 >= next_job->max_tokens);
+                        {
+                            std::lock_guard<std::mutex> jlk(next_job->mtx);
+                            next_job->restored_tokens = restored;
+                            next_job->prefill_ms = prefill_ms;
+                            next_job->prefill_done = true;
+                            next_job->token_q.push_back(first_id);
+                            if (stop_now) next_job->done = true;
+                            next_job->cv.notify_all();
+                        }
+                        if (stop_now) {
+                            slot_used[static_cast<size_t>(s)] = false;
+                        } else {
+                            ActiveSlot as;
+                            as.slot = s;
+                            as.job = std::move(next_job);
+                            as.pending_tok = first_id;
+                            as.step_ctr = 1;
+                            as.emitted = 1;
+                            as.was_batched = (s != 0 || !active.empty());
+                            as.spec_bucket = (as.job->prompt_ids.size() >= 2048) ? 1 : 0;
+                            as.spec.init(owner.engine_.has_spec_drafter(), owner.engine_.spec_max_draft_k(),
+                                         as.job->sp.temperature, static_cast<int>(as.job->prompt_ids.size()),
+                                         as.job->has_explicit_seed, owner.calibrated_m1_ms_[as.spec_bucket]);
+                            active.push_back(std::move(as));
+                        }
+                    } catch (const RequestCancelled&) {
+                        slot_used[static_cast<size_t>(s)] = false;
+                        finish_job(next_job, true);
+                    } catch (const std::exception& e) {
+                        slot_used[static_cast<size_t>(s)] = false;
+                        finish_job(next_job, false, e.what());
+                    }
+                }
+
+                if (active.empty()) break;
+
+                // 3. Execute ONE decode step!
+                if (active.size() == 1 && active[0].slot == 0 && !active[0].was_batched) {
+                    // 100% unchanged single-stream speculative decode path (ZERO B=1 regression!)
+                    auto& a = active[0];
+                    if (owner.engine_.seq_len() + 1 > slot_cap) {
+                        evict_idx(0);
+                        continue;
+                    }
+                    try {
+                        auto ts0 = std::chrono::steady_clock::now();
+                        const int spec_room = (owner.engine_.has_dflash2() || owner.engine_.has_dfly2())
+                            ? (slot_cap - owner.engine_.seq_len() - 1)
+                            : std::min(slot_cap - owner.engine_.seq_len() - 1, owner.engine_.mtp_remaining_slots() - 1);
+                        const bool can_spec = (a.spec.use_spec || owner.engine_.has_ngram_lookup_match(a.pending_tok)) && (spec_room >= 1);
+                        bool finished = false;
+                        if (can_spec) {
+                            const int k_req = std::min(a.spec.cur_k, spec_room);
+                            auto r = owner.engine_.decode_step_speculative(a.pending_tok, k_req, a.job->sp, a.step_ctr++);
+                            double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                            const bool had_oh = owner.engine_.consume_step_overhead();
+                            {
+                                std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                for (int j = 0; j < r.num_emitted && !finished; ++j) {
+                                    const int64_t tid = r.emitted_tokens[j];
+                                    a.job->token_q.push_back(tid);
+                                    ++a.emitted;
+                                    if (owner.tok_.is_stop_token(tid) || a.emitted >= a.job->max_tokens) {
+                                        finished = true;
+                                    }
+                                }
+                                a.job->cv.notify_all();
+                            }
+                            a.pending_tok = r.emitted_tokens[r.num_emitted - 1];
+                            a.spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms, had_oh);
+                        } else {
+                            owner.engine_.forward_tokens(&a.pending_tok, 1, true);
+                            a.pending_tok = owner.engine_.sample_token_gpu(a.job->sp, a.step_ctr++);
+                            double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                            const bool had_oh = owner.engine_.consume_step_overhead();
+                            {
+                                std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                a.job->token_q.push_back(a.pending_tok);
+                                ++a.emitted;
+                                if (owner.tok_.is_stop_token(a.pending_tok) || a.emitted >= a.job->max_tokens) {
+                                    finished = true;
+                                }
+                                a.job->cv.notify_all();
+                            }
+                            a.spec.observe_m1(step_ms, had_oh);
+                        }
+                        if (finished) evict_idx(0);
+                    } catch (const std::exception& e) {
+                        evict_idx(0, false, e.what());
+                    }
+                } else {
+                    // Continuous-batching multi-slot decode step (B = 1..max_slots, single HIP Graph launch!)
+                    const int B = static_cast<int>(active.size());
+                    int32_t sids[HyperFoldEngine::MAX_BATCH_SLOTS];
+                    int64_t cur_toks[HyperFoldEngine::MAX_BATCH_SLOTS];
+                    SamplingParams sps[HyperFoldEngine::MAX_BATCH_SLOTS];
+                    uint64_t ctrs[HyperFoldEngine::MAX_BATCH_SLOTS];
+                    int64_t nxt_toks[HyperFoldEngine::MAX_BATCH_SLOTS];
+
+                    for (int m = 0; m < B; ++m) {
+                        active[m].was_batched = true;
+                        sids[m]     = active[m].slot;
+                        cur_toks[m] = active[m].pending_tok;
+                        sps[m]      = active[m].job->sp;
+                        ctrs[m]     = active[m].step_ctr++;
+                    }
+                    try {
+                        owner.engine_.forward_batch_decode(sids, cur_toks, sps, ctrs, B, nxt_toks);
+                        std::vector<size_t> to_evict;
+                        for (int m = 0; m < B; ++m) {
+                            auto& a = active[m];
+                            const int64_t tid = nxt_toks[m];
+                            a.pending_tok = tid;
+                            ++a.emitted;
+                            const bool finished = owner.tok_.is_stop_token(tid) ||
+                                                  a.emitted >= a.job->max_tokens ||
+                                                  owner.engine_.slot_seq_len(a.slot) + 1 >= slot_cap;
+                            {
+                                std::lock_guard<std::mutex> jlk(a.job->mtx);
+                                ++a.job->batch_steps;
+                                a.job->token_q.push_back(tid);
+                                a.job->cv.notify_all();
+                            }
+                            if (finished) to_evict.push_back(static_cast<size_t>(m));
+                        }
+                        for (size_t k = to_evict.size(); k-- > 0;) {
+                            evict_idx(to_evict[k]);
+                        }
+                    } catch (const std::exception& e) {
+                        for (size_t i = active.size(); i-- > 0;) {
+                            evict_idx(i, false, e.what());
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+OpenAiHttpServer::~OpenAiHttpServer() {
+    if (scheduler_) scheduler_->stop_and_join();
+}
+
 void OpenAiHttpServer::run() {
     std::signal(SIGPIPE, SIG_IGN);
 #if defined(SIGHUP)
@@ -589,6 +931,30 @@ void OpenAiHttpServer::run() {
     svr.set_write_timeout(600, 0);
     svr.set_keep_alive_timeout(30);
     svr.set_payload_max_length(64ULL << 20); // 64 MiB JSON body for 400K..2M prompts
+
+    if (engine_.max_batch_slots() > 1) {
+        scheduler_ = std::make_unique<BatchScheduler>(*this);
+        scheduler_->start();
+    }
+    struct SchedStopGuard {
+        std::unique_ptr<BatchScheduler>& s;
+        ~SchedStopGuard() { if (s) { s->stop_and_join(); s.reset(); } }
+    } sched_stop_guard{scheduler_};
+
+    struct ExclusiveGuard {
+        std::atomic<int>& waiters;
+        BatchScheduler* sched;
+        std::unique_lock<std::mutex> lk;
+        ExclusiveGuard(std::atomic<int>& w, std::mutex& m, BatchScheduler* sc) : waiters(w), sched(sc) {
+            waiters.fetch_add(1, std::memory_order_acq_rel);
+            lk = std::unique_lock<std::mutex>(m);
+            waiters.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        ~ExclusiveGuard() {
+            if (lk.owns_lock()) lk.unlock();
+            if (sched) sched->wake();
+        }
+    };
 
     const auto effective_max_ctx = [&]() -> int {
         int cap = engine_.total_context_capacity();
@@ -623,6 +989,7 @@ void OpenAiHttpServer::run() {
 #endif
             {"model_id", cfg_.model_id},
             {"kv_cache", engine_.kv_cache_mode_name()},
+            {"max_batch_slots", engine_.max_batch_slots()},
             {"drafter", drafter},
             {"photon_enabled", engine_.has_photon()},
             {"web_fetch_enabled", cfg_.web_fetch_enabled},
@@ -1003,7 +1370,143 @@ void OpenAiHttpServer::run() {
         const int64_t created = static_cast<int64_t>(std::time(nullptr));
 
         if (!stream) {
-            std::lock_guard<std::mutex> lk(gen_mtx_);
+            const bool can_batch = (scheduler_ != nullptr) &&
+                                   (engine_.max_batch_slots() > 1) &&
+                                   !has_visuals &&
+                                   forced_tool_ids.empty() &&
+                                   (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
+                                   (static_cast<int>(prompt_ids.size()) + max_tokens + 16 <= engine_.slot_kv_cap());
+            if (can_batch) {
+                try {
+                    auto t_start = std::chrono::steady_clock::now();
+                    auto job = std::make_shared<BatchJob>();
+                    job->prompt_ids = std::move(prompt_ids);
+                    job->system_prefix_len = static_cast<int>(chat_.system_prefix_len(job->prompt_ids.data(), job->prompt_ids.size()));
+                    job->tenant_salt = req_tenant_salt;
+                    job->sp.temperature = temperature;
+                    job->sp.top_p = top_p;
+                    job->sp.top_k = top_k;
+                    job->sp.seed = seed;
+                    job->max_tokens = max_tokens;
+                    job->has_explicit_seed = has_explicit_seed;
+                    job->is_anthropic = false;
+                    job->rseq = rseq;
+
+                    scheduler_->submit(job);
+
+                    ThinkSplit splitter(start_in_think);
+                    Utf8StreamDecoder utf8;
+                    std::string acc_reasoning, acc_content;
+                    if (prefill_forced_tool) acc_content = forced_tool_text;
+                    std::string finish_reason = "length";
+                    int out_tokens = 0;
+                    auto t_prefill = t_start;
+
+                    int64_t tok_id = 0;
+                    while (job->pop_next(tok_id)) {
+                        if (out_tokens == 0) t_prefill = std::chrono::steady_clock::now();
+                        if (req.is_connection_closed()) {
+                            finish_reason = "stop";
+                            job->cancel.store(true, std::memory_order_release);
+                            scheduler_->wake();
+                            break;
+                        }
+                        ++out_tokens;
+                        telemetry_.add_output_tokens(1);
+                        if (tok_.is_stop_token(tok_id)) {
+                            finish_reason = "stop";
+                            job->cancel.store(true, std::memory_order_release);
+                            scheduler_->wake();
+                            break;
+                        }
+                        std::string piece = utf8.push(tok_.decode_one(tok_id, false));
+                        auto [dr, dc] = splitter.feed(piece);
+                        acc_reasoning += dr;
+                        acc_content += dc;
+                        size_t cut = std::string::npos;
+                        if (!stops.empty() && has_stop_match(acc_content, stops, cut)) {
+                            acc_content.resize(cut);
+                            finish_reason = "stop";
+                            job->cancel.store(true, std::memory_order_release);
+                            scheduler_->wake();
+                            break;
+                        }
+                        if (out_tokens >= max_tokens) {
+                            job->cancel.store(true, std::memory_order_release);
+                            scheduler_->wake();
+                            break;
+                        }
+                    }
+
+                    std::string rem = utf8.flush();
+                    if (!rem.empty()) {
+                        auto [dr, dc] = splitter.feed(rem);
+                        acc_reasoning += dr;
+                        acc_content += dc;
+                    }
+                    auto [fr, fc] = splitter.finish();
+                    acc_reasoning += fr;
+                    acc_content += fc;
+
+                    auto t_end = std::chrono::steady_clock::now();
+                    int restored = 0, spec_steps = 0, spec_accepted = 0, m1_steps = 0, batch_steps = 0;
+                    double prefill_ms = 0.0;
+                    {
+                        std::lock_guard<std::mutex> jlk(job->mtx);
+                        restored = job->restored_tokens;
+                        prefill_ms = job->prefill_ms > 0.0 ? job->prefill_ms : std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
+                        spec_steps = job->spec_steps;
+                        spec_accepted = job->spec_accepted;
+                        m1_steps = job->m1_steps;
+                        batch_steps = job->batch_steps;
+                    }
+                    double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
+                    double dec_tps = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
+
+                    std::string clean_content;
+                    nlohmann::json tool_calls;
+                    parse_tool_calls_if_enabled(acc_content, clean_content, tool_calls, tools, call_prefix);
+                    enforce_tool_call_cap(tool_calls, allow_parallel);
+                    if (!tool_calls.empty()) finish_reason = "tool_calls";
+
+                    nlohmann::json msg = {{"role", "assistant"}, {"content", clean_content}};
+                    if (!acc_reasoning.empty()) msg["reasoning_content"] = acc_reasoning;
+                    if (!tool_calls.empty()) msg["tool_calls"] = tool_calls;
+
+                    nlohmann::json resp = {
+                        {"id", req_id}, {"object", "chat.completion"}, {"created", created}, {"model", cfg_.model_id},
+                        {"choices", {{{"index", 0}, {"message", msg}, {"finish_reason", finish_reason}}}},
+                        {"usage", make_openai_usage(job->prompt_ids.size(), out_tokens, restored)},
+                        {"timings", {
+                            {"prompt_ms", prefill_ms}, {"visual_ms", visual_ms},
+                            {"prompt_per_second", job->prompt_ids.size() * 1000.0 / std::max(prefill_ms, 0.001)},
+                            {"predicted_ms", decode_ms}, {"predicted_per_second", dec_tps},
+                            {"prefix_cached_tokens", restored},
+                            {"spec_steps", spec_steps}, {"m1_steps", m1_steps}, {"batch_steps", batch_steps},
+                            {"avg_accepted", spec_steps > 0 ? double(spec_accepted) / spec_steps : 0.0}
+                        }}
+                    };
+                    res.set_content(resp.dump(), "application/json");
+                    record_request(job->prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                                   spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
+                                   rseq, "openai", false);
+                    std::fprintf(stderr,
+                        "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d bat=%d acc=%.2f | T=%.2f stream=0\n",
+                        static_cast<unsigned long long>(rseq), job->prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms,
+                        spec_steps, m1_steps, batch_steps,
+                        spec_steps > 0 ? double(spec_accepted) / spec_steps : 0.0, double(job->sp.temperature));
+                } catch (const RequestCancelled&) {
+                    ++stats_.cancelled;
+                    std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
+                } catch (const std::exception& e) {
+                    ++err_count_;
+                    std::fprintf(stderr, "[Req #%llu ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
+                    res.status = 500;
+                    res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump(), "application/json");
+                }
+                return;
+            }
+            ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
@@ -1201,7 +1704,231 @@ void OpenAiHttpServer::run() {
         const bool has_visuals_stream = has_visuals;
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
-                std::lock_guard<std::mutex> lk(gen_mtx_);
+                const bool can_batch = (scheduler_ != nullptr) &&
+                                       (engine_.max_batch_slots() > 1) &&
+                                       !has_visuals_stream &&
+                                       sp_forced_ids->empty() &&
+                                       (think_limit(cfg_.think_budget, client_think, max_tokens) == 0) &&
+                                       (static_cast<int>(sp_prompt->size()) + max_tokens + 16 <= engine_.slot_kv_cap());
+                if (can_batch) {
+                    bool completed = false;
+                    try {
+                        const auto& pids = *sp_prompt;
+                        const auto& tdefs = *sp_tools;
+                        const auto& stop_list = *sp_stops;
+
+                        auto job = std::make_shared<BatchJob>();
+                        job->prompt_ids = pids;
+                        job->system_prefix_len = static_cast<int>(chat_.system_prefix_len(pids.data(), pids.size()));
+                        job->tenant_salt = req_tenant_salt;
+                        job->sp.temperature = temperature;
+                        job->sp.top_p = top_p;
+                        job->sp.top_k = top_k;
+                        job->sp.seed = seed;
+                        job->max_tokens = max_tokens;
+                        job->has_explicit_seed = has_explicit_seed;
+                        job->is_anthropic = false;
+                        job->rseq = rseq;
+
+                        auto t_start = std::chrono::steady_clock::now();
+                        scheduler_->submit(job);
+
+                        ToolCallStreamParser tc_parser(tdefs, call_prefix, tdefs.is_array() && !tdefs.empty(), max_tools_cap);
+                        ThinkSplit splitter(start_in_think);
+                        Utf8StreamDecoder utf8;
+                        std::string finish_reason = "length";
+                        StreamingStopWindow stop_win(stop_list);
+                        auto t_prefill = t_start;
+                        auto steady_now_ms = []() -> int64_t {
+                            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+                        };
+                        SseKeepAlive keep_alive(steady_now_ms(), 2000);
+                        std::string sse_buf;
+                        sse_buf.reserve(4096);
+                        auto queue_sse = [&](const nlohmann::json& chunk) {
+                            sse_buf += "data: ";
+                            sse_buf += chunk.dump();
+                            sse_buf += "\n\n";
+                        };
+                        auto flush_sse = [&]() {
+                            if (!sink.is_writable()) return;
+                            const int64_t now_ms = steady_now_ms();
+                            if (!sse_buf.empty()) {
+                                sink.write(sse_buf.data(), sse_buf.size());
+                                sse_buf.clear();
+                                keep_alive.mark_emitted(now_ms);
+                            } else if (keep_alive.due(now_ms, tc_parser.is_buffering())) {
+                                const char* ping = SseKeepAlive::openai_ping_frame();
+                                sink.write(ping, std::char_traits<char>::length(ping));
+                                keep_alive.mark_emitted(now_ms);
+                            }
+                        };
+                        auto emit_content_delta = [&](const std::string& txt) {
+                            if (txt.empty()) return;
+                            queue_sse({
+                                {"id", req_id}, {"object", "chat.completion.chunk"},
+                                {"created", created}, {"model", cfg_.model_id},
+                                {"choices", {{{"index", 0}, {"delta", {{"content", txt}}}, {"finish_reason", nullptr}}}}
+                            });
+                        };
+                        auto emit_tool_delta = [&](const nlohmann::json& tc) {
+                            queue_sse({
+                                {"id", req_id}, {"object", "chat.completion.chunk"},
+                                {"created", created}, {"model", cfg_.model_id},
+                                {"choices", {{{"index", 0}, {"delta", {{"tool_calls", nlohmann::json::array({tc})}}}, {"finish_reason", nullptr}}}}
+                            });
+                        };
+
+                        int out_tokens = 0;
+                        bool sent_role = false;
+                        int64_t tok_id = 0;
+                        while (job->pop_next(tok_id)) {
+                            if (!sent_role) {
+                                t_prefill = std::chrono::steady_clock::now();
+                                queue_sse({
+                                    {"id", req_id}, {"object", "chat.completion.chunk"},
+                                    {"created", created}, {"model", cfg_.model_id},
+                                    {"choices", {{{"index", 0}, {"delta", {{"role", "assistant"}}}, {"finish_reason", nullptr}}}}
+                                });
+                                if (prefill_forced_tool) {
+                                    tc_parser.feed(forced_tool_text, emit_content_delta, emit_tool_delta);
+                                }
+                                sent_role = true;
+                            }
+                            if (!sink.is_writable()) {
+                                finish_reason = "stop";
+                                job->cancel.store(true, std::memory_order_release);
+                                scheduler_->wake();
+                                break;
+                            }
+                            ++out_tokens;
+                            telemetry_.add_output_tokens(1);
+                            if (tok_.is_stop_token(tok_id)) {
+                                finish_reason = "stop";
+                                job->cancel.store(true, std::memory_order_release);
+                                scheduler_->wake();
+                                break;
+                            }
+                            std::string piece = utf8.push(tok_.decode_one(tok_id, false));
+                            bool keep_going = (out_tokens < max_tokens);
+                            if (!piece.empty()) {
+                                auto [dr, dc] = splitter.feed(piece);
+                                if (!dr.empty()) {
+                                    queue_sse({
+                                        {"id", req_id}, {"object", "chat.completion.chunk"},
+                                        {"created", created}, {"model", cfg_.model_id},
+                                        {"choices", {{{"index", 0}, {"delta", {{"reasoning_content", dr}}}, {"finish_reason", nullptr}}}}
+                                    });
+                                }
+                                if (!dc.empty()) {
+                                    std::string safe_dc = dc;
+                                    bool hit_stop = stop_win.active() && stop_win.feed(dc, safe_dc);
+                                    if (!safe_dc.empty()) tc_parser.feed(safe_dc, emit_content_delta, emit_tool_delta);
+                                    if (hit_stop) { finish_reason = "stop"; keep_going = false; }
+                                    if (tc_parser.reached_tool_cap()) { finish_reason = "tool_calls"; keep_going = false; }
+                                }
+                            }
+                            flush_sse();
+                            if (!keep_going) {
+                                job->cancel.store(true, std::memory_order_release);
+                                scheduler_->wake();
+                                break;
+                            }
+                        }
+
+                        std::string rem = utf8.flush();
+                        if (!rem.empty()) {
+                            auto [dr, dc] = splitter.feed(rem);
+                            if (!dr.empty()) {
+                                queue_sse({
+                                    {"id", req_id}, {"object", "chat.completion.chunk"},
+                                    {"created", created}, {"model", cfg_.model_id},
+                                    {"choices", {{{"index", 0}, {"delta", {{"reasoning_content", dr}}}, {"finish_reason", nullptr}}}}
+                                });
+                            }
+                            if (!dc.empty()) tc_parser.feed(dc, emit_content_delta, emit_tool_delta);
+                        }
+                        auto [fr, fc] = splitter.finish();
+                        if (!fr.empty()) {
+                            queue_sse({
+                                {"id", req_id}, {"object", "chat.completion.chunk"},
+                                {"created", created}, {"model", cfg_.model_id},
+                                {"choices", {{{"index", 0}, {"delta", {{"reasoning_content", fr}}}, {"finish_reason", nullptr}}}}
+                            });
+                        }
+                        if (!fc.empty()) {
+                            std::string safe_fc = fc;
+                            if (stop_win.active()) stop_win.feed(fc, safe_fc);
+                            if (!safe_fc.empty()) tc_parser.feed(safe_fc, emit_content_delta, emit_tool_delta);
+                        }
+                        if (stop_win.active()) {
+                            std::string tail_stop = stop_win.flush();
+                            if (!tail_stop.empty()) tc_parser.feed(tail_stop, emit_content_delta, emit_tool_delta);
+                        }
+                        tc_parser.finish(emit_content_delta, emit_tool_delta);
+                        flush_sse();
+                        if (tc_parser.emitted_any_tool()) finish_reason = "tool_calls";
+
+                        auto t_end = std::chrono::steady_clock::now();
+                        int restored = 0, spec_steps = 0, spec_accepted = 0, m1_steps = 0, batch_steps = 0;
+                        double prefill_ms = 0.0;
+                        {
+                            std::lock_guard<std::mutex> jlk(job->mtx);
+                            restored = job->restored_tokens;
+                            prefill_ms = job->prefill_ms > 0.0 ? job->prefill_ms : std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
+                            spec_steps = job->spec_steps;
+                            spec_accepted = job->spec_accepted;
+                            m1_steps = job->m1_steps;
+                            batch_steps = job->batch_steps;
+                        }
+                        double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
+                        double dec_tps = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
+
+                        queue_sse({
+                            {"id", req_id}, {"object", "chat.completion.chunk"},
+                            {"created", created}, {"model", cfg_.model_id},
+                            {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", finish_reason}}}},
+                            {"usage", make_openai_usage(pids.size(), out_tokens, restored)},
+                            {"timings", {
+                                {"prompt_ms", prefill_ms}, {"visual_ms", visual_ms},
+                                {"predicted_ms", decode_ms}, {"predicted_per_second", dec_tps},
+                                {"prefix_cached_tokens", restored},
+                                {"spec_steps", spec_steps}, {"m1_steps", m1_steps}, {"batch_steps", batch_steps},
+                                {"avg_accepted", spec_steps > 0 ? double(spec_accepted) / spec_steps : 0.0}
+                            }}
+                        });
+                        flush_sse();
+                        if (sink.is_writable()) {
+                            const std::string done_s = "data: [DONE]\n\n";
+                            sink.write(done_s.data(), done_s.size());
+                        }
+                        sink.done();
+                        completed = true;
+                        record_request(pids.size(), restored, out_tokens, prefill_ms, decode_ms,
+                                       spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
+                                       rseq, "openai", true);
+                        std::fprintf(stderr,
+                            "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d bat=%d acc=%.2f | T=%.2f stream=1\n",
+                            static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms,
+                            spec_steps, m1_steps, batch_steps,
+                            spec_steps > 0 ? double(spec_accepted) / spec_steps : 0.0, double(job->sp.temperature));
+                    } catch (const RequestCancelled&) {
+                        ++stats_.cancelled;
+                        std::fprintf(stderr, "[Req #%llu] client disconnected, cancelled\n", static_cast<unsigned long long>(rseq));
+                        sink.done();
+                    } catch (const std::exception& e) {
+                        ++err_count_;
+                        std::fprintf(stderr, "[Req #%llu SSE ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
+                        if (sink.is_writable()) {
+                            std::string err_sse = "data: " + nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump() + "\n\ndata: [DONE]\n\n";
+                            sink.write(err_sse.data(), err_sse.size());
+                        }
+                        sink.done();
+                    }
+                    return completed;
+                }
+                ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
                 BusyGuard bg(busy_);
                 // A chunked provider that returns false makes httplib treat the response as
                 // cancelled and drop the keep-alive connection after the last byte. Only a
@@ -1662,7 +2389,7 @@ void OpenAiHttpServer::run() {
         const std::string call_prefix = "toolu_hf_" + std::to_string(rseq) + "_";
 
         if (!stream) {
-            std::lock_guard<std::mutex> lk(gen_mtx_);
+            ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
             BusyGuard bg(busy_);
             try {
                 auto t_start = std::chrono::steady_clock::now();
@@ -1866,7 +2593,7 @@ void OpenAiHttpServer::run() {
         const bool has_visuals_stream = has_visuals;
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
-                std::lock_guard<std::mutex> lk(gen_mtx_);
+                ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
                 BusyGuard bg(busy_);
                 // A chunked provider that returns false makes httplib treat the response as
                 // cancelled and drop the keep-alive connection after the last byte. Only a
@@ -2271,7 +2998,7 @@ void OpenAiHttpServer::run() {
             std::vector<uint16_t> full_k_f16, q_dummy;
             double gpu_ms = 0.0;
             {
-                std::lock_guard<std::mutex> lk(gen_mtx_);
+                ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
                 BusyGuard bg(busy_);
                 auto tg0 = std::chrono::steady_clock::now();
                 engine_.extract_qsa_indexer_nope(
@@ -2367,7 +3094,7 @@ void OpenAiHttpServer::run() {
                 if (q_ids.size() > 512) q_ids.resize(512);
                 std::vector<uint16_t> k_dummy, q_full_f16;
                 {
-                    std::lock_guard<std::mutex> lk(gen_mtx_);
+                    ExclusiveGuard eg(exclusive_waiters_, gen_mtx_, scheduler_.get());
                     BusyGuard bg(busy_);
                     auto tg0 = std::chrono::steady_clock::now();
                     engine_.extract_qsa_indexer_nope(

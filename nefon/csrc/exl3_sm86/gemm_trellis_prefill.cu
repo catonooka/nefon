@@ -308,6 +308,287 @@ void exl3_prefill_gemm_142t_kernel(
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+// ============================================================================
+// 1a-HIP. Double-Buffered Overlapped WMMA EXL3 Prefill GEMM (BM={64,128}, BN=128, BK=32)
+//         - Ping-pong A[2][BM][40] + B[2][128][40] -> ONLY 1 __syncthreads() per BK=32!
+//         - Issues global loads for kb+32 BEFORE ks=0 WMMAs, dequantizes into nxt buffer
+//           between ks=0 and ks=1 WMMAs -> hides both global memory AND dequant/LDS latency!
+//         - At BM=128, each dequantized B tile is reused across 128 M-rows (2x less dequant ALU/FLOP!).
+// ============================================================================
+template <int K_BITS, int BM, bool OUT_FP32>
+__global__ __launch_bounds__(256)
+void exl3_prefill_gemm_hip_db_kernel(
+    const half* __restrict__ x_rot,       // [M, K] row-major FP16
+    const uint16_t* __restrict__ trellis, // [K/16, N/16, 16 * K_BITS]
+    const half* __restrict__ svh,         // [N] FP16
+    float* __restrict__ y_f32,
+    half* __restrict__ y_f16,
+    int M, int K, int N
+) {
+    static_assert(BM == 64 || BM == 128, "BM must be 64 or 128");
+    constexpr int BN = 128;
+    constexpr int BK = 32;
+    constexpr int STRIDE_K = BK + 8; // 40 halfs = 80 B (16B aligned, bank-conflict-free)
+    constexpr int BM_TILES = BM / 64; // 1 or 2
+    constexpr int TILE_U32 = 8 * K_BITS;
+
+    constexpr int GROUP_M = 4;
+    const int num_n = gridDim.x;
+    const int num_m = gridDim.y;
+    const int linear = blockIdx.y * num_n + blockIdx.x;
+    const int group_size = GROUP_M * num_n;
+    const int group_id_l2 = linear / group_size;
+    const int first_m = group_id_l2 * GROUP_M;
+    const int cur_gm = min(GROUP_M, num_m - first_m);
+    const int in_group = linear - group_id_l2 * group_size;
+    const int tile_m = first_m + (in_group % cur_gm);
+    const int tile_n = in_group / cur_gm;
+    const int bn = tile_n * BN;
+    const int bm = tile_m * BM;
+    if (bn >= N || bm >= M) return;
+
+    const int tid      = threadIdx.x;
+    const int warp_id  = tid >> 5;   // 0..7
+    const int lane_id  = tid & 31;   // 0..31
+    const int warp_m   = warp_id >> 1; // 0..3
+    const int warp_n   = warp_id & 1;  // 0..1
+    const int l16      = lane_id & 15;
+    const int hi       = lane_id >> 4;
+    const int group_id = lane_id >> 2; // 0..7
+    const int tid_in_g = lane_id & 3;  // 0..3
+
+    union SharedMem {
+        struct {
+            half A[2][BM][STRIDE_K]; // 10 KiB (BM=64) or 20 KiB (BM=128)
+            half B[2][BN][STRIDE_K]; // 20 KiB -> 30 or 40 KiB total!
+        } gemm;
+        float ep[64][BN];            // 32 KiB
+    };
+    __shared__ SharedMem smem;
+
+    wmma_fv8_t wacc[BM_TILES][4];
+    #pragma unroll
+    for (int mi = 0; mi < BM_TILES; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            wacc[mi][ni] = wmma_fv8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+
+    const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
+    const int n_tiles_total = N >> 4;
+    const int nt_base = bn >> 4;
+    const Dq6LaneMeta m6(lane_id);
+
+    const int bn0    = warp_id * 16 + group_id;
+    const int bn1    = bn0 + 8;
+    const int k_loc0 = tid_in_g * 2;
+    const int k_loc1 = k_loc0 + 8;
+
+    const size_t kt_stride_u32 = static_cast<size_t>(n_tiles_total) * TILE_U32;
+    const uint32_t* tp_col = trellis_u32 + static_cast<size_t>(nt_base + warp_id) * TILE_U32;
+
+    // 256 threads load 64x32 halfs (256 uint4s) in 1 load/thread (BM=64) or 2 loads/thread (BM=128)!
+    const int r0_a = tid >> 2;       // 0..63
+    const int c_a  = (tid & 3) << 3; // 0, 8, 16, 24
+    bool v_a[BM_TILES];
+    const half* a_ptr[BM_TILES];
+    #pragma unroll
+    for (int mi = 0; mi < BM_TILES; ++mi) {
+        const int gr = bm + mi * 64 + r0_a;
+        v_a[mi] = (gr < M);
+        a_ptr[mi] = v_a[mi] ? (x_rot + static_cast<size_t>(gr) * K + c_a) : x_rot;
+    }
+
+    auto dequant_store_b = [&](int buf, uint32_t bw0, uint32_t bw1,
+                               uint32_t c00, uint32_t c01, uint32_t c02,
+                               uint32_t c10, uint32_t c11, uint32_t c12) {
+        if constexpr (K_BITS == 4) {
+            (void)c00; (void)c01; (void)c02; (void)c10; (void)c11; (void)c12;
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_4bit_reg_mma_a(bw0, lane_id, a0, a1, a2, a3);
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn0][k_loc0])      = a0;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn1][k_loc0])      = a1;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn0][k_loc1])      = a2;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn1][k_loc1])      = a3;
+            dq8_mul1_4bit_reg_mma_a(bw1, lane_id, a0, a1, a2, a3);
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn0][16 + k_loc0]) = a0;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn1][16 + k_loc0]) = a1;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn0][16 + k_loc1]) = a2;
+            *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn1][16 + k_loc1]) = a3;
+        } else {
+            (void)bw0; (void)bw1;
+            auto dq6 = [&](uint32_t c0, uint32_t c1, uint32_t c2, int k_off) {
+                uint32_t lo  = __funnelshift_r(c2, c1, m6.sh);
+                uint32_t mid = __funnelshift_r(c1, c0, m6.sh);
+                uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+                HF_FSHF_IMM(m0, lo, mid, 18);
+                w7 = lo & 0xFFFFu;
+                HF_BFE16_IMM(w6, lo, 6);
+                HF_BFE16_IMM(w5, lo, 12);
+                w4 = m0 & 0xFFFFu;
+                HF_BFE16_IMM(w3, m0, 6);
+                HF_BFE16_IMM(w2, m0, 12);
+                HF_BFE16_IMM(w1, mid, 4);
+                HF_BFE16_IMM(w0, mid, 10);
+                half2 f00 = decode_mul1_2(w0, w1);
+                half2 f01 = decode_mul1_2(w2, w3);
+                half2 f10 = decode_mul1_2(w4, w5);
+                half2 f11 = decode_mul1_2(w6, w7);
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn0][k_off + k_loc0]) = *reinterpret_cast<const uint32_t*>(&f00);
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn1][k_off + k_loc0]) = *reinterpret_cast<const uint32_t*>(&f10);
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn0][k_off + k_loc1]) = *reinterpret_cast<const uint32_t*>(&f01);
+                *reinterpret_cast<uint32_t*>(&smem.gemm.B[buf][bn1][k_off + k_loc1]) = *reinterpret_cast<const uint32_t*>(&f11);
+            };
+            dq6(c00, c01, c02, 0);
+            dq6(c10, c11, c12, 16);
+        }
+    };
+
+    // Prologue: load & dequant kb = 0 into buf = 0
+    {
+        #pragma unroll
+        for (int mi = 0; mi < BM_TILES; ++mi) {
+            *reinterpret_cast<uint4*>(&smem.gemm.A[0][mi * 64 + r0_a][c_a]) =
+                v_a[mi] ? __ldg(reinterpret_cast<const uint4*>(a_ptr[mi])) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        uint32_t bw0 = 0u, bw1 = 0u, c00 = 0u, c01 = 0u, c02 = 0u, c10 = 0u, c11 = 0u, c12 = 0u;
+        if constexpr (K_BITS == 4) {
+            bw0 = __ldg(tp_col + 0 * kt_stride_u32 + lane_id);
+            bw1 = __ldg(tp_col + 1 * kt_stride_u32 + lane_id);
+        } else {
+            const uint32_t* tp1 = tp_col + kt_stride_u32;
+            c00 = __ldg(tp_col + m6.idx0); c01 = __ldg(tp_col + m6.idx1); c02 = __ldg(tp_col + m6.idx2);
+            c10 = __ldg(tp1    + m6.idx0); c11 = __ldg(tp1    + m6.idx1); c12 = __ldg(tp1    + m6.idx2);
+        }
+        dequant_store_b(0, bw0, bw1, c00, c01, c02, c10, c11, c12);
+    }
+    __syncthreads();
+
+    const int ar0 = warp_m * 16 + l16;
+    const int br0 = warp_n * 64 + l16;
+
+    // Main double-buffered loop: 1 __syncthreads() per BK=32!
+    for (int kb = 0; kb < K; kb += BK) {
+        const int cur = (kb >> 5) & 1;
+        const int nxt = cur ^ 1;
+        const bool has_next = (kb + BK < K);
+
+        // Stage A: Issue global loads for kb + BK into registers BEFORE ks=0 WMMA!
+        uint4 a_reg[BM_TILES];
+        uint32_t bw0 = 0u, bw1 = 0u, c00 = 0u, c01 = 0u, c02 = 0u, c10 = 0u, c11 = 0u, c12 = 0u;
+        if (has_next) {
+            const int kb_n = kb + BK;
+            #pragma unroll
+            for (int mi = 0; mi < BM_TILES; ++mi) {
+                a_reg[mi] = v_a[mi] ? __ldg(reinterpret_cast<const uint4*>(a_ptr[mi] + kb_n)) : make_uint4(0u, 0u, 0u, 0u);
+            }
+            const uint32_t* tp_n = tp_col + static_cast<size_t>(kb_n >> 4) * kt_stride_u32;
+            if constexpr (K_BITS == 4) {
+                bw0 = __ldg(tp_n + 0 * kt_stride_u32 + lane_id);
+                bw1 = __ldg(tp_n + 1 * kt_stride_u32 + lane_id);
+            } else {
+                const uint32_t* tp_n1 = tp_n + kt_stride_u32;
+                c00 = __ldg(tp_n  + m6.idx0); c01 = __ldg(tp_n  + m6.idx1); c02 = __ldg(tp_n  + m6.idx2);
+                c10 = __ldg(tp_n1 + m6.idx0); c11 = __ldg(tp_n1 + m6.idx1); c12 = __ldg(tp_n1 + m6.idx2);
+            }
+        }
+
+        // Stage B: ks = 0 WMMA on cur buffer (overlaps global memory latency of kb + BK!)
+        {
+            wmma_hv_t fa[BM_TILES];
+            #pragma unroll
+            for (int mi = 0; mi < BM_TILES; ++mi) {
+                fa[mi] = ld_wmma_hv(&smem.gemm.A[cur][mi * 64 + ar0][0], hi);
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const wmma_hv_t fb = ld_wmma_hv(&smem.gemm.B[cur][br0 + ni * 16][0], hi);
+                #pragma unroll
+                for (int mi = 0; mi < BM_TILES; ++mi) {
+                    wacc[mi][ni] = wmma_f16_f32_16x16x16(fa[mi], fb, wacc[mi][ni]);
+                }
+            }
+        }
+
+        // Stage C: Store A[nxt] + dequant B[nxt] into disjoint nxt buffer!
+        if (has_next) {
+            #pragma unroll
+            for (int mi = 0; mi < BM_TILES; ++mi) {
+                *reinterpret_cast<uint4*>(&smem.gemm.A[nxt][mi * 64 + r0_a][c_a]) = a_reg[mi];
+            }
+            dequant_store_b(nxt, bw0, bw1, c00, c01, c02, c10, c11, c12);
+        }
+
+        // Stage D: ks = 1 WMMA on cur buffer (overlaps ds_write latency of nxt buffer!)
+        {
+            wmma_hv_t fa[BM_TILES];
+            #pragma unroll
+            for (int mi = 0; mi < BM_TILES; ++mi) {
+                fa[mi] = ld_wmma_hv(&smem.gemm.A[cur][mi * 64 + ar0][16], hi);
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const wmma_hv_t fb = ld_wmma_hv(&smem.gemm.B[cur][br0 + ni * 16][16], hi);
+                #pragma unroll
+                for (int mi = 0; mi < BM_TILES; ++mi) {
+                    wacc[mi][ni] = wmma_f16_f32_16x16x16(fa[mi], fb, wacc[mi][ni]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: WHT-128 + svh in BM_TILES x 64-row halves reusing smem.ep[64][128]!
+    const int col4 = lane_id << 2;
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + bn + col4));
+    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
+    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+    const float sv0 = __low2float(s0), sv1 = __high2float(s0);
+    const float sv2 = __low2float(s1), sv3 = __high2float(s1);
+
+    #pragma unroll
+    for (int mi = 0; mi < BM_TILES; ++mi) {
+        if (bm + mi * 64 >= M) break;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int c = warp_n * 64 + ni * 16 + l16;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = warp_m * 16 + wmma_acc_row(i, hi);
+                smem.ep[r][c] = wacc[mi][ni][i];
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const int ep_r = warp_id * 8 + rr;
+            const int g_r  = bm + mi * 64 + ep_r;
+            if (g_r < M) {
+                float4 f = *reinterpret_cast<const float4*>(&smem.ep[ep_r][col4]);
+                float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+                wht128_warp_f32(v0, v1, v2, v3, lane_id);
+                v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
+                const size_t dst_off = static_cast<size_t>(g_r) * N + bn + col4;
+                if constexpr (OUT_FP32) {
+                    *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
+                } else {
+                    uint2 o;
+                    half2 h0 = __floats2half2_rn(v0, v1);
+                    half2 h1 = __floats2half2_rn(v2, v3);
+                    o.x = *reinterpret_cast<const uint32_t*>(&h0);
+                    o.y = *reinterpret_cast<const uint32_t*>(&h1);
+                    *reinterpret_cast<uint2*>(y_f16 + dst_off) = o;
+                }
+            }
+        }
+        if (mi + 1 < BM_TILES && bm + (mi + 1) * 64 < M) __syncthreads();
+    }
+}
+#endif
+
 // 1b. Dequant-Once EXL3 -> row-major [N, K] FP16 buffer.
 //     APPLY_WHT_SVH=true: folds WHT-128_out + svh into FP16 w_eff.
 //     APPLY_WHT_SVH=false: exact raw FP16 trellis weights (ZERO extra rounding; FP32 WHT-128_out + svh applied post-GEMM!).
@@ -621,6 +902,45 @@ void launch_exl3_linear_prefill(
     launch_wht128_in_f16(x, w.suh, x_rot, M, w.in_features, stream);
 
     const int n_blocks = w.out_features >> 7; // N / 128
+
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+    static const int hip_db_mode = []() {
+        const char* s = std::getenv("HF_EXL3_HIP_DB");
+        return s ? std::atoi(s) : 128; // 0=legacy single-buf, 64=db BM=64, 128=db BM=128 (when M>=128)
+    }();
+    if (hip_db_mode > 0) {
+        const bool use_bm128 = (hip_db_mode >= 128 && M >= 128);
+        if (use_bm128) {
+            dim3 grid(n_blocks, (M + 127) / 128);
+            if (w.bits == 4) {
+                if (out_fp32) exl3_prefill_gemm_hip_db_kernel<4, 128, true><<<grid, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features);
+                else          exl3_prefill_gemm_hip_db_kernel<4, 128, false><<<grid, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features);
+            } else {
+                if (out_fp32) exl3_prefill_gemm_hip_db_kernel<6, 128, true><<<grid, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features);
+                else          exl3_prefill_gemm_hip_db_kernel<6, 128, false><<<grid, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features);
+            }
+        } else {
+            dim3 grid(n_blocks, (M + 63) / 64);
+            if (w.bits == 4) {
+                if (out_fp32) exl3_prefill_gemm_hip_db_kernel<4, 64, true><<<grid, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features);
+                else          exl3_prefill_gemm_hip_db_kernel<4, 64, false><<<grid, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features);
+            } else {
+                if (out_fp32) exl3_prefill_gemm_hip_db_kernel<6, 64, true><<<grid, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features);
+                else          exl3_prefill_gemm_hip_db_kernel<6, 64, false><<<grid, 256, 0, stream>>>(
+                    x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features);
+            }
+        }
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+#endif
 
     // BM=64 uses 96 regs (2 CTAs/SM -> 2x occupancy over BM=128's 166 regs!) with 1-phase epilogue!
     dim3 grid(n_blocks, (M + 63) / 64);
@@ -1033,9 +1353,9 @@ void moe_prefill_grouped_gate_up_swiglu_t_kernel(
     union SharedMem {
         struct {
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
-            half xg[1][TILE_M][STRIDE_K]; // single-buffered on HIP (cp_async is sync) -> fits s_w inside 32 KiB!
+            half xg[1][TILE_M][STRIDE_K]; // single-buffered on HIP (cp_async is sync) -> fits ping-pong s_w inside 32 KiB!
             half xu[1][TILE_M][STRIDE_K];
-            uint32_t s_w[8][16][12];      // 6 KiB per-warp LDS transpose
+            uint32_t s_w[8][2][16][12];   // 12 KiB ping-pong per-warp LDS transpose (wg -> [0], wu -> [1])
 #else
             half xg[2][TILE_M][STRIDE_K]; // 9.2 KiB (32) or 18.4 KiB (64)
             half xu[2][TILE_M][STRIDE_K]; // 9.2 KiB (32) or 18.4 KiB (64) -> 36.8 KiB total for 64!
@@ -1098,17 +1418,28 @@ void moe_prefill_grouped_gate_up_swiglu_t_kernel(
             __syncthreads();
         }
 
+        uint32_t gw_buf[4] = {
+            __ldg(g_tr + 0 * KT_STRIDE_U32 + lane),
+            __ldg(g_tr + 1 * KT_STRIDE_U32 + lane),
+            __ldg(g_tr + 2 * KT_STRIDE_U32 + lane),
+            __ldg(g_tr + 3 * KT_STRIDE_U32 + lane)
+        };
+        uint32_t uw_buf[4] = {
+            __ldg(u_tr + 0 * KT_STRIDE_U32 + lane),
+            __ldg(u_tr + 1 * KT_STRIDE_U32 + lane),
+            __ldg(u_tr + 2 * KT_STRIDE_U32 + lane),
+            __ldg(u_tr + 3 * KT_STRIDE_U32 + lane)
+        };
+        g_tr += 4 * KT_STRIDE_U32;
+        u_tr += 4 * KT_STRIDE_U32;
+
         #pragma unroll 1
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
-            uint32_t gw = __ldg(g_tr + lane);
-            uint32_t uw = __ldg(u_tr + lane);
-            g_tr += KT_STRIDE_U32;
-            u_tr += KT_STRIDE_U32;
 
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(gw, lane, a0, a1, a2, a3);
-            const wmma_hv_t wg = mma_a_to_wmma_hv_lds(a0, a1, a2, a3, lane, smem.st.s_w[warp]);
+            dq8_mul1_4bit_reg_mma_a(gw_buf[ks], lane, a0, a1, a2, a3);
+            const wmma_hv_t wg = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, smem.st.s_w[warp][0]);
             #pragma unroll
             for (int c = 0; c < W_CHUNKS; ++c) {
                 if (c < n_chunks16) {
@@ -1116,8 +1447,8 @@ void moe_prefill_grouped_gate_up_swiglu_t_kernel(
                 }
             }
 
-            dq8_mul1_4bit_reg_mma_a(uw, lane, a0, a1, a2, a3);
-            const wmma_hv_t wu = mma_a_to_wmma_hv_lds(a0, a1, a2, a3, lane, smem.st.s_w[warp]);
+            dq8_mul1_4bit_reg_mma_a(uw_buf[ks], lane, a0, a1, a2, a3);
+            const wmma_hv_t wu = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, smem.st.s_w[warp][1]);
             #pragma unroll
             for (int c = 0; c < W_CHUNKS; ++c) {
                 if (c < n_chunks16) {
@@ -1375,8 +1706,8 @@ void moe_prefill_grouped_down_store_t_kernel(
     union SharedMem {
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
         struct {
-            half h[1][TILE_M][STRIDE_K]; // single-buffered on HIP -> fits s_w inside 16 KiB!
-            uint32_t s_w[8][16][12];
+            half h[1][TILE_M][STRIDE_K]; // single-buffered on HIP -> 21.5 KiB max (3 CTAs/WGP on 64 KiB LDS)
+            uint32_t s_w[8][2][16][12];
         } st;
 #else
         half h[2][TILE_M][STRIDE_K]; // 9.2 KiB (32) or 18.4 KiB (64)
@@ -1432,14 +1763,20 @@ void moe_prefill_grouped_down_store_t_kernel(
             __syncthreads();
         }
 
+        uint32_t dw_buf[4] = {
+            __ldg(d_tr + 0 * KT_STRIDE_U32 + lane),
+            __ldg(d_tr + 1 * KT_STRIDE_U32 + lane),
+            __ldg(d_tr + 2 * KT_STRIDE_U32 + lane),
+            __ldg(d_tr + 3 * KT_STRIDE_U32 + lane)
+        };
+        d_tr += 4 * KT_STRIDE_U32;
+
         #pragma unroll 1
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
-            uint32_t dw = __ldg(d_tr + lane);
-            d_tr += KT_STRIDE_U32;
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(dw, lane, a0, a1, a2, a3);
-            const wmma_hv_t wmat = mma_a_to_wmma_hv_lds(a0, a1, a2, a3, lane, smem.st.s_w[warp]);
+            dq8_mul1_4bit_reg_mma_a(dw_buf[ks], lane, a0, a1, a2, a3);
+            const wmma_hv_t wmat = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, smem.st.s_w[warp][ks & 1]);
 
             #pragma unroll
             for (int c = 0; c < W_CHUNKS; ++c) {
@@ -1684,9 +2021,9 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     union SharedMem {
         struct {
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
-            half xg[1][32][STRIDE_K]; // 4,608 B
-            half xu[1][32][STRIDE_K]; // 4,608 B
-            uint32_t s_w[8][16][12];  // 6,144 B -> 15.4 KiB (fits inside 32 KiB!)
+            half xg[1][32][STRIDE_K];    // 4,608 B
+            half xu[1][32][STRIDE_K];    // 4,608 B
+            uint32_t s_w[8][2][16][12];  // 12,288 B -> 21.5 KiB (fits inside 32 KiB epilogue union!)
 #else
             half xg[2][32][STRIDE_K]; // 9,216 B
             half xu[2][32][STRIDE_K]; // 9,216 B -> 18.4 KiB total!
@@ -1743,24 +2080,34 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
             cp_async_wait<0>();
             __syncthreads();
         }
+        uint32_t gw_buf[4] = {
+            __ldg(g_tr + 0 * KT_STRIDE_U32 + lane),
+            __ldg(g_tr + 1 * KT_STRIDE_U32 + lane),
+            __ldg(g_tr + 2 * KT_STRIDE_U32 + lane),
+            __ldg(g_tr + 3 * KT_STRIDE_U32 + lane)
+        };
+        uint32_t uw_buf[4] = {
+            __ldg(u_tr + 0 * KT_STRIDE_U32 + lane),
+            __ldg(u_tr + 1 * KT_STRIDE_U32 + lane),
+            __ldg(u_tr + 2 * KT_STRIDE_U32 + lane),
+            __ldg(u_tr + 3 * KT_STRIDE_U32 + lane)
+        };
+        g_tr += 4 * KT_STRIDE_U32;
+        u_tr += 4 * KT_STRIDE_U32;
         #pragma unroll 1
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
-            uint32_t gw = __ldg(g_tr + lane);
-            uint32_t uw = __ldg(u_tr + lane);
-            g_tr += KT_STRIDE_U32;
-            u_tr += KT_STRIDE_U32;
 
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(gw, lane, a0, a1, a2, a3);
-            const wmma_hv_t wg = mma_a_to_wmma_hv_lds(a0, a1, a2, a3, lane, smem.st.s_w[warp]);
+            dq8_mul1_4bit_reg_mma_a(gw_buf[ks], lane, a0, a1, a2, a3);
+            const wmma_hv_t wg = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, smem.st.s_w[warp][0]);
             wgd[0] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xg[0][l16][k_base], hi), wg, wgd[0]);
             if (cnt > 16) {
                 wgd[1] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xg[0][16 + l16][k_base], hi), wg, wgd[1]);
             }
 
-            dq8_mul1_4bit_reg_mma_a(uw, lane, a0, a1, a2, a3);
-            const wmma_hv_t wu = mma_a_to_wmma_hv_lds(a0, a1, a2, a3, lane, smem.st.s_w[warp]);
+            dq8_mul1_4bit_reg_mma_a(uw_buf[ks], lane, a0, a1, a2, a3);
+            const wmma_hv_t wu = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, smem.st.s_w[warp][1]);
             wud[0] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xu[0][l16][k_base], hi), wu, wud[0]);
             if (cnt > 16) {
                 wud[1] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.xu[0][16 + l16][k_base], hi), wu, wud[1]);
@@ -1955,8 +2302,8 @@ void moe_prefill_grouped_down_store_kernel(
     union SharedMem {
 #if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
         struct {
-            half h[1][32][STRIDE_K]; // 4,608 B
-            uint32_t s_w[8][16][12]; // 6,144 B -> 10.7 KiB (fits inside 16 KiB!)
+            half h[1][32][STRIDE_K];    // 4,608 B
+            uint32_t s_w[8][2][16][12]; // 12,288 B -> 16.9 KiB (3 CTAs/WGP on 64 KiB LDS)
         } st;
 #else
         half h[2][32][STRIDE_K]; // 9,216 B
@@ -2000,14 +2347,19 @@ void moe_prefill_grouped_down_store_kernel(
             cp_async_wait<0>();
             __syncthreads();
         }
+        uint32_t dw_buf[4] = {
+            __ldg(d_tr + 0 * KT_STRIDE_U32 + lane),
+            __ldg(d_tr + 1 * KT_STRIDE_U32 + lane),
+            __ldg(d_tr + 2 * KT_STRIDE_U32 + lane),
+            __ldg(d_tr + 3 * KT_STRIDE_U32 + lane)
+        };
+        d_tr += 4 * KT_STRIDE_U32;
         #pragma unroll 1
         for (int ks = 0; ks < 4; ++ks) {
             const int k_base = ks * 16;
-            uint32_t dw = __ldg(d_tr + lane);
-            d_tr += KT_STRIDE_U32;
             uint32_t a0, a1, a2, a3;
-            dq8_mul1_4bit_reg_mma_a(dw, lane, a0, a1, a2, a3);
-            const wmma_hv_t wmat = mma_a_to_wmma_hv_lds(a0, a1, a2, a3, lane, smem.st.s_w[warp]);
+            dq8_mul1_4bit_reg_mma_a(dw_buf[ks], lane, a0, a1, a2, a3);
+            const wmma_hv_t wmat = mma_a_to_wmma_hv_lds_pp(a0, a1, a2, a3, lane, smem.st.s_w[warp][ks & 1]);
             wd[0] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.h[0][l16][k_base], hi), wmat, wd[0]);
             if (cnt > 16) {
                 wd[1] = wmma_f16_f32_16x16x16(ld_wmma_hv(&smem.st.h[0][16 + l16][k_base], hi), wmat, wd[1]);
@@ -2459,12 +2811,32 @@ void launch_moe_prefill(
     }
 
     static const int moe_tile_m = []() {
-        const char* s = std::getenv("HF_MOE_TILE_M");
-        return (s && std::atoi(s) == 64) ? 64 : 32;
+        if (const char* s = std::getenv("HF_MOE_TILE_M")) {
+            return (std::atoi(s) == 64) ? 64 : 32;
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.integrated == 0 && prop.multiProcessorCount >= 32) {
+            return 64;
+        }
+#endif
+        return 32;
     }();
     static const bool moe_fused_gather = []() {
-        const char* s = std::getenv("HF_MOE_FUSED_GATHER");
-        return s ? (std::atoi(s) != 0) : false;
+        if (const char* s = std::getenv("HF_MOE_FUSED_GATHER")) {
+            return std::atoi(s) != 0;
+        }
+#if defined(__HIP_PLATFORM_AMD__)
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.integrated == 0 && prop.multiProcessorCount >= 32) {
+            return true;
+        }
+#endif
+        return false;
     }();
 
     const int total_pairs = M * ModelConfig::TOP_K; // M * 8
@@ -2543,6 +2915,31 @@ void launch_moe_prefill(
     if (fused_sh_down) {
         moe_prefill_shared_swiglu_wht128_kernel<<<(M + 1) / 2, 256, 0, stream>>>(
             sh_gate_f32, sh_up_f32, moe.shared_down.suh, sh_interm_f16, M);
+#if defined(__HIP_PLATFORM_AMD__) && NEFON_HIP_HAS_WMMA
+        if (M >= 128) {
+            dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 127) / 128);
+            if (moe.shared_down.bits == 4) {
+                exl3_prefill_gemm_hip_db_kernel<4, 128, true><<<grid_sh, 256, 0, stream>>>(
+                    sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                    sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+            } else {
+                exl3_prefill_gemm_hip_db_kernel<6, 128, true><<<grid_sh, 256, 0, stream>>>(
+                    sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                    sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+            }
+        } else {
+            dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 63) / 64);
+            if (moe.shared_down.bits == 4) {
+                exl3_prefill_gemm_hip_db_kernel<4, 64, true><<<grid_sh, 256, 0, stream>>>(
+                    sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                    sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+            } else {
+                exl3_prefill_gemm_hip_db_kernel<6, 64, true><<<grid_sh, 256, 0, stream>>>(
+                    sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
+                    sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
+            }
+        }
+#else
         dim3 grid_sh(moe.shared_down.out_features >> 7, (M + 63) / 64);
         if (moe.shared_down.bits == 4) {
             exl3_prefill_gemm_142t_kernel<4, 64, true><<<grid_sh, 256, 0, stream>>>(
@@ -2553,6 +2950,7 @@ void launch_moe_prefill(
                 sh_interm_f16, moe.shared_down.trellis, moe.shared_down.svh,
                 sh_out_f32, nullptr, M, moe.shared_down.in_features, moe.shared_down.out_features);
         }
+#endif
     } else {
         const int sh_interm_n = M * ModelConfig::SHARED_INTERMEDIATE;
         moe_prefill_shared_swiglu_kernel<<<(sh_interm_n + 255) / 256, 256, 0, stream>>>(

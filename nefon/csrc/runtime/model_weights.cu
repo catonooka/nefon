@@ -1,7 +1,10 @@
 #include "model_weights.cuh"
+#include "kernel_contract.cuh"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -99,13 +102,57 @@ Exl3Linear load_exl3_linear(const SafetensorsLoader& loader, StaticGpuArena& are
     return w;
 }
 
+// Quantize a 2D FP16/BF16/F32 safetensor to symmetric group-wise INT8 + FP32 scales on GPU (~0.02s total!).
+void load_i8_grouped_gpu(const SafetensorsLoader& loader, StaticGpuArena& arena,
+                         const std::string& key, int num_groups, int group_size,
+                         half* d_stage_f16,
+                         const int8_t*& out_i8, const float*& out_scale, cudaStream_t stream) {
+    const auto& info = loader.get_info(key);
+    const size_t numel = static_cast<size_t>(num_groups) * static_cast<size_t>(group_size);
+    if (info.dtype == "F16") {
+        loader.copy_to_gpu(key, d_stage_f16, numel * sizeof(half), stream);
+    } else {
+        std::vector<half> tmp(numel);
+        const void* raw = loader.raw_ptr(key);
+        if (info.dtype == "BF16") {
+            const uint16_t* p = static_cast<const uint16_t*>(raw);
+            for (size_t i = 0; i < numel; ++i) tmp[i] = __float2half(bf16_bits_to_float(p[i]));
+        } else if (info.dtype == "F32") {
+            const float* p = static_cast<const float*>(raw);
+            for (size_t i = 0; i < numel; ++i) tmp[i] = __float2half(p[i]);
+        } else {
+            throw std::runtime_error("Unsupported dtype '" + info.dtype + "' for INT8 grouped " + key);
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_stage_f16, tmp.data(), numel * sizeof(half), cudaMemcpyHostToDevice, stream));
+    }
+
+    int8_t* d_q  = arena.alloc_typed<int8_t>(numel, (key + ".i8").c_str());
+    float*  d_sc = arena.alloc_typed<float>(num_groups, (key + ".i8_scale").c_str());
+    launch_quantize_hc_f16_to_i8(d_stage_f16, d_q, d_sc, num_groups, group_size, stream);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    out_i8    = d_q;
+    out_scale = d_sc;
+}
+
 GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, StaticGpuArena& arena,
-                                         const std::string& prefix, bool has_inject, cudaStream_t stream) {
+                                         const std::string& prefix, bool has_inject,
+                                         half* d_hc_stage_f16, cudaStream_t stream) {
+    static const bool use_hc_fp16 = (std::getenv("HF_HC_FP16") != nullptr && std::atoi(std::getenv("HF_HC_FP16")) != 0);
     GatedResidualWeights gr{};
     gr.has_inject = has_inject;
     gr.hc_norm_plus1 = load_f16(loader, arena, prefix + ".hc_norm.weight", 1.0f, stream);
-    gr.down = load_f16(loader, arena, prefix + ".input_mix_weight_down.weight", 0.0f, stream);
-    gr.up   = load_f16(loader, arena, prefix + ".input_mix_weight_up.weight", 0.0f, stream);
+    if (use_hc_fp16 || d_hc_stage_f16 == nullptr) {
+        gr.down = load_f16(loader, arena, prefix + ".input_mix_weight_down.weight", 0.0f, stream);
+        gr.up   = load_f16(loader, arena, prefix + ".input_mix_weight_up.weight", 0.0f, stream);
+    } else {
+        // down [256, 8192]: 4 scales per row (1 per 2048-element stream); up [8192, 256]: 1 scale per 256-elem row.
+        load_i8_grouped_gpu(loader, arena, prefix + ".input_mix_weight_down.weight",
+                            ModelConfig::HC_RANK * ModelConfig::HC_MULT, ModelConfig::HIDDEN_SIZE,
+                            d_hc_stage_f16, gr.down_i8, gr.down_scale, stream);
+        load_i8_grouped_gpu(loader, arena, prefix + ".input_mix_weight_up.weight",
+                            ModelConfig::HC_FLAT_DIM, ModelConfig::HC_RANK,
+                            d_hc_stage_f16, gr.up_i8, gr.up_scale, stream);
+    }
     if (has_inject) {
         gr.inject = load_f16(loader, arena, prefix + ".block_inject_weight.weight", 0.0f, stream);
     }
@@ -244,6 +291,13 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     ple.conv1d        = load_f16(loader, arena, ple_pfx + ".conv1d.weight", 0.0f, stream);
     ple.head_bias     = load_f16(loader, arena, ng_pfx + "head_bias", 0.0f, stream);
 
+    // Temporary 4 MiB GPU staging buffer for fast GPU INT8 HC quantization (freed right after loading).
+    half* d_hc_stage = nullptr;
+    const bool use_hc_fp16 = (std::getenv("HF_HC_FP16") != nullptr && std::atoi(std::getenv("HF_HC_FP16")) != 0);
+    if (!use_hc_fp16) {
+        HF_CUDA_CHECK(cudaMalloc(&d_hc_stage, size_t(ModelConfig::HC_RANK) * ModelConfig::HC_FLAT_DIM * sizeof(half)));
+    }
+
     // 3. 40 Backbone Layers (30x GDN + 10x QSA + 40x MoE + 80x GatedResidual)
     for (int l = 0; l < ModelConfig::NUM_LAYERS; ++l) {
         auto& lw = layers[l];
@@ -251,8 +305,8 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         lw.is_qsa = ModelConfig::is_qsa_layer(l);
         const std::string lp = "model.language_model.layers." + std::to_string(l);
 
-        lw.attn_hc = load_gated_residual(loader, arena, lp + ".attn_hyper_connection", true, stream);
-        lw.mlp_hc  = load_gated_residual(loader, arena, lp + ".mlp_hyper_connection", true, stream);
+        lw.attn_hc = load_gated_residual(loader, arena, lp + ".attn_hyper_connection", true, d_hc_stage, stream);
+        lw.mlp_hc  = load_gated_residual(loader, arena, lp + ".mlp_hyper_connection", true, d_hc_stage, stream);
 
         if (lw.is_qsa) {
             load_qsa_block(loader, arena, lp + ".self_attn", lw.qsa, stream);
@@ -263,7 +317,7 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     }
 
     // 4. Final combine-less hyper_connection_mixer + 6-bpw lm_head
-    final_mixer = load_gated_residual(loader, arena, "model.language_model.hyper_connection_mixer", false, stream);
+    final_mixer = load_gated_residual(loader, arena, "model.language_model.hyper_connection_mixer", false, d_hc_stage, stream);
     lm_head = load_exl3_linear(loader, arena, "lm_head", ModelConfig::HIDDEN_SIZE, ModelConfig::VOCAB_SIZE, stream);
 
     // 5. Optional Milestone 2 built-in MTP shard (432.2 MiB)
@@ -275,12 +329,15 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         mtp.fc_embedding = load_exl3_linear(loader, arena, "mtp.fc_embedding", ModelConfig::HIDDEN_SIZE, ModelConfig::HIDDEN_SIZE, stream);
         mtp.layer0.layer_idx = 0;
         mtp.layer0.is_qsa = true;
-        mtp.layer0.attn_hc = load_gated_residual(loader, arena, "mtp.layers.0.attn_hyper_connection", true, stream);
-        mtp.layer0.mlp_hc  = load_gated_residual(loader, arena, "mtp.layers.0.mlp_hyper_connection", true, stream);
+        mtp.layer0.attn_hc = load_gated_residual(loader, arena, "mtp.layers.0.attn_hyper_connection", true, d_hc_stage, stream);
+        mtp.layer0.mlp_hc  = load_gated_residual(loader, arena, "mtp.layers.0.mlp_hyper_connection", true, d_hc_stage, stream);
         load_qsa_block(loader, arena, "mtp.layers.0.self_attn", mtp.layer0.qsa, stream);
         load_moe_block(loader, arena, "mtp.layers.0.mlp", mtp.layer0.moe, stream);
-        mtp.final_mixer = load_gated_residual(loader, arena, "mtp.hyper_connection_mixer", false, stream);
+        mtp.final_mixer = load_gated_residual(loader, arena, "mtp.hyper_connection_mixer", false, d_hc_stage, stream);
         mtp.loaded = true;
+    }
+    if (d_hc_stage != nullptr) {
+        (void)cudaFree(d_hc_stage);
     }
 
     total_gpu_weight_bytes = arena.used() - start_off;

@@ -131,6 +131,8 @@ inline DispatchGuard compute_dispatch_guard(const char* gcn_arch, int cu_count, 
     } else {
         g.max_prefill_chunk = (cus <= 36) ? 2048 : 4096;
         g.visit_flush_stride = (cus <= 36) ? 24 : 48;
+        // Native fused EXL3 WMMA prefill hits ~61 TFLOPS (~4.5x faster than hipBLAS dequant+GEMM on RDNA3/4).
+        g.prefer_fused_exl3_prefill = (gen == AmdGen::Rdna3 || gen == AmdGen::Rdna35 || gen == AmdGen::Rdna4);
     }
     return g;
 }
