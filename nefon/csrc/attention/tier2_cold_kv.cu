@@ -1,4 +1,5 @@
 #include "photon_adapter.cuh"
+#include "pure_lru.cuh"
 
 #if defined(_WIN32)
 #include "win_compat.hpp"
@@ -6,10 +7,24 @@
 #include <sys/mman.h>
 #endif
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
 namespace hf {
+
+namespace {
+
+inline bool tier2_evict_lru_env() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_TIER2_EVICT");
+        if (!s || !*s) return false;
+        return std::strcmp(s, "lru") == 0 || std::strcmp(s, "LRU") == 0 || std::strcmp(s, "1") == 0;
+    }();
+    return enabled;
+}
+
+} // namespace
 
 void Tier2ColdKvPool::init_from_mapped_region(void* mapped_host_ptr, size_t bytes, int vram_cap_tokens) {
     destroy();
@@ -274,17 +289,94 @@ void Tier2ColdKvPool::init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_p
             cache_blocks_per_layer = cache_blks_per_layer;
             vram_cache_bytes = need;
             reset_cache(nullptr);
+            if (tier2_evict_lru_env()) {
+                (void)init_lru_eviction();
+            }
         }
     }
 
     std::fprintf(stderr,
-                 "[Tier2 VRAM Hot Tier] vram_idx=%s (%.1f MiB for %d cold tok) | CLOCK-1 cache=%d blks/L (%d tok/L, %.1f MiB VRAM)\n",
+                 "[Tier2 VRAM Hot Tier] vram_idx=%s (%.1f MiB for %d cold tok) | %s cache=%d blks/L (%d tok/L, %.1f MiB VRAM)\n",
                  has_vram_idx ? (has_vram_idx_i8 ? "ON-INT8" : "ON-FP16") : "OFF",
                  double(vram_idx_bytes) / (1024.0 * 1024.0),
                  cold_max_tokens,
+                 evict_lru ? "PureLRU" : "CLOCK-1",
                  cache_blocks_per_layer,
                  cache_blocks_per_layer * 4,
                  double(vram_cache_bytes) / (1024.0 * 1024.0));
+}
+
+void Tier2ColdKvPool::destroy_lru_eviction() {
+    for (int q = 0; q < 10; ++q) {
+        if (lru_pools[q]) {
+            (void)nefon::pure_lru::destroy_lru(lru_pools[q]);
+            lru_pools[q] = nullptr;
+        }
+    }
+    if (d_lru_scratch_owned) {
+        (void)cudaFree(d_lru_scratch_owned);
+        d_lru_scratch_owned = nullptr;
+    }
+    d_lru_keys     = nullptr;
+    d_lru_cnt      = nullptr;
+    d_lru_slots    = nullptr;
+    d_lru_misses   = nullptr;
+    d_lru_evicted  = nullptr;
+    d_lru_seen_gen = nullptr;
+    d_lru_gen      = nullptr;
+    evict_lru      = false;
+}
+
+bool Tier2ColdKvPool::init_lru_eviction() {
+    destroy_lru_eviction();
+    const int cold_blks = cold_max_tokens >> 2;
+    if (!enabled || cold_blks <= 0 || cache_blocks_per_layer <= 0) return false;
+
+    for (int q = 0; q < 10; ++q) {
+        const cudaError_t rc = nefon::pure_lru::create_lru(
+            &lru_pools[q], cold_blks, cache_blocks_per_layer, /*force_single_cta=*/true);
+        if (rc != cudaSuccess || !lru_pools[q]) {
+            std::fprintf(stderr, "[Tier2 PureLRU] create_lru failed on layer %d (%s); using CLOCK-1\n",
+                         q, cudaGetErrorString(rc));
+            destroy_lru_eviction();
+            return false;
+        }
+    }
+
+    const size_t keys_b = align_up(static_cast<size_t>(MAX_MISS_PER_CALL) * sizeof(int32_t), 256);
+    const size_t cnt_b  = 256;
+    const size_t slot_b = align_up(static_cast<size_t>(MAX_MISS_PER_CALL) * sizeof(int32_t), 256);
+    const size_t miss_b = align_up(static_cast<size_t>(MAX_MISS_PER_CALL) * sizeof(bool), 256);
+    const size_t ev_b   = align_up(static_cast<size_t>(MAX_MISS_PER_CALL) * sizeof(int32_t), 256);
+    const size_t seen_b = align_up(static_cast<size_t>(cold_blks) * sizeof(uint32_t), 256);
+    const size_t gen_b  = 256;
+    const size_t total_b = keys_b + cnt_b + slot_b + miss_b + ev_b + seen_b + gen_b;
+
+    const cudaError_t alloc_rc = cudaMalloc(&d_lru_scratch_owned, total_b);
+    if (alloc_rc != cudaSuccess || !d_lru_scratch_owned) {
+        std::fprintf(stderr, "[Tier2 PureLRU] cudaMalloc(%.2f MiB) failed (%s); using CLOCK-1\n",
+                     double(total_b) / (1024.0 * 1024.0), cudaGetErrorString(alloc_rc));
+        destroy_lru_eviction();
+        return false;
+    }
+
+    uint8_t* p = static_cast<uint8_t*>(d_lru_scratch_owned);
+    d_lru_keys     = reinterpret_cast<int32_t*>(p);  p += keys_b;
+    d_lru_cnt      = reinterpret_cast<int32_t*>(p);  p += cnt_b;
+    d_lru_slots    = reinterpret_cast<int32_t*>(p);  p += slot_b;
+    d_lru_misses   = reinterpret_cast<bool*>(p);     p += miss_b;
+    d_lru_evicted  = reinterpret_cast<int32_t*>(p);  p += ev_b;
+    d_lru_seen_gen = reinterpret_cast<uint32_t*>(p); p += seen_b;
+    d_lru_gen      = reinterpret_cast<uint32_t*>(p);
+
+    const cudaError_t z1 = cudaMemset(d_lru_seen_gen, 0, seen_b);
+    const cudaError_t z2 = cudaMemset(d_lru_gen, 0, gen_b);
+    if (z1 != cudaSuccess || z2 != cudaSuccess) {
+        destroy_lru_eviction();
+        return false;
+    }
+    evict_lru = true;
+    return true;
 }
 
 void Tier2ColdKvPool::reset_cache(cudaStream_t stream) {
@@ -297,6 +389,19 @@ void Tier2ColdKvPool::reset_cache(cudaStream_t stream) {
     HF_CUDA_CHECK(cudaMemsetAsync(d_slot_gen,    0,    10ULL * cblks * sizeof(uint32_t), stream));
     HF_CUDA_CHECK(cudaMemsetAsync(d_clock_hand,  0,    10ULL * sizeof(int32_t), stream));
     HF_CUDA_CHECK(cudaMemsetAsync(d_gen_counter, 0,    10ULL * sizeof(uint32_t), stream));
+    if (d_lru_scratch_owned) {
+        if (d_lru_seen_gen) {
+            HF_CUDA_CHECK(cudaMemsetAsync(d_lru_seen_gen, 0, align_up(cold_blks * sizeof(uint32_t), 256), stream));
+        }
+        if (d_lru_gen) {
+            HF_CUDA_CHECK(cudaMemsetAsync(d_lru_gen, 0, 256, stream));
+        }
+        for (int q = 0; q < 10; ++q) {
+            if (lru_pools[q]) {
+                HF_CUDA_CHECK(nefon::pure_lru::reset_lru(lru_pools[q], stream));
+            }
+        }
+    }
 }
 
 namespace {
@@ -365,6 +470,7 @@ void Tier2ColdKvPool::sync_local_ring_from_cold(int seq_len, cudaStream_t stream
 }
 
 void Tier2ColdKvPool::destroy() {
+    destroy_lru_eviction();
     if (host_base && owns_mapping) {
         cudaHostUnregister(host_base);
 #if defined(_WIN32)

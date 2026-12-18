@@ -6,6 +6,7 @@
 
 #include "arena_allocator.cuh"
 #include "photon_adapter.cuh"
+#include "pure_lru.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 using namespace hf;
@@ -289,11 +291,227 @@ static void run_int8_indexer_parity_test() {
     std::printf("  [ok] INT8 Tier-2 Indexer vs FP16 parity (argmax=%d, max_abs_err=%.5f)\n", argmax_i8, max_err);
 }
 
+__global__ void verify_lru_view_kernel(
+    nefon::pure_lru::LruView view,
+    const int32_t* __restrict__ b2s,
+    int cold_blks,
+    int* __restrict__ mismatch_cnt
+) {
+    for (int cb = blockIdx.x * blockDim.x + threadIdx.x; cb < cold_blks; cb += blockDim.x * gridDim.x) {
+        if (view[cb] != b2s[cb]) {
+            atomicAdd(mismatch_cnt, 1);
+        }
+    }
+}
+
+static void run_pure_lru_tier2_test(int cache_slots) {
+    constexpr int VRAM_CAP = 2048;
+    constexpr int VRAM_BLKS = VRAM_CAP / 4;
+
+    StaticGpuArena arena;
+    arena.init(0, 256ULL << 20);
+
+    Tier2ColdKvPool t2;
+    t2.init(VRAM_CAP, 128ULL << 20, /*strict_hugepages=*/false);
+    check(t2.enabled && t2.cold_max_tokens >= 8192, "PureLRU Tier2 initialized");
+    t2.init_vram_hot_tier(arena, cache_slots, /*vram_idx=*/false, /*idx_i8=*/false, /*min_kv_reserve=*/8ULL << 20);
+    check(t2.cache_blocks_per_layer == cache_slots, "PureLRU requested cache_slots allocated");
+    check(t2.init_lru_eviction(), "PureLRU init_lru_eviction succeeded");
+
+    cudaStream_t stream = nullptr;
+    HF_CUDA_CHECK(cudaStreamCreate(&stream));
+
+    int32_t* d_sel_blks = static_cast<int32_t*>(arena.alloc(512 * sizeof(int32_t), "lru_sel_blks", 256));
+    int32_t* d_sel_cnts = static_cast<int32_t*>(arena.alloc(256, "lru_sel_cnts", 256));
+    int*     d_mismatch = static_cast<int*>(arena.alloc(256, "lru_mismatch", 256));
+
+    const int cold_blks = t2.cold_max_tokens >> 2;
+    const int past_len  = VRAM_CAP + cold_blks * 4;
+
+    // 1. Overlapping rotating + saturating (cnt > cache_slots when cache_slots == 64) access pattern.
+    std::vector<int32_t> h_blks(512);
+    for (int step = 0; step < 80; ++step) {
+        const int cnt = std::min(512, std::min(cold_blks, cache_slots * 2));
+        for (int i = 0; i < cnt; ++i) {
+            const int cb = (i < cache_slots / 4)
+                ? i
+                : ((step * 37 + i * 7) % cold_blks);
+            h_blks[i] = VRAM_BLKS + cb;
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_blks, h_blks.data(), cnt * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_cnts, &cnt, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        launch_tier2_clock_resolve(t2, /*qsa_ord=*/0, d_sel_blks, d_sel_cnts, 1, past_len,
+                                   /*has_local_ring=*/false, stream, /*evict_override=*/1);
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        verify_clock_bijection(t2, 0, "PureLRU bijection invariant");
+
+        int miss_cnt = 0;
+        HF_CUDA_CHECK(cudaMemcpy(&miss_cnt, t2.d_miss_cnt, sizeof(int), cudaMemcpyDeviceToHost));
+        check(miss_cnt >= 0 && miss_cnt <= std::min(cache_slots, Tier2ColdKvPool::MAX_MISS_PER_CALL),
+              "PureLRU miss_cnt bounded by cache_slots");
+
+        HF_CUDA_CHECK(cudaMemsetAsync(d_mismatch, 0, sizeof(int), stream));
+        verify_lru_view_kernel<<<32, 256, 0, stream>>>(
+            nefon::pure_lru::lru_view(t2.lru_pools[0]), t2.d_blk_to_slot, cold_blks, d_mismatch);
+        int mismatches = -1;
+        HF_CUDA_CHECK(cudaMemcpy(&mismatches, d_mismatch, sizeof(int), cudaMemcpyDeviceToHost));
+        check(mismatches == 0, "PureLRU LruView agrees 100% with d_blk_to_slot");
+    }
+
+    // 2. Exact recency eviction order after reset_cache:
+    //    Insert [0], then [1], then [2..cache_slots-1], then touch [0] (LRU->MRU), then insert [cache_slots].
+    //    Across distinct batches, block 1 becomes the unique oldest LRU entry and MUST be evicted while block 0 stays.
+    t2.reset_cache(stream);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    verify_clock_bijection(t2, 0, "PureLRU clean after reset_cache");
+
+    const int one = 1;
+    const int rest_cnt = cache_slots - 2;
+    const int32_t ins0 = VRAM_BLKS + 0;
+    const int32_t ins1 = VRAM_BLKS + 1;
+    std::vector<int32_t> h_rest(rest_cnt);
+    for (int i = 0; i < rest_cnt; ++i) h_rest[i] = VRAM_BLKS + 2 + i;
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_blks, &ins0, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_cnts, &one, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    launch_tier2_clock_resolve(t2, 0, d_sel_blks, d_sel_cnts, 1, past_len, false, stream, /*evict_override=*/1);
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_blks, &ins1, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_cnts, &one, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    launch_tier2_clock_resolve(t2, 0, d_sel_blks, d_sel_cnts, 1, past_len, false, stream, /*evict_override=*/1);
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_blks, h_rest.data(), rest_cnt * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_cnts, &rest_cnt, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    launch_tier2_clock_resolve(t2, 0, d_sel_blks, d_sel_cnts, 1, past_len, false, stream, /*evict_override=*/1);
+
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_blks, &ins0, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_cnts, &one, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    launch_tier2_clock_resolve(t2, 0, d_sel_blks, d_sel_cnts, 1, past_len, false, stream, /*evict_override=*/1);
+
+    const int32_t insert_next = VRAM_BLKS + cache_slots;
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_blks, &insert_next, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_cnts, &one, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    launch_tier2_clock_resolve(t2, 0, d_sel_blks, d_sel_cnts, 1, past_len, false, stream, /*evict_override=*/1);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<int32_t> b2s_check(cache_slots + 1);
+    HF_CUDA_CHECK(cudaMemcpy(b2s_check.data(), t2.d_blk_to_slot, (cache_slots + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    check(b2s_check[0] >= 0, "PureLRU retains recently touched block 0");
+    check(b2s_check[1] == -1, "PureLRU evicts LRU block 1");
+    check(b2s_check[cache_slots] >= 0, "PureLRU inserts new block cleanly");
+    verify_clock_bijection(t2, 0, "PureLRU bijection after exact LRU eviction");
+
+    // 3. evict_override=0 (CLOCK-LFU) after reset_cache runs cleanly without breaking LruView=empty.
+    t2.reset_cache(stream);
+    std::vector<int32_t> h_fill(cache_slots);
+    for (int i = 0; i < cache_slots; ++i) h_fill[i] = VRAM_BLKS + i;
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_blks, h_fill.data(), cache_slots * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_cnts, &cache_slots, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    launch_tier2_clock_resolve(t2, 0, d_sel_blks, d_sel_cnts, 1, past_len, false, stream, /*evict_override=*/0);
+    HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    verify_clock_bijection(t2, 0, "CLOCK-LFU bijection after reset + override=0");
+
+    HF_CUDA_CHECK(cudaStreamDestroy(stream));
+    std::printf("  [ok] Tier-2 PureLRU resolver (cache_slots=%d, bijection + LruView + exact LRU order + reset)\n", cache_slots);
+}
+
+static void run_tier2_evict_ab_bench() {
+    constexpr int VRAM_CAP    = 2048;
+    constexpr int VRAM_BLKS   = VRAM_CAP / 4;
+    constexpr int CACHE_SLOTS = 1024;
+    constexpr int STEPS       = 120;
+    constexpr int BLK_PER_STEP = 256;
+
+    StaticGpuArena arena;
+    arena.init(0, 256ULL << 20);
+    Tier2ColdKvPool t2;
+    t2.init(VRAM_CAP, 512ULL << 20, /*strict_hugepages=*/false);
+    check(t2.enabled && (t2.cold_max_tokens >> 2) >= 8192, "A/B cold_blks >= 8192");
+    t2.init_vram_hot_tier(arena, CACHE_SLOTS, /*vram_idx=*/false, /*idx_i8=*/false, /*min_kv_reserve=*/8ULL << 20);
+    check(t2.init_lru_eviction(), "A/B PureLRU init succeeded");
+
+    cudaStream_t stream = nullptr;
+    HF_CUDA_CHECK(cudaStreamCreate(&stream));
+    int32_t* d_sel_blks = static_cast<int32_t*>(arena.alloc(512 * sizeof(int32_t), "ab_sel_blks", 256));
+    int32_t* d_sel_cnts = static_cast<int32_t*>(arena.alloc(256, "ab_sel_cnts", 256));
+    HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_cnts, &BLK_PER_STEP, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+
+    cudaEvent_t t0, t1;
+    HF_CUDA_CHECK(cudaEventCreate(&t0));
+    HF_CUDA_CHECK(cudaEventCreate(&t1));
+
+    auto run_workload = [&](int evict_mode, bool scan_workload) -> std::pair<double, double> {
+        t2.reset_cache(stream);
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<int32_t> h_blks(BLK_PER_STEP);
+        long long total_refs = 0;
+        long long total_misses = 0;
+        float total_ms = 0.0f;
+
+        for (int step = 0; step < STEPS; ++step) {
+            if (!scan_workload) {
+                // Shifted working set: 3 distinct 1024-block active regions (40 steps each)
+                const int phase = step / 40;
+                const int base = phase * 1024;
+                for (int i = 0; i < BLK_PER_STEP; ++i) {
+                    const int cb = base + ((step * 97 + i * 5) & 1023);
+                    h_blks[i] = VRAM_BLKS + cb;
+                }
+            } else {
+                // Scan resistance: 128 persistent hot blocks + 128 streaming one-shot scan blocks
+                for (int i = 0; i < 128; ++i) {
+                    const int cb = ((step / 2) * 16 + i) % 1024;
+                    h_blks[i] = VRAM_BLKS + cb;
+                }
+                for (int i = 0; i < 128; ++i) {
+                    h_blks[128 + i] = VRAM_BLKS + 1024 + ((step * 128 + i) % 4096);
+                }
+            }
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_sel_blks, h_blks.data(), BLK_PER_STEP * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaEventRecord(t0, stream));
+            launch_tier2_clock_resolve(t2, 0, d_sel_blks, d_sel_cnts, 1, VRAM_CAP + 8192 * 4, false, stream, evict_mode);
+            HF_CUDA_CHECK(cudaEventRecord(t1, stream));
+            HF_CUDA_CHECK(cudaEventSynchronize(t1));
+
+            float ms = 0.0f;
+            HF_CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+            int mc = 0;
+            HF_CUDA_CHECK(cudaMemcpy(&mc, t2.d_miss_cnt, sizeof(int), cudaMemcpyDeviceToHost));
+            total_ms += ms;
+            total_refs += BLK_PER_STEP;
+            total_misses += mc;
+        }
+        const double hit_pct = 100.0 * double(total_refs - total_misses) / double(total_refs);
+        const double us_per_call = (double(total_ms) * 1000.0) / double(STEPS);
+        return {hit_pct, us_per_call};
+    };
+
+    const auto clk_shift = run_workload(0, false);
+    const auto lru_shift = run_workload(1, false);
+    const auto clk_scan  = run_workload(0, true);
+    const auto lru_scan  = run_workload(1, true);
+
+    HF_CUDA_CHECK(cudaEventDestroy(t0));
+    HF_CUDA_CHECK(cudaEventDestroy(t1));
+    HF_CUDA_CHECK(cudaStreamDestroy(stream));
+
+    std::printf("  [A/B Tier-2 1024-slot, 256 blks/step, 120 steps]\n");
+    std::printf("    phase-shift : CLOCK-LFU hit=%.2f%% (%.1f us/call) | PureLRU hit=%.2f%% (%.1f us/call)\n",
+                clk_shift.first, clk_shift.second, lru_shift.first, lru_shift.second);
+    std::printf("    hot+scan    : CLOCK-LFU hit=%.2f%% (%.1f us/call) | PureLRU hit=%.2f%% (%.1f us/call)\n",
+                clk_scan.first, clk_scan.second, lru_scan.first, lru_scan.second);
+}
+
 int main() {
     run_clock_lfu_test(64);   // Bug #8a: cache_slots < 256!
     run_clock_lfu_test(512);  // Normal cache_slots >= 256
     run_local_ring_rollback_test();
     run_int8_indexer_parity_test();
-    std::printf("PASS test_tier2_hot_tier (all 4 GPU suites passed!)\n");
+    run_pure_lru_tier2_test(64);
+    run_pure_lru_tier2_test(512);
+    run_tier2_evict_ab_bench();
+    std::printf("PASS test_tier2_hot_tier (all 6 GPU suites + A/B bench passed!)\n");
     return 0;
 }

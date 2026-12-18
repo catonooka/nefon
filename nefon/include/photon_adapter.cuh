@@ -10,6 +10,10 @@
 #include "arena_allocator.cuh"
 #include "kernel_contract.cuh"
 
+namespace nefon::pure_lru {
+struct PureLRU;
+}
+
 namespace hf {
 
 // ============================================================================
@@ -171,11 +175,26 @@ struct Tier2ColdKvPool {
     int32_t*  d_miss_slot             = nullptr; // [MAX_MISS_PER_CALL]
     int32_t*  d_miss_cnt              = nullptr; // [1]
 
+    // Optional PureLRU Tier-2 eviction (NEFON_TIER2_EVICT=lru, default CLOCK-LFU).
+    // Uses force_single_cta=true so counted_access_kernel stays 100% graph-capture safe.
+    bool                         evict_lru            = false;
+    nefon::pure_lru::PureLRU*    lru_pools[10]        = {};
+    void*                        d_lru_scratch_owned  = nullptr;
+    int32_t*                     d_lru_keys           = nullptr; // [MAX_MISS_PER_CALL]
+    int32_t*                     d_lru_cnt            = nullptr; // [1]
+    int32_t*                     d_lru_slots          = nullptr; // [MAX_MISS_PER_CALL]
+    bool*                        d_lru_misses         = nullptr; // [MAX_MISS_PER_CALL]
+    int32_t*                     d_lru_evicted        = nullptr; // [MAX_MISS_PER_CALL]
+    uint32_t*                    d_lru_seen_gen       = nullptr; // [cold_max_tokens / 4]
+    uint32_t*                    d_lru_gen            = nullptr; // [1]
+
     bool owns_mapping = false;
     void init_from_mapped_region(void* mapped_host_ptr, size_t bytes, int vram_cap_tokens);
     void init(int vram_cap_tokens, size_t max_host_bytes, bool strict_hugepages = false);
     void init_vram_hot_tier(StaticGpuArena& arena, int cache_blks_per_layer, bool vram_idx,
                             bool idx_i8 = true, size_t min_kv_reserve_bytes = (768ULL << 20));
+    bool init_lru_eviction();
+    void destroy_lru_eviction();
     static size_t estimate_host_bytes_for_tokens(int cold_tokens);
     static size_t estimate_vram_hot_tier_bytes(int cold_tokens, int cache_blks_per_layer, bool vram_idx, bool idx_i8);
     void reset_cache(cudaStream_t stream);
@@ -244,7 +263,8 @@ void launch_tier2_clock_resolve(
     int M,
     int past_len,
     bool has_local_ring,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int evict_override = -1
 );
 
 void launch_qsa_indexer_score_m1(

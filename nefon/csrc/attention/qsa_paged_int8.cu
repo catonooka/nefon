@@ -1,5 +1,6 @@
 #include "kernel_contract.cuh"
 #include "photon_adapter.cuh"
+#include "pure_lru.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
 
@@ -4785,6 +4786,203 @@ void qsa_tier2_clock_resolve_kernel(
     }
 }
 
+// ============================================================================
+// 5e-LRU. Optional PureLRU Tier-2 VRAM Hot Block Resolver (NEFON_TIER2_EVICT=lru)
+//         Single-CTA dispatch preserves CUDA/HIP Graph capture compatibility.
+// ============================================================================
+__global__ __launch_bounds__(256)
+void qsa_tier2_lru_collect_kernel(
+    const int32_t* __restrict__ sel_blks,    // [M, 512]
+    const int32_t* __restrict__ sel_cnts,    // [M]
+    int M,
+    int past_len_arg,
+    const int32_t* __restrict__ d_past_len,
+    int vram_cap,
+    int cold_max_blocks,
+    int cache_slots,
+    uint32_t* __restrict__ d_lru_seen_gen,   // [cold_max_blocks]
+    uint32_t* __restrict__ d_lru_gen,        // [1]
+    int32_t* __restrict__ d_lru_keys,        // [MAX_MISS_PER_CALL]
+    int32_t* __restrict__ d_lru_cnt,         // [1]
+    int32_t* __restrict__ d_miss_cnt,        // [1]
+    bool has_local_ring
+) {
+    __shared__ int32_t  s_cnt;
+    __shared__ uint32_t s_cur_gen;
+    __shared__ int32_t  s_wrapped;
+
+    const int tid = threadIdx.x;
+    const int past_len = d_past_len ? *d_past_len : past_len_arg;
+    const int vram_blocks = vram_cap >> 2;
+    const int limit_pos = has_local_ring ? (past_len - 2044) : past_len;
+    const int max_commit_cb = (limit_pos > vram_cap) ? ((limit_pos - vram_cap) >> 2) : 0;
+
+    if (tid == 0) {
+        s_cnt = 0;
+        s_wrapped = 0;
+        *d_miss_cnt = 0;
+        *d_lru_cnt  = 0;
+        if (max_commit_cb > 0 && cache_slots > 0 && cold_max_blocks > 0) {
+            uint32_t g = *d_lru_gen + 1u;
+            if (g == 0u) {
+                g = 1u;
+                s_wrapped = 1;
+            }
+            *d_lru_gen = g;
+            s_cur_gen = g;
+        } else {
+            s_cur_gen = 0u;
+        }
+    }
+    __syncthreads();
+
+    if (max_commit_cb <= 0 || cache_slots <= 0 || cold_max_blocks <= 0) return;
+
+    if (s_wrapped != 0) {
+        for (int i = tid; i < cold_max_blocks; i += 256) {
+            d_lru_seen_gen[i] = 0u;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t cur_gen = s_cur_gen;
+    const int limit_cb = (max_commit_cb < cold_max_blocks) ? max_commit_cb : cold_max_blocks;
+    const int cap_keys = (cache_slots < Tier2ColdKvPool::MAX_MISS_PER_CALL)
+        ? cache_slots : Tier2ColdKvPool::MAX_MISS_PER_CALL;
+
+    for (int m = 0; m < M; ++m) {
+        const int n_sel = sel_cnts[m];
+        const int32_t* row = sel_blks + static_cast<size_t>(m) * 512;
+        for (int i = tid; i < n_sel; i += 256) {
+            const int blk = row[i];
+            if (blk >= vram_blocks) {
+                const int cb = blk - vram_blocks;
+                if (cb >= 0 && cb < limit_cb) {
+                    if (atomicExch(&d_lru_seen_gen[cb], cur_gen) != cur_gen) {
+                        const int pos = atomicAdd(&s_cnt, 1);
+                        if (pos < cap_keys) {
+                            d_lru_keys[pos] = cb;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        *d_lru_cnt = (s_cnt < cap_keys) ? s_cnt : cap_keys;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void qsa_tier2_lru_commit_kernel(
+    const int32_t* __restrict__ d_lru_cnt,      // [1]
+    const int32_t* __restrict__ d_lru_keys,     // [MAX_MISS_PER_CALL]
+    const int32_t* __restrict__ d_lru_slots,    // [MAX_MISS_PER_CALL]
+    const bool*    __restrict__ d_lru_misses,   // [MAX_MISS_PER_CALL]
+    const int32_t* __restrict__ d_lru_evicted,  // [MAX_MISS_PER_CALL]
+    int cold_max_blocks,
+    int32_t* __restrict__ d_blk_to_slot,        // [cold_max_blocks]
+    int32_t* __restrict__ d_slot_to_blk,        // [cache_slots]
+    int32_t* __restrict__ d_miss_cb,            // [MAX_MISS_PER_CALL]
+    int32_t* __restrict__ d_miss_slot,          // [MAX_MISS_PER_CALL]
+    int32_t* __restrict__ d_miss_cnt            // [1]
+) {
+    const int n = *d_lru_cnt;
+    if (n <= 0) return;
+
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        if (d_lru_misses[i]) {
+            const int cb     = d_lru_keys[i];
+            const int slot   = d_lru_slots[i];
+            const int old_cb = d_lru_evicted[i];
+            if (old_cb >= 0 && old_cb < cold_max_blocks) {
+                d_blk_to_slot[old_cb] = -1;
+            }
+            d_blk_to_slot[cb]   = slot;
+            d_slot_to_blk[slot] = cb;
+            const int k = atomicAdd(d_miss_cnt, 1);
+            if (k < Tier2ColdKvPool::MAX_MISS_PER_CALL) {
+                d_miss_cb[k]   = cb;
+                d_miss_slot[k] = slot;
+            }
+        }
+    }
+}
+
+namespace {
+
+inline void launch_tier2_resolve_dispatch(
+    const Tier2ColdKvPool& tier2,
+    int qsa_ord,
+    const int32_t* sel_blks,
+    const int32_t* sel_cnts,
+    int M,
+    int past_len_arg,
+    const int32_t* d_past_len,
+    int vram_cap,
+    bool has_local_ring,
+    cudaStream_t stream,
+    int evict_override = -1
+) {
+    if (!tier2.enabled || tier2.cache_blocks_per_layer <= 0 || !tier2.d_blk_to_slot) return;
+    const int t2_cold_blks  = tier2.cold_max_tokens >> 2;
+    const int t2_cache_blks = tier2.cache_blocks_per_layer;
+    int32_t*  t2_b2s_l  = tier2.d_blk_to_slot + static_cast<size_t>(qsa_ord) * t2_cold_blks;
+    int32_t*  t2_s2b_l  = tier2.d_slot_to_blk + static_cast<size_t>(qsa_ord) * t2_cache_blks;
+    uint8_t*  t2_ref_l  = tier2.d_slot_ref    + static_cast<size_t>(qsa_ord) * t2_cache_blks;
+    uint32_t* t2_gen_l  = tier2.d_slot_gen    + static_cast<size_t>(qsa_ord) * t2_cache_blks;
+    int32_t*  t2_hand_l = tier2.d_clock_hand  + qsa_ord;
+    uint32_t* t2_gcnt_l = tier2.d_gen_counter + qsa_ord;
+
+    const bool lru_ready = (qsa_ord >= 0 && qsa_ord < 10 &&
+                            tier2.lru_pools[qsa_ord] != nullptr &&
+                            tier2.d_lru_keys != nullptr &&
+                            tier2.d_lru_cnt != nullptr &&
+                            tier2.d_lru_slots != nullptr &&
+                            tier2.d_lru_misses != nullptr &&
+                            tier2.d_lru_evicted != nullptr &&
+                            tier2.d_lru_seen_gen != nullptr &&
+                            tier2.d_lru_gen != nullptr);
+    const bool use_lru = lru_ready && ((evict_override > 0) || (evict_override < 0 && tier2.evict_lru));
+    if (use_lru) {
+        qsa_tier2_lru_collect_kernel<<<1, 256, 0, stream>>>(
+            sel_blks, sel_cnts, M, past_len_arg, d_past_len,
+            vram_cap, t2_cold_blks, t2_cache_blks,
+            tier2.d_lru_seen_gen, tier2.d_lru_gen,
+            tier2.d_lru_keys, tier2.d_lru_cnt, tier2.d_miss_cnt,
+            has_local_ring);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        const int cap_keys = (t2_cache_blks < Tier2ColdKvPool::MAX_MISS_PER_CALL)
+            ? t2_cache_blks : Tier2ColdKvPool::MAX_MISS_PER_CALL;
+        HF_CUDA_CHECK(nefon::pure_lru::access_lru(
+            tier2.lru_pools[qsa_ord],
+            tier2.d_lru_keys, tier2.d_lru_cnt, cap_keys,
+            tier2.d_lru_slots, tier2.d_lru_misses, tier2.d_lru_evicted,
+            stream));
+
+        qsa_tier2_lru_commit_kernel<<<1, 256, 0, stream>>>(
+            tier2.d_lru_cnt, tier2.d_lru_keys, tier2.d_lru_slots,
+            tier2.d_lru_misses, tier2.d_lru_evicted,
+            t2_cold_blks, t2_b2s_l, t2_s2b_l,
+            tier2.d_miss_cb, tier2.d_miss_slot, tier2.d_miss_cnt);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
+    qsa_tier2_clock_resolve_kernel<<<1, 256, 0, stream>>>(
+        sel_blks, sel_cnts, M, past_len_arg, d_past_len,
+        vram_cap, t2_cold_blks, t2_cache_blks,
+        t2_b2s_l, t2_s2b_l, t2_ref_l, t2_gen_l, t2_hand_l, t2_gcnt_l,
+        tier2.d_miss_cb, tier2.d_miss_slot, tier2.d_miss_cnt,
+        has_local_ring);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+} // namespace
+
 // Qwen4 QSA KVarN (K4V2 / K4V4, G=128, D=256) KV Write, Flush & Attention
 // ============================================================================
 namespace {
@@ -6508,9 +6706,15 @@ void launch_qsa_forward(
             const int num_blks = M >> 2;
             if (num_blks > 0) {
                 if (t2_cache_blks > 0 && t2_b2s_l != nullptr && max_end_pos > kv.max_tokens) {
-                    qsa_tier2_invalidate_spans_kernel<<<(num_blks + 255) / 256, 256, 0, stream>>>(
-                        d_span_starts, num_blks, kv.max_tokens, t2_cold_blks,
-                        t2_b2s_l, t2_s2b_l, t2_ref_l);
+                    if (tier2 != nullptr && tier2->evict_lru && tier2->lru_pools[qsa_ord] != nullptr) {
+                        HF_CUDA_CHECK(cudaMemsetAsync(t2_b2s_l, 0xFF, static_cast<size_t>(t2_cold_blks) * sizeof(int32_t), stream));
+                        HF_CUDA_CHECK(cudaMemsetAsync(t2_s2b_l, 0xFF, static_cast<size_t>(t2_cache_blks) * sizeof(int32_t), stream));
+                        HF_CUDA_CHECK(nefon::pure_lru::reset_lru(tier2->lru_pools[qsa_ord], stream));
+                    } else {
+                        qsa_tier2_invalidate_spans_kernel<<<(num_blks + 255) / 256, 256, 0, stream>>>(
+                            d_span_starts, num_blks, kv.max_tokens, t2_cold_blks,
+                            t2_b2s_l, t2_s2b_l, t2_ref_l);
+                    }
                 }
                 qsa_indexer_update_pool_parallel_f32_kernel<<<num_blks, 128, 0, stream>>>(
                     idx_qk_f32, qsa.idx_k_norm_p1, idx_raw_l, idx_pool_l,
@@ -7052,13 +7256,10 @@ void launch_qsa_forward(
     // on CUDA QSA_MAX_DEC_M=8 < MAX_VERIFY_TOK=16, so speculative verify / graph calls must stay on decode/verify kernels.
     if ((M <= QSA_MAX_DEC_M || d_past_len != nullptr || speculative_verify) && !coarse_8x) {
         if (use_sparse) {
-            if (t2_cache_blks > 0 && (d_past_len != nullptr || max_end_pos > kv.max_tokens)) {
-                qsa_tier2_clock_resolve_kernel<<<1, 256, 0, stream>>>(
-                    sel_blks, sel_cnts, M, past_len, d_past_len,
-                    kv.max_tokens, t2_cold_blks, t2_cache_blks,
-                    t2_b2s_l, t2_s2b_l, t2_ref_l, t2_gen_l, t2_hand_l, t2_gcnt_l,
-                    tier2->d_miss_cb, tier2->d_miss_slot, tier2->d_miss_cnt,
-                    /*has_local_ring=*/(t2_rk_l != nullptr));
+            if (tier2 != nullptr && t2_cache_blks > 0 && (d_past_len != nullptr || max_end_pos > kv.max_tokens)) {
+                launch_tier2_resolve_dispatch(
+                    *tier2, qsa_ord, sel_blks, sel_cnts, M, past_len, d_past_len,
+                    kv.max_tokens, /*has_local_ring=*/(t2_rk_l != nullptr), stream);
                 qsa_tier2_cache_fetch_kernel<<<128, 256, 0, stream>>>(
                     tier2->d_miss_cb, tier2->d_miss_slot, tier2->d_miss_cnt,
                     t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
@@ -7163,13 +7364,12 @@ void launch_qsa_forward(
                     const int resolve_limit = d_span_starts
                         ? max_end_pos
                         : (use_ring ? prefill_ring_lo : (tile_past + m_cnt * query_stride));
-                    qsa_tier2_clock_resolve_kernel<<<1, 256, 0, stream>>>(
-                        sel_blks + static_cast<size_t>(m0) * 512, sel_cnts + m0,
-                        m_cnt, resolve_limit, nullptr,
-                        kv.max_tokens, t2_cold_blks, t2_cache_blks,
-                        t2_b2s_l, t2_s2b_l, t2_ref_l, t2_gen_l, t2_hand_l, t2_gcnt_l,
-                        tier2->d_miss_cb, tier2->d_miss_slot, tier2->d_miss_cnt,
-                        /*has_local_ring=*/false);
+                    if (tier2 != nullptr) {
+                        launch_tier2_resolve_dispatch(
+                            *tier2, qsa_ord, sel_blks + static_cast<size_t>(m0) * 512, sel_cnts + m0,
+                            m_cnt, resolve_limit, nullptr,
+                            kv.max_tokens, /*has_local_ring=*/false, stream);
+                    }
                     qsa_tier2_cache_fetch_kernel<<<128, 256, 0, stream>>>(
                         tier2->d_miss_cb, tier2->d_miss_slot, tier2->d_miss_cnt,
                         t2_k_l, t2_v_l, t2_ks_l, t2_vs_l,
@@ -7305,23 +7505,12 @@ void launch_tier2_clock_resolve(
     int M,
     int past_len,
     bool has_local_ring,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int evict_override
 ) {
-    if (!tier2.enabled || tier2.cache_blocks_per_layer <= 0 || !tier2.d_blk_to_slot) return;
-    const int t2_cold_blks = tier2.cold_max_tokens >> 2;
-    const int t2_cache_blks = tier2.cache_blocks_per_layer;
-    qsa_tier2_clock_resolve_kernel<<<1, 256, 0, stream>>>(
-        sel_blks, sel_cnts, M, past_len, nullptr,
-        tier2.vram_token_cap, t2_cold_blks, t2_cache_blks,
-        tier2.d_blk_to_slot + static_cast<size_t>(qsa_ord) * t2_cold_blks,
-        tier2.d_slot_to_blk + static_cast<size_t>(qsa_ord) * t2_cache_blks,
-        tier2.d_slot_ref    + static_cast<size_t>(qsa_ord) * t2_cache_blks,
-        tier2.d_slot_gen    + static_cast<size_t>(qsa_ord) * t2_cache_blks,
-        tier2.d_clock_hand  + qsa_ord,
-        tier2.d_gen_counter + qsa_ord,
-        tier2.d_miss_cb, tier2.d_miss_slot, tier2.d_miss_cnt,
-        has_local_ring);
-    HF_CUDA_CHECK(cudaPeekAtLastError());
+    launch_tier2_resolve_dispatch(
+        tier2, qsa_ord, sel_blks, sel_cnts, M, past_len, nullptr,
+        tier2.vram_token_cap, has_local_ring, stream, evict_override);
 }
 
 void launch_qsa_indexer_score_m1(

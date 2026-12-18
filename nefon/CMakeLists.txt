@@ -66,6 +66,7 @@ set(NEFON_GPU_SOURCES
     csrc/attention/gated_deltanet_verify.cu
     csrc/attention/qsa_paged_int8.cu
     csrc/attention/tier2_cold_kv.cu
+    csrc/attention/pure_lru.cu
     csrc/photon/post_l2_chunker.cu
     csrc/spec_decode/sampler_248k.cu
     csrc/spec_decode/mtp_drafter.cu
@@ -173,7 +174,7 @@ if(BUILD_TESTING)
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
-            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu
+            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_pure_lru.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -278,6 +279,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_df2_fused_kv PRIVATE nefon_core)
     add_test(NAME df2_fused_kv COMMAND test_df2_fused_kv)
     set_tests_properties(df2_fused_kv PROPERTIES LABELS "gpu")
+
+    # PureLRU GPU cache manager (HIP Wave32 / CUDA Warp32): seeding, LRU order, capacity.
+    add_executable(test_pure_lru tests/test_pure_lru.cu)
+    target_link_libraries(test_pure_lru PRIVATE nefon_core)
+    add_test(NAME pure_lru COMMAND test_pure_lru)
+    set_tests_properties(pure_lru PROPERTIES LABELS "gpu")
 
     # CPU-only sweep over the PHOTON prefix layout guards (front anchor, split, leaf).
     add_executable(test_photon_prefix_layout tests/test_photon_prefix_layout.cpp)
