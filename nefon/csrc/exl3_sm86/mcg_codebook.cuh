@@ -4,6 +4,8 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 
+#include "nontemporal_load.cuh"
+
 namespace hf {
 
 // Bit-exact EXL3 mul1 (cb == 2) codebook constants from ExLlamaV3 codebook.cuh
@@ -98,15 +100,16 @@ __device__ __forceinline__ void dq8_mul1_4bit_reg_mma_a(
     a3 = *reinterpret_cast<const uint32_t*>(&f11);
 }
 
-// VarA Zero-Shuffle K=6 decode via direct L1 __ldg (0 __shfl_sync, 40 regs -> 48 warps/SM, 870 GB/s!)
+// VarA Zero-Shuffle K=6 decode via direct weight load (0 __shfl_sync, 40 regs -> 48 warps/SM, 870 GB/s!)
+template <bool NT = false>
 __device__ __forceinline__ void dq8_mul1_6bit_vara_mma_a(
     const uint32_t* __restrict__ tile_ptr,
     const Dq6LaneMeta& m,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
-    uint32_t u0 = __ldg(tile_ptr + m.idx0);
-    uint32_t u1 = __ldg(tile_ptr + m.idx1);
-    uint32_t u2 = __ldg(tile_ptr + m.idx2);
+    uint32_t u0 = ld_weight<NT>(tile_ptr + m.idx0);
+    uint32_t u1 = ld_weight<NT>(tile_ptr + m.idx1);
+    uint32_t u2 = ld_weight<NT>(tile_ptr + m.idx2);
     uint32_t lo  = __funnelshift_r(u2, u1, m.sh);
     uint32_t mid = __funnelshift_r(u1, u0, m.sh);
     uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
@@ -325,9 +328,10 @@ using wmma_hv_t = _Float16 __attribute__((ext_vector_type(16)));
 using wmma_fv8_t = float __attribute__((ext_vector_type(8)));
 using wmma_u32x8_t = uint32_t __attribute__((ext_vector_type(8)));
 
+template <bool NT = false>
 __device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int /*hi*/) {
-    const uint4 a = *reinterpret_cast<const uint4*>(p);
-    const uint4 b = *(reinterpret_cast<const uint4*>(p) + 1);
+    const uint4 a = ld_weight<NT>(reinterpret_cast<const uint4*>(p));
+    const uint4 b = ld_weight<NT>(reinterpret_cast<const uint4*>(p) + 1);
     wmma_u32x8_t v = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     return __builtin_bit_cast(wmma_hv_t, v);
 }
@@ -350,8 +354,9 @@ __device__ __forceinline__ int wmma_acc_row(int i, int hi) { return 2 * i + hi; 
 using wmma_hv_t = _Float16 __attribute__((ext_vector_type(8)));
 using wmma_fv8_t = float __attribute__((ext_vector_type(8)));
 
+template <bool NT = false>
 __device__ __forceinline__ wmma_hv_t ld_wmma_hv(const void* p, int hi) {
-    const uint4 a = *reinterpret_cast<const uint4*>(reinterpret_cast<const _Float16*>(p) + hi * 8);
+    const uint4 a = ld_weight<NT>(reinterpret_cast<const uint4*>(reinterpret_cast<const _Float16*>(p) + hi * 8));
     return __builtin_bit_cast(wmma_hv_t, a);
 }
 

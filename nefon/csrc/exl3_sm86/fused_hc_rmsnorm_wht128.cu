@@ -430,6 +430,7 @@ void gr_apply_rmsnorm_inject_4h_singlepass_kernel(
 //      + 128-CTA fused Tensor Core mma_m16n8k16_f32_f16 gr_up (~350-450 us saved on M=6!)
 //      Exact FP32 accumulation -> ZERO precision loss!
 // ============================================================================
+template <bool NT>
 __global__ __launch_bounds__(128)
 void gr_down_inject_m1_128t_kernel(
     const half* __restrict__ normed_f16, // [8192]
@@ -453,7 +454,7 @@ void gr_down_inject_m1_128t_kernel(
     #pragma unroll
     for (int pass = 0; pass < 8; ++pass) {
         const int col = pass * 1024 + tid * 8;
-        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));
+        const uint4 wv = ld_weight<NT>(reinterpret_cast<const uint4*>(w_row + col));
         const uint4 xv = __ldg(reinterpret_cast<const uint4*>(normed_f16 + col));
         half2 p = __hmul2(*reinterpret_cast<const half2*>(&xv.x), *reinterpret_cast<const half2*>(&wv.x));
         p = __hfma2(*reinterpret_cast<const half2*>(&xv.y), *reinterpret_cast<const half2*>(&wv.y), p);
@@ -478,6 +479,7 @@ void gr_down_inject_m1_128t_kernel(
     }
 }
 
+template <bool NT>
 __global__ __launch_bounds__(256)
 void gr_up_m1_512cta_1sync_kernel(
     const half* __restrict__ t_f16,      // [256] (512 B L1-resident -> zero Smem copy, 1 barrier!)
@@ -503,8 +505,8 @@ void gr_up_m1_512cta_1sync_kernel(
     const half2 t2 = *reinterpret_cast<const half2*>(&tv.z);
     const half2 t3 = *reinterpret_cast<const half2*>(&tv.w);
 
-    const uint4 wv0 = __ldg(reinterpret_cast<const uint4*>(up_w + (static_cast<size_t>(h_pair * 2 + 0) * D + d) * R + r0));
-    const uint4 wv1 = __ldg(reinterpret_cast<const uint4*>(up_w + (static_cast<size_t>(h_pair * 2 + 1) * D + d) * R + r0));
+    const uint4 wv0 = ld_weight<NT>(reinterpret_cast<const uint4*>(up_w + (static_cast<size_t>(h_pair * 2 + 0) * D + d) * R + r0));
+    const uint4 wv1 = ld_weight<NT>(reinterpret_cast<const uint4*>(up_w + (static_cast<size_t>(h_pair * 2 + 1) * D + d) * R + r0));
 
     auto dot8 = [&](uint4 wv) -> float {
         half2 p = __hmul2(t0, *reinterpret_cast<const half2*>(&wv.x));
@@ -575,9 +577,10 @@ __device__ __forceinline__ wmma_hv_t ld_wmma_hv_smem(const half* p, int hi) {
 #endif
 }
 
+template <bool NT = false>
 __device__ __forceinline__ wmma_hv_t ld_wmma_hv_i8(const int8_t* p, int hi) {
 #if defined(NEFON_HIP_WMMA_GFX12) || defined(__gfx1200__) || defined(__gfx1201__)
-    const uint2 w8 = __ldg(reinterpret_cast<const uint2*>(p + hi * 8));
+    const uint2 w8 = ld_weight<NT>(reinterpret_cast<const uint2*>(p + hi * 8));
     const int8_t* b = reinterpret_cast<const int8_t*>(&w8);
     wmma_hv_t v = {
         static_cast<_Float16>(b[0]), static_cast<_Float16>(b[1]),
@@ -588,7 +591,7 @@ __device__ __forceinline__ wmma_hv_t ld_wmma_hv_i8(const int8_t* p, int hi) {
     return v;
 #else
     (void)hi;
-    const uint4 w16 = __ldg(reinterpret_cast<const uint4*>(p));
+    const uint4 w16 = ld_weight<NT>(reinterpret_cast<const uint4*>(p));
     const int8_t* b = reinterpret_cast<const int8_t*>(&w16);
     wmma_hv_t v = {
         static_cast<_Float16>(b[0]),  static_cast<_Float16>(b[1]),
@@ -604,14 +607,16 @@ __device__ __forceinline__ wmma_hv_t ld_wmma_hv_i8(const int8_t* p, int hi) {
 #endif
 }
 #else
+template <bool NT = false>
 __device__ __forceinline__ uint32_t ld_half2_from_i8(const int8_t* p) {
-    const uint16_t raw = __ldg(reinterpret_cast<const uint16_t*>(p));
+    const uint16_t raw = ld_weight<NT>(reinterpret_cast<const uint16_t*>(p));
     const int8_t* b = reinterpret_cast<const int8_t*>(&raw);
     const half2 h = __floats2half2_rn(static_cast<float>(b[0]), static_cast<float>(b[1]));
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 #endif
 
+template <bool NT>
 __global__ __launch_bounds__(128)
 void gr_down_inject_m1_i8_128t_kernel(
     const half* __restrict__ normed_f16,  // [8192]
@@ -636,9 +641,9 @@ void gr_down_inject_m1_i8_128t_kernel(
         for (int s = 0; s < 4; ++s) {
             const int c0 = (s * 2 + 0) * 1024 + tid * 8;
             const int c1 = (s * 2 + 1) * 1024 + tid * 8;
-            const float s_acc = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(w_row + c0)),
+            const float s_acc = dot8_i8_f16(ld_weight<NT>(reinterpret_cast<const uint2*>(w_row + c0)),
                                             __ldg(reinterpret_cast<const uint4*>(normed_f16 + c0)))
-                              + dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(w_row + c1)),
+                              + dot8_i8_f16(ld_weight<NT>(reinterpret_cast<const uint2*>(w_row + c1)),
                                             __ldg(reinterpret_cast<const uint4*>(normed_f16 + c1)));
             acc = fmaf(s_acc, __ldg(sc4 + s), acc);
         }
@@ -647,7 +652,7 @@ void gr_down_inject_m1_i8_128t_kernel(
         #pragma unroll
         for (int pass = 0; pass < 8; ++pass) {
             const int col = pass * 1024 + tid * 8;
-            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));
+            const uint4 wv = ld_weight<NT>(reinterpret_cast<const uint4*>(w_row + col));
             const uint4 xv = __ldg(reinterpret_cast<const uint4*>(normed_f16 + col));
             half2 p = __hmul2(*reinterpret_cast<const half2*>(&xv.x), *reinterpret_cast<const half2*>(&wv.x));
             p = __hfma2(*reinterpret_cast<const half2*>(&xv.y), *reinterpret_cast<const half2*>(&wv.y), p);
@@ -678,6 +683,7 @@ void gr_down_inject_m1_i8_128t_kernel(
 #if defined(__HIP_PLATFORM_AMD__)
 // 256-CTA (8 channels/CTA) M=1 INT8 up-proj: each warp computes 2 channels x 2 streams = 4 rows
 // reusing the same uint4 t_f16 in VGPRs (2x fewer CTAs, 2x fewer t_f16 loads, 2x fewer barriers).
+template <bool NT>
 __global__ __launch_bounds__(256)
 void gr_up_m1_i8_256cta_kernel(
     const half* __restrict__ t_f16,      // [256]
@@ -705,10 +711,10 @@ void gr_up_m1_i8_256cta_kernel(
     const size_t row10 = static_cast<size_t>(h_pair * 2 + 0) * D + d1;
     const size_t row11 = static_cast<size_t>(h_pair * 2 + 1) * D + d1;
 
-    float g00 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row00 * R + r0)), tv);
-    float g01 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row01 * R + r0)), tv);
-    float g10 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row10 * R + r0)), tv);
-    float g11 = dot8_i8_f16(__ldg(reinterpret_cast<const uint2*>(up_i8 + row11 * R + r0)), tv);
+    float g00 = dot8_i8_f16(ld_weight<NT>(reinterpret_cast<const uint2*>(up_i8 + row00 * R + r0)), tv);
+    float g01 = dot8_i8_f16(ld_weight<NT>(reinterpret_cast<const uint2*>(up_i8 + row01 * R + r0)), tv);
+    float g10 = dot8_i8_f16(ld_weight<NT>(reinterpret_cast<const uint2*>(up_i8 + row10 * R + r0)), tv);
+    float g11 = dot8_i8_f16(ld_weight<NT>(reinterpret_cast<const uint2*>(up_i8 + row11 * R + r0)), tv);
 
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -742,6 +748,7 @@ void gr_up_m1_i8_256cta_kernel(
 }
 #endif
 
+template <bool NT>
 __global__ __launch_bounds__(256)
 void gr_up_m1_i8_512cta_1sync_kernel(
     const half* __restrict__ t_f16,      // [256]
@@ -765,8 +772,8 @@ void gr_up_m1_i8_512cta_1sync_kernel(
     const uint4 tv = __ldg(reinterpret_cast<const uint4*>(t_f16 + r0));
     const size_t row0 = static_cast<size_t>(h_pair * 2 + 0) * D + d;
     const size_t row1 = static_cast<size_t>(h_pair * 2 + 1) * D + d;
-    const uint2 wv0 = __ldg(reinterpret_cast<const uint2*>(up_i8 + row0 * R + r0));
-    const uint2 wv1 = __ldg(reinterpret_cast<const uint2*>(up_i8 + row1 * R + r0));
+    const uint2 wv0 = ld_weight<NT>(reinterpret_cast<const uint2*>(up_i8 + row0 * R + r0));
+    const uint2 wv1 = ld_weight<NT>(reinterpret_cast<const uint2*>(up_i8 + row1 * R + r0));
 
     float g0 = dot8_i8_f16(wv0, tv);
     float g1 = dot8_i8_f16(wv1, tv);
@@ -795,7 +802,7 @@ void gr_up_m1_i8_512cta_1sync_kernel(
     }
 }
 
-template <int M_CAP, int K_SPLITS>
+template <int M_CAP, int K_SPLITS, bool NT = false>
 __global__ __launch_bounds__(128)
 void gr_down_inject_mma_i8_kernel(
     const half* __restrict__ normed_f16,  // [M, 8192]
@@ -832,7 +839,7 @@ void gr_down_inject_mma_i8_kernel(
             const int8_t* w_i8 = down_i8 + static_cast<size_t>(rt * 16 + l16) * K;
             #pragma unroll
             for (int k = 0; k < K_WARP; k += 16) {
-                const wmma_hv_t a_hv = ld_wmma_hv_i8(w_i8 + k_base + k, hi);
+                const wmma_hv_t a_hv = ld_wmma_hv_i8<NT>(w_i8 + k_base + k, hi);
                 const wmma_hv_t b_hv = vb ? ld_wmma_hv(x_wptr + k_base + k, hi) : zero_hv;
                 wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
             }
@@ -848,7 +855,7 @@ void gr_down_inject_mma_i8_kernel(
             const half* w_ptr = vr ? (inject_w + static_cast<size_t>(l16) * K) : inject_w;
             #pragma unroll
             for (int k = 0; k < K_WARP; k += 16) {
-                const wmma_hv_t a_hv = vr ? ld_wmma_hv(w_ptr + k_base + k, hi) : zero_hv;
+                const wmma_hv_t a_hv = vr ? ld_wmma_hv<NT>(w_ptr + k_base + k, hi) : zero_hv;
                 const wmma_hv_t b_hv = vb ? ld_wmma_hv(x_wptr + k_base + k, hi) : zero_hv;
                 wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
             }
@@ -870,10 +877,10 @@ void gr_down_inject_mma_i8_kernel(
         #pragma unroll
         for (int k = 0; k < K_WARP; k += 16) {
             const int kc = k_base + k + tid_g * 2;
-            uint32_t a0 = ld_half2_from_i8(w0_ptr + kc);
-            uint32_t a2 = ld_half2_from_i8(w0_ptr + kc + 8);
-            uint32_t a1 = ld_half2_from_i8(w1_ptr + kc);
-            uint32_t a3 = ld_half2_from_i8(w1_ptr + kc + 8);
+            uint32_t a0 = ld_half2_from_i8<NT>(w0_ptr + kc);
+            uint32_t a2 = ld_half2_from_i8<NT>(w0_ptr + kc + 8);
+            uint32_t a1 = ld_half2_from_i8<NT>(w1_ptr + kc);
+            uint32_t a3 = ld_half2_from_i8<NT>(w1_ptr + kc + 8);
             uint32_t b0 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(x_ptr + kc))     : 0u;
             uint32_t b1 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(x_ptr + kc + 8)) : 0u;
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
@@ -888,8 +895,8 @@ void gr_down_inject_mma_i8_kernel(
         #pragma unroll
         for (int k = 0; k < K_WARP; k += 16) {
             const int kc = k_base + k + tid_g * 2;
-            uint32_t a0 = vr0 ? __ldg(reinterpret_cast<const uint32_t*>(w0_ptr + kc))     : 0u;
-            uint32_t a2 = vr0 ? __ldg(reinterpret_cast<const uint32_t*>(w0_ptr + kc + 8)) : 0u;
+            uint32_t a0 = vr0 ? ld_weight<NT>(reinterpret_cast<const uint32_t*>(w0_ptr + kc))     : 0u;
+            uint32_t a2 = vr0 ? ld_weight<NT>(reinterpret_cast<const uint32_t*>(w0_ptr + kc + 8)) : 0u;
             uint32_t b0 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(x_ptr + kc))     : 0u;
             uint32_t b1 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(x_ptr + kc + 8)) : 0u;
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, 0u, a2, 0u, b0, b1);
@@ -913,7 +920,7 @@ void gr_down_inject_mma_i8_kernel(
     }
 }
 
-template <int M_CAP, int K_SPLITS = 0>
+template <int M_CAP, int K_SPLITS = 0, bool NT = false>
 __global__ __launch_bounds__(256)
 void gr_up_mma_i8_128cta_fused_kernel(
     const half* __restrict__ t_f16,       // [M, 256] (used when K_SPLITS == 0)
@@ -977,7 +984,7 @@ void gr_up_mma_i8_128cta_fused_kernel(
         const wmma_hv_t zero_hv = {};
         #pragma unroll
         for (int k = 0; k < 128; k += 16) {
-            const wmma_hv_t a_hv = ld_wmma_hv_i8(w_ptr + k_base + k, hi);
+            const wmma_hv_t a_hv = ld_wmma_hv_i8<NT>(w_ptr + k_base + k, hi);
             const wmma_hv_t b_hv = vb
                 ? ((K_SPLITS > 0) ? ld_wmma_hv_smem(t_wptr + k_base + k, hi) : ld_wmma_hv(t_wptr + k_base + k, hi))
                 : zero_hv;
@@ -1003,10 +1010,10 @@ void gr_up_mma_i8_128cta_fused_kernel(
     #pragma unroll
     for (int k = 0; k < 128; k += 16) {
         const int kc = k_base + k + tid_g * 2;
-        uint32_t a0 = ld_half2_from_i8(w0_ptr + kc);
-        uint32_t a2 = ld_half2_from_i8(w0_ptr + kc + 8);
-        uint32_t a1 = ld_half2_from_i8(w1_ptr + kc);
-        uint32_t a3 = ld_half2_from_i8(w1_ptr + kc + 8);
+        uint32_t a0 = ld_half2_from_i8<NT>(w0_ptr + kc);
+        uint32_t a2 = ld_half2_from_i8<NT>(w0_ptr + kc + 8);
+        uint32_t a1 = ld_half2_from_i8<NT>(w1_ptr + kc);
+        uint32_t a3 = ld_half2_from_i8<NT>(w1_ptr + kc + 8);
         uint32_t b0 = valid_b ? ((K_SPLITS > 0) ? *reinterpret_cast<const uint32_t*>(t_ptr + kc) : __ldg(reinterpret_cast<const uint32_t*>(t_ptr + kc))) : 0u;
         uint32_t b1 = valid_b ? ((K_SPLITS > 0) ? *reinterpret_cast<const uint32_t*>(t_ptr + kc + 8) : __ldg(reinterpret_cast<const uint32_t*>(t_ptr + kc + 8))) : 0u;
         mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
@@ -1123,7 +1130,7 @@ void gr_silu_f16_inplace_kernel(half* __restrict__ buf, int n) {
 }
 
 // Tensor Core MMA m16n8k16_f32_f16 gr_down + inject for M in [2, 8] (exact FP32 accum, 0 loop barriers!)
-template <int M_FIXED, int K_SPLITS>
+template <int M_FIXED, int K_SPLITS, bool NT = false>
 __global__ __launch_bounds__(128)
 void gr_down_inject_mma_kernel(
     const half* __restrict__ normed_f16, // [M, 8192]
@@ -1158,7 +1165,7 @@ void gr_down_inject_mma_kernel(
         const wmma_hv_t zero_hv = {};
         #pragma unroll
         for (int k = 0; k < K_WARP; k += 16) {
-            const wmma_hv_t a_hv = vr ? ld_wmma_hv(w_ptr + k_base + k, hi) : zero_hv;
+            const wmma_hv_t a_hv = vr ? ld_wmma_hv<NT>(w_ptr + k_base + k, hi) : zero_hv;
             const wmma_hv_t b_hv = vb ? ld_wmma_hv(x_wptr + k_base + k, hi) : zero_hv;
             wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
         }
@@ -1182,10 +1189,10 @@ void gr_down_inject_mma_kernel(
     #pragma unroll
     for (int k = 0; k < K_WARP; k += 16) {
         const int kc = k_base + k + tid_g * 2;
-        uint32_t a0 = vr0 ? __ldg(reinterpret_cast<const uint32_t*>(w0_ptr + kc))     : 0u;
-        uint32_t a2 = vr0 ? __ldg(reinterpret_cast<const uint32_t*>(w0_ptr + kc + 8)) : 0u;
-        uint32_t a1 = vr1 ? __ldg(reinterpret_cast<const uint32_t*>(w1_ptr + kc))     : 0u;
-        uint32_t a3 = vr1 ? __ldg(reinterpret_cast<const uint32_t*>(w1_ptr + kc + 8)) : 0u;
+        uint32_t a0 = vr0 ? ld_weight<NT>(reinterpret_cast<const uint32_t*>(w0_ptr + kc))     : 0u;
+        uint32_t a2 = vr0 ? ld_weight<NT>(reinterpret_cast<const uint32_t*>(w0_ptr + kc + 8)) : 0u;
+        uint32_t a1 = vr1 ? ld_weight<NT>(reinterpret_cast<const uint32_t*>(w1_ptr + kc))     : 0u;
+        uint32_t a3 = vr1 ? ld_weight<NT>(reinterpret_cast<const uint32_t*>(w1_ptr + kc + 8)) : 0u;
         uint32_t b0 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(x_ptr + kc))     : 0u;
         uint32_t b1 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(x_ptr + kc + 8)) : 0u;
         mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
@@ -1234,7 +1241,7 @@ void gr_down_mma_epilogue_kernel(
 }
 
 // Tensor Core MMA m16n8k16_f32_f16 fused gr_up + sigmoid-mean for M in [2, 8] (128 CTAs x 256t, 0 loop barriers!)
-template <int M_FIXED>
+template <int M_FIXED, bool NT = false>
 __global__ __launch_bounds__(256)
 void gr_up_mma_128cta_fused_kernel(
     const half* __restrict__ t_f16,      // [M, 256]
@@ -1266,7 +1273,7 @@ void gr_up_mma_128cta_fused_kernel(
         const wmma_hv_t zero_hv = {};
         #pragma unroll
         for (int k = 0; k < 128; k += 16) {
-            const wmma_hv_t a_hv = ld_wmma_hv(w_ptr + k_base + k, hi);
+            const wmma_hv_t a_hv = ld_wmma_hv<NT>(w_ptr + k_base + k, hi);
             const wmma_hv_t b_hv = vb ? ld_wmma_hv(t_wptr + k_base + k, hi) : zero_hv;
             wacc = wmma_f16_f32_16x16x16(a_hv, b_hv, wacc);
         }
@@ -1285,10 +1292,10 @@ void gr_up_mma_128cta_fused_kernel(
     #pragma unroll
     for (int k = 0; k < 128; k += 16) {
         const int kc = k_base + k + tid_g * 2;
-        uint32_t a0 = __ldg(reinterpret_cast<const uint32_t*>(w0_ptr + kc));
-        uint32_t a2 = __ldg(reinterpret_cast<const uint32_t*>(w0_ptr + kc + 8));
-        uint32_t a1 = __ldg(reinterpret_cast<const uint32_t*>(w1_ptr + kc));
-        uint32_t a3 = __ldg(reinterpret_cast<const uint32_t*>(w1_ptr + kc + 8));
+        uint32_t a0 = ld_weight<NT>(reinterpret_cast<const uint32_t*>(w0_ptr + kc));
+        uint32_t a2 = ld_weight<NT>(reinterpret_cast<const uint32_t*>(w0_ptr + kc + 8));
+        uint32_t a1 = ld_weight<NT>(reinterpret_cast<const uint32_t*>(w1_ptr + kc));
+        uint32_t a3 = ld_weight<NT>(reinterpret_cast<const uint32_t*>(w1_ptr + kc + 8));
         uint32_t b0 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(t_ptr + kc))     : 0u;
         uint32_t b1 = valid_b ? __ldg(reinterpret_cast<const uint32_t*>(t_ptr + kc + 8)) : 0u;
         mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
@@ -1440,13 +1447,14 @@ void launch_gated_residual_mix(
     void* scratch,
     cublasHandle_t cublas,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override
 ) {
+    const bool nt = nefon_nontemporal_weight_loads(M, nt_override);
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (384ULL << 20) : (160ULL << 20));
     float* normed_f32 = (M == 1) ? sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM) : nullptr;
     auto*  normed_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM);
     auto*  t_f16      = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::HC_RANK);
-
     const bool use_i8 = (gr.down_i8 != nullptr && gr.up_i8 != nullptr);
 #if defined(__HIP_PLATFORM_AMD__) && (defined(NEFON_HIP_WMMA_GFX11) || defined(NEFON_HIP_WMMA_GFX12))
     const int max_mma_m = use_i8 ? 16 : 8;
@@ -1476,20 +1484,28 @@ void launch_gated_residual_mix(
     if (M == 1) {
         const int down_rows = gr.has_inject ? (ModelConfig::HC_RANK + 4) : ModelConfig::HC_RANK;
         if (use_i8) {
-            gr_down_inject_m1_i8_128t_kernel<<<down_rows, 128, 0, stream>>>(
-                normed_f16, gr.down_i8, gr.down_scale, gr.inject, t_f16, out_post_f32);
+            auto launch_m1_i8 = [&]<bool NT>() {
+                gr_down_inject_m1_i8_128t_kernel<NT><<<down_rows, 128, 0, stream>>>(
+                    normed_f16, gr.down_i8, gr.down_scale, gr.inject, t_f16, out_post_f32);
 #if defined(__HIP_PLATFORM_AMD__)
-            gr_up_m1_i8_256cta_kernel<<<ModelConfig::HIDDEN_SIZE / 8, 256, 0, stream>>>(
-                t_f16, gr.up_i8, gr.up_scale, normed_f32, out_mixed_f16);
+                gr_up_m1_i8_256cta_kernel<NT><<<ModelConfig::HIDDEN_SIZE / 8, 256, 0, stream>>>(
+                    t_f16, gr.up_i8, gr.up_scale, normed_f32, out_mixed_f16);
 #else
-            gr_up_m1_i8_512cta_1sync_kernel<<<ModelConfig::HIDDEN_SIZE / 4, 256, 0, stream>>>(
-                t_f16, gr.up_i8, gr.up_scale, normed_f32, out_mixed_f16);
+                gr_up_m1_i8_512cta_1sync_kernel<NT><<<ModelConfig::HIDDEN_SIZE / 4, 256, 0, stream>>>(
+                    t_f16, gr.up_i8, gr.up_scale, normed_f32, out_mixed_f16);
 #endif
+            };
+            if (nt) launch_m1_i8.template operator()<true>();
+            else    launch_m1_i8.template operator()<false>();
         } else {
-            gr_down_inject_m1_128t_kernel<<<down_rows, 128, 0, stream>>>(
-                normed_f16, gr.down, gr.inject, t_f16, out_post_f32);
-            gr_up_m1_512cta_1sync_kernel<<<ModelConfig::HIDDEN_SIZE / 4, 256, 0, stream>>>(
-                t_f16, gr.up, normed_f32, out_mixed_f16);
+            auto launch_m1_f16 = [&]<bool NT>() {
+                gr_down_inject_m1_128t_kernel<NT><<<down_rows, 128, 0, stream>>>(
+                    normed_f16, gr.down, gr.inject, t_f16, out_post_f32);
+                gr_up_m1_512cta_1sync_kernel<NT><<<ModelConfig::HIDDEN_SIZE / 4, 256, 0, stream>>>(
+                    t_f16, gr.up, normed_f32, out_mixed_f16);
+            };
+            if (nt) launch_m1_f16.template operator()<true>();
+            else    launch_m1_f16.template operator()<false>();
         }
     } else if (M <= max_mma_m) {
         // Tensor Core MMA/WMMA decode/verify path (exact FP32 accum, 0 loop barriers!)
@@ -1501,45 +1517,53 @@ void launch_gated_residual_mix(
         const int down_tiles = gr.has_inject ? 17 : 16;
         const int down_rows  = gr.has_inject ? 260 : 256;
         auto* partials = sb.alloc_typed<float>(static_cast<size_t>(K_SPLITS) * M * 260);
-        auto dispatch_m_i8 = [&]<int MCAP>() {
-            gr_down_inject_mma_i8_kernel<MCAP, K_SPLITS><<<dim3(down_tiles, K_SPLITS), 128, 0, stream>>>(
+        auto dispatch_m_i8 = [&]<int MCAP, bool NT>() {
+            gr_down_inject_mma_i8_kernel<MCAP, K_SPLITS, NT><<<dim3(down_tiles, K_SPLITS), 128, 0, stream>>>(
                 normed_f16, gr.down_i8, gr.down_scale, gr.inject, partials, M);
-            gr_up_mma_i8_128cta_fused_kernel<MCAP, K_SPLITS><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
+            gr_up_mma_i8_128cta_fused_kernel<MCAP, K_SPLITS, NT><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
                 nullptr, gr.up_i8, gr.up_scale, normed_f16, out_mixed_f16,
                 partials, gr.has_inject ? out_post_f32 : nullptr, M);
         };
-        auto dispatch_m_f16 = [&]<int MF>() {
-            gr_down_inject_mma_kernel<MF, K_SPLITS><<<dim3(down_tiles, K_SPLITS), 128, 0, stream>>>(
+        auto dispatch_m_i8_nt = [&]<int MCAP>() {
+            if (nt) dispatch_m_i8.template operator()<MCAP, true>();
+            else    dispatch_m_i8.template operator()<MCAP, false>();
+        };
+        auto dispatch_m_f16 = [&]<int MF, bool NT>() {
+            gr_down_inject_mma_kernel<MF, K_SPLITS, NT><<<dim3(down_tiles, K_SPLITS), 128, 0, stream>>>(
                 normed_f16, gr.down, gr.inject, partials);
             gr_down_mma_epilogue_kernel<MF, K_SPLITS><<<MF, 260, 0, stream>>>(
                 partials, t_f16, out_post_f32, down_rows);
-            gr_up_mma_128cta_fused_kernel<MF><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
+            gr_up_mma_128cta_fused_kernel<MF, NT><<<ModelConfig::HIDDEN_SIZE / 16, 256, 0, stream>>>(
                 t_f16, gr.up, normed_f16, out_mixed_f16);
+        };
+        auto dispatch_m_f16_nt = [&]<int MF>() {
+            if (nt) dispatch_m_f16.template operator()<MF, true>();
+            else    dispatch_m_f16.template operator()<MF, false>();
         };
         if (use_i8) {
             switch (M) {
-                case 2: dispatch_m_i8.template operator()<2>(); break;
-                case 3: dispatch_m_i8.template operator()<3>(); break;
-                case 4: dispatch_m_i8.template operator()<4>(); break;
-                case 5: dispatch_m_i8.template operator()<5>(); break;
-                case 6: dispatch_m_i8.template operator()<6>(); break;
-                case 7: dispatch_m_i8.template operator()<7>(); break;
-                case 8: dispatch_m_i8.template operator()<8>(); break;
+                case 2: dispatch_m_i8_nt.template operator()<2>(); break;
+                case 3: dispatch_m_i8_nt.template operator()<3>(); break;
+                case 4: dispatch_m_i8_nt.template operator()<4>(); break;
+                case 5: dispatch_m_i8_nt.template operator()<5>(); break;
+                case 6: dispatch_m_i8_nt.template operator()<6>(); break;
+                case 7: dispatch_m_i8_nt.template operator()<7>(); break;
+                case 8: dispatch_m_i8_nt.template operator()<8>(); break;
                 default:
-                    if (M <= 12) dispatch_m_i8.template operator()<12>();
-                    else         dispatch_m_i8.template operator()<16>();
+                    if (M <= 12) dispatch_m_i8_nt.template operator()<12>();
+                    else         dispatch_m_i8_nt.template operator()<16>();
                     break;
             }
         } else {
             // `max_mma_m` is 8 whenever `!use_i8` (M > 8 takes the cuBLAS/rocBLAS path below).
             switch (M) {
-                case 2: dispatch_m_f16.template operator()<2>(); break;
-                case 3: dispatch_m_f16.template operator()<3>(); break;
-                case 4: dispatch_m_f16.template operator()<4>(); break;
-                case 5: dispatch_m_f16.template operator()<5>(); break;
-                case 6: dispatch_m_f16.template operator()<6>(); break;
-                case 7: dispatch_m_f16.template operator()<7>(); break;
-                case 8: dispatch_m_f16.template operator()<8>(); break;
+                case 2: dispatch_m_f16_nt.template operator()<2>(); break;
+                case 3: dispatch_m_f16_nt.template operator()<3>(); break;
+                case 4: dispatch_m_f16_nt.template operator()<4>(); break;
+                case 5: dispatch_m_f16_nt.template operator()<5>(); break;
+                case 6: dispatch_m_f16_nt.template operator()<6>(); break;
+                case 7: dispatch_m_f16_nt.template operator()<7>(); break;
+                case 8: dispatch_m_f16_nt.template operator()<8>(); break;
                 default: break;
             }
         }
