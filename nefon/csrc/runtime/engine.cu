@@ -1489,6 +1489,10 @@ void HyperFoldEngine::destroy_m1_graphs() {
                 cudaGraphExecDestroy(graph_m1_exec_[s][sp]);
                 graph_m1_exec_[s][sp] = nullptr;
             }
+            if (graph_m1_screen_exec_[s][sp]) {
+                cudaGraphExecDestroy(graph_m1_screen_exec_[s][sp]);
+                graph_m1_screen_exec_[s][sp] = nullptr;
+            }
         }
     }
     for (int k = 0; k < 6; ++k) {
@@ -1509,6 +1513,10 @@ void HyperFoldEngine::destroy_m1_graphs() {
                 if (graph_ver_exec_[s][m][sp]) {
                     cudaGraphExecDestroy(graph_ver_exec_[s][m][sp]);
                     graph_ver_exec_[s][m][sp] = nullptr;
+                }
+                if (graph_ver_screen_exec_[s][m][sp]) {
+                    cudaGraphExecDestroy(graph_ver_screen_exec_[s][m][sp]);
+                    graph_ver_screen_exec_[s][m][sp] = nullptr;
                 }
             }
         }
@@ -1604,8 +1612,10 @@ void HyperFoldEngine::capture_batch_graph(int B, int is_sparse) {
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
 }
 
-void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
-    if (graph_ver_exec_[slot][M][is_sparse] != nullptr) return;
+void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse, bool screen) {
+    cudaGraphExec_t& target = screen ? graph_ver_screen_exec_[slot][M][is_sparse]
+                                     : graph_ver_exec_[slot][M][is_sparse];
+    if (target != nullptr) return;
     const int saved_committed = state_.committed;
     const int saved_working   = state_.working;
     state_.committed = slot;
@@ -1683,14 +1693,19 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
     HF_CUDA_CHECK(cudaMemcpyAsync(d_verify_streams_, d_streams_,
                                   static_cast<size_t>(M) * ModelConfig::HC_FLAT_DIM * sizeof(float),
                                   cudaMemcpyDeviceToDevice, stream_compute_));
-    launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
+    if (screen) {
+        launch_lm_head_screen(d_mixed_, d_work_scratch_, work_scratch_bytes_,
+                              weights_.lm_head, weights_.lm_head_screen, d_logits_, M, stream_compute_);
+    } else {
+        launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
+    }
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
-    cudaError_t irc = cudaGraphInstantiate(&graph_ver_exec_[slot][M][is_sparse], graph, nullptr, nullptr, 0);
+    cudaError_t irc = cudaGraphInstantiate(&target, graph, nullptr, nullptr, 0);
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
     if (irc == cudaErrorMemoryAllocation) {
         (void)cudaGetLastError();
-        graph_ver_exec_[slot][M][is_sparse] = nullptr;
+        target = nullptr;
     } else {
         HF_CUDA_CHECK(irc);
     }
@@ -1699,8 +1714,10 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
     state_.working   = saved_working;
 }
 
-void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
-    if (graph_m1_exec_[slot][is_sparse] != nullptr) return;
+void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse, bool screen) {
+    cudaGraphExec_t& target = screen ? graph_m1_screen_exec_[slot][is_sparse]
+                                     : graph_m1_exec_[slot][is_sparse];
+    if (target != nullptr) return;
     const int saved_committed = state_.committed;
     state_.committed = slot;
 
@@ -1774,11 +1791,16 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
     HF_CUDA_CHECK(cudaMemcpyAsync(d_last_mixed_, d_mixed_,
                                   ModelConfig::HIDDEN_SIZE * sizeof(half),
                                   cudaMemcpyDeviceToDevice, stream_compute_));
-    launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+    if (screen) {
+        launch_lm_head_screen(d_mixed_, d_work_scratch_, work_scratch_bytes_,
+                              weights_.lm_head, weights_.lm_head_screen, d_logits_, 1, stream_compute_);
+    } else {
+        launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+    }
     launch_fast_argmax_vocab(d_logits_, d_work_scratch_, d_argmax_out_, ModelConfig::VOCAB_SIZE, stream_compute_);
 
     HF_CUDA_CHECK(cudaStreamEndCapture(stream_compute_, &graph));
-    HF_CUDA_CHECK(cudaGraphInstantiate(&graph_m1_exec_[slot][is_sparse], graph, nullptr, nullptr, 0));
+    HF_CUDA_CHECK(cudaGraphInstantiate(&target, graph, nullptr, nullptr, 0));
     HF_CUDA_CHECK(cudaGraphDestroy(graph));
 
     state_.committed = saved_committed;
@@ -1811,6 +1833,7 @@ void HyperFoldEngine::release() {
     gdn_ckpt_buckets_.clear();
     gdn_ckpt_io_buf_.clear();
     host_dma_.release();
+    weights_.lm_head_screen.release();
     arena_.release();
     d_photon_gdn_anchor_f16_ = nullptr;
     has_photon_gdn_anchor_   = false;
@@ -2270,7 +2293,8 @@ const float* HyperFoldEngine::forward_tokens(
     int M,
     bool compute_logits,
     const ForwardDebugHooks* hooks,
-    const QsaPhotonCoarseHooks* qsa_probe_hooks
+    const QsaPhotonCoarseHooks* qsa_probe_hooks,
+    bool greedy_lm_head
 ) {
     if (!initialized_ || M <= 0) return nullptr;
     if (weights_.mtp_nanospec.valid()) {
@@ -2283,6 +2307,7 @@ const float* HyperFoldEngine::forward_tokens(
                                  std::to_string(total_context_capacity()) + ")");
     }
     last_fwd_computed_argmax_ = false;
+    const bool want_lm_screen = greedy_lm_head && weights_.lm_head_screen.valid();
     if (M == 1) last_step_had_overhead_ = false;
 
     // ULTRA-FAST M=1 STATIC CUDA GRAPH PATH (1 x 5KB H2D DMA + 1 x cudaGraphLaunch = ZERO launch gaps!)
@@ -2303,8 +2328,10 @@ const float* HyperFoldEngine::forward_tokens(
 
         const int slot = state_.committed;
         const int is_sparse = (kv_.seq_len >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
-        if (graph_m1_exec_[slot][is_sparse] == nullptr) {
-            capture_m1_graph(slot, is_sparse);
+        cudaGraphExec_t* m1_graph = want_lm_screen ? &graph_m1_screen_exec_[slot][is_sparse]
+                                                   : &graph_m1_exec_[slot][is_sparse];
+        if (*m1_graph == nullptr) {
+            capture_m1_graph(slot, is_sparse, want_lm_screen);
             last_step_had_overhead_ = true;
         }
 
@@ -2319,7 +2346,7 @@ const float* HyperFoldEngine::forward_tokens(
                 weights_, host_dma_, mtp_kv_, d_work_scratch_, cublas_, stream_compute_);
             mtp_kv_.seq_len += 1;
         }
-        HF_CUDA_CHECK(cudaGraphLaunch(graph_m1_exec_[slot][is_sparse], stream_compute_));
+        HF_CUDA_CHECK(cudaGraphLaunch(*m1_graph, stream_compute_));
 
         kv_.seq_len += 1;
         if (dflash2_.loaded()) {
@@ -2568,7 +2595,12 @@ const float* HyperFoldEngine::forward_tokens(
             HF_CUDA_CHECK(cudaMemcpyAsync(d_last_mixed_, last_hidden,
                                           ModelConfig::HIDDEN_SIZE * sizeof(half),
                                           cudaMemcpyDeviceToDevice, stream_compute_));
-            launch_exl3_linear(last_hidden, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+            if (want_lm_screen && M == 1) {
+                launch_lm_head_screen(last_hidden, d_work_scratch_, work_scratch_bytes_,
+                                      weights_.lm_head, weights_.lm_head_screen, d_logits_, 1, stream_compute_);
+            } else {
+                launch_exl3_linear(last_hidden, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, 1, stream_compute_);
+            }
             last_logits_ptr = d_logits_;
         } else if (weights_.mtp.loaded) {
             const float* last_streams = d_streams_ + static_cast<size_t>(chunk - 1) * ModelConfig::HC_FLAT_DIM;
@@ -5414,7 +5446,7 @@ void HyperFoldEngine::run_photon_trace_pair(
     HF_CUDA_CHECK(cudaFree(d_ceff44));
 }
 
-const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, int M, int branch_b_idx) {
+const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, int M, int branch_b_idx, bool greedy_lm_head) {
     if (!initialized_ || M <= 0 || M > DualSlotRecurrentState::MAX_VERIFY_TOK) {
         throw std::runtime_error("forward_verify_speculative requires 1 <= M <= MAX_VERIFY_TOK");
     }
@@ -5422,6 +5454,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         throw std::runtime_error("QSA KV cache capacity exceeded during speculative verify");
     }
     last_fwd_computed_argmax_ = false;
+    const bool want_lm_screen = greedy_lm_head && M <= 8 && weights_.lm_head_screen.valid();
     const int past_len = kv_.seq_len;
 
     int64_t hist[2 + DualSlotRecurrentState::MAX_VERIFY_TOK];
@@ -5470,26 +5503,29 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
         const int slot = state_.committed;
         const int is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
+        cudaGraphExec_t* ver_graph = want_lm_screen ? &graph_ver_screen_exec_[slot][M][is_sparse]
+                                                    : &graph_ver_exec_[slot][M][is_sparse];
         bool graph_ok = true;
-        if (graph_ver_exec_[slot][M][is_sparse] == nullptr) {
+        if (*ver_graph == nullptr) {
             size_t free_b = 0, total_b = 0;
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < (128ULL << 20)) {
                 graph_ok = false;
             } else {
-                capture_verify_graph(slot, M, is_sparse);
+                if (want_lm_screen) last_step_had_overhead_ = true;
+                capture_verify_graph(slot, M, is_sparse, want_lm_screen);
             }
         }
-        if (graph_ok && graph_ver_exec_[slot][M][is_sparse] != nullptr) {
+        if (graph_ok && *ver_graph != nullptr) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
-            cudaError_t lrc = cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_);
+            cudaError_t lrc = cudaGraphLaunch(*ver_graph, stream_compute_);
             if (lrc == cudaSuccess) {
                 return d_logits_;
             }
             if (lrc == cudaErrorMemoryAllocation) {
                 (void)cudaGetLastError();
-                cudaGraphExecDestroy(graph_ver_exec_[slot][M][is_sparse]);
-                graph_ver_exec_[slot][M][is_sparse] = nullptr;
+                cudaGraphExecDestroy(*ver_graph);
+                *ver_graph = nullptr;
             } else {
                 HF_CUDA_CHECK(lrc);
             }
@@ -5604,7 +5640,12 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
     // Project ALL M verify positions through 6-bpw lm_head -> d_logits_ [M, 248320]!
     pb();
-    launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
+    if (want_lm_screen) {
+        launch_lm_head_screen(d_mixed_, d_work_scratch_, work_scratch_bytes_,
+                              weights_.lm_head, weights_.lm_head_screen, d_logits_, M, stream_compute_);
+    } else {
+        launch_exl3_linear(d_mixed_, d_work_scratch_, weights_.lm_head, d_logits_, nullptr, M, stream_compute_);
+    }
     pe(t_lm);
     if (do_prof_ver) {
         std::fprintf(stderr, "[PROF-VER M=%d past=%d] PLE=%.2fms HC=%.2fms GDN=%.2fms QSA=%.2fms MoE=%.2fms LM=%.2fms TOTAL=%.2fms\n",
@@ -5739,7 +5780,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
 
     // 2. Parallel target verification on M = draft_k + 1 tokens!
     const int M = draft_k + 1;
-    forward_verify_speculative(verify_tokens, M);
+    const bool greedy_lm = (params.temperature <= 1e-5f);
+    forward_verify_speculative(verify_tokens, M, 0, greedy_lm);
 
     // 3. Exact full-248K speculative verification on GPU
     HF_CUDA_CHECK(cudaMemcpyAsync(d_spec_draft_, verify_tokens + 1,
@@ -5858,7 +5900,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dfly2(
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
 
     // 2. Parallel Target Verify on M = draft_k + 1 tokens (full 40-layer EXL3 backbone!)
-    forward_verify_speculative(verify_tokens, M);
+    const bool greedy_lm = (params.temperature <= 1e-5f);
+    forward_verify_speculative(verify_tokens, M, 0, greedy_lm);
 
     // 3. Exact mathematically lossless Leviathan verification + full-248,320 residual/bonus sampling!
     const float* draft_probs_sub = (params.temperature > 1e-5f) ? d_dfly_probs_sub_ : nullptr;
@@ -6105,7 +6148,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
             }
         }
         if (exp_tok < min_verify_yield) {
-            forward_tokens(&pending_token, 1, /*compute_logits=*/true);
+            forward_tokens(&pending_token, 1, /*compute_logits=*/true, nullptr, nullptr,
+                           params.temperature <= 1e-5f);
             int64_t tok = sample_token_gpu(params, step_counter);
             SpeculativeAcceptResult res{};
             res.num_accepted_drafts = 0;
@@ -6144,7 +6188,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_dflash2(
         d_spec_draft_, draft_tokens, static_cast<size_t>(nd_a) * sizeof(int64_t),
         cudaMemcpyHostToDevice, stream_compute_));
 
-    forward_verify_speculative(verify_tokens, M, branch_b_spec);
+    const bool greedy_lm = (params.temperature <= 1e-5f);
+    forward_verify_speculative(verify_tokens, M, branch_b_spec, greedy_lm);
 
     const bool use_q = (params.temperature > 1e-5f);
     launch_speculative_verify_248k(
@@ -6293,7 +6338,8 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_external(
         d_spec_draft_, draft_tokens, static_cast<size_t>(draft_k) * sizeof(int64_t),
         cudaMemcpyHostToDevice, stream_compute_));
 
-    forward_verify_speculative(verify_tokens, M);
+    const bool greedy_lm = (params.temperature <= 1e-5f);
+    forward_verify_speculative(verify_tokens, M, 0, greedy_lm);
 
     // Exact lossless Leviathan verification with one-hot point-mass draft distribution q(x)=1{x=draft}
     launch_speculative_verify_248k(

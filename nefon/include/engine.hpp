@@ -77,7 +77,8 @@ public:
         int M,
         bool compute_logits = true,
         const ForwardDebugHooks* hooks = nullptr,
-        const QsaPhotonCoarseHooks* qsa_probe_hooks = nullptr
+        const QsaPhotonCoarseHooks* qsa_probe_hooks = nullptr,
+        bool greedy_lm_head = false
     );
 
     // Prefill a full prompt, reusing the cheapest valid state, in order:
@@ -181,7 +182,7 @@ public:
     //   - Captures QSA idx_raw backup + replay keys.
     //   - Does NOT advance kv_.seq_len or committed state until `commit_speculative(...)`.
     //   - Computes full 248,320-vocab FP32 logits for ALL M tokens -> returns `[M, 248320]`.
-    const float* forward_verify_speculative(const int64_t* tokens, int M, int branch_b_idx = 0);
+    const float* forward_verify_speculative(const int64_t* tokens, int M, int branch_b_idx = 0, bool greedy_lm_head = false);
 
     // Commit `num_accepted` tokens (in [1..total_verify]) after `forward_verify_speculative`:
     //   - Full accept: 0 ns dual-slot pointer swap!
@@ -423,6 +424,7 @@ private:
     M1InputPacket* d_m1_packet_ = nullptr;      // inside scratch arena
     int32_t*       d_m1_seq16_  = nullptr;      // static [0, 1, ..., 15] on GPU
     cudaGraphExec_t graph_m1_exec_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}}; // [committed_slot][is_sparse]
+    cudaGraphExec_t graph_m1_screen_exec_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}}; // greedy 2-bit screen graphs
 
     // Static CUDA/HIP Graph for M=2..16 Speculative Target Verify (eliminates ~1,000 eager kernel launches!)
     struct alignas(256) VerifyInputPacket {
@@ -437,6 +439,7 @@ private:
     int32_t*           d_ver_inv_   = nullptr; // static [0..MAX_VERIFY_TOK*16-1]
     int32_t*           d_ver_heads_ = nullptr; // static [0..15 repeated MAX_VERIFY_TOK x]
     cudaGraphExec_t graph_ver_exec_[2][DualSlotRecurrentState::MAX_VERIFY_TOK + 1][2] = {}; // [committed_slot][M][is_sparse]
+    cudaGraphExec_t graph_ver_screen_exec_[2][DualSlotRecurrentState::MAX_VERIFY_TOK + 1][2] = {}; // greedy 2-bit screen graphs
 
     // Continuous Batching (B = 1..MAX_BATCH_SLOTS concurrent requests)
     struct BatchSlotState {
@@ -468,11 +471,10 @@ private:
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;
 
-    void capture_m1_graph(int slot, int is_sparse);
-    void capture_verify_graph(int slot, int M, int is_sparse);
+    void capture_m1_graph(int slot, int is_sparse, bool screen = false);
+    void capture_verify_graph(int slot, int M, int is_sparse, bool screen = false);
     void capture_batch_graph(int B, int is_sparse);
     void destroy_m1_graphs();
-
     // Shared Batched Halo-Warmed Seeded Contiguous Exact 1x Span Refresher (Prefill Stage 3b + LazyPHOTON Decode!)
     void refresh_compressed_spans_exact(
         const int64_t* full_tokens,

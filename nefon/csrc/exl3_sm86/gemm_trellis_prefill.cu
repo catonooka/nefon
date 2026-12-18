@@ -863,6 +863,15 @@ void launch_exl3_dequant_wht_svh_chunk_f16(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+// Chunked variant used by the opt-in 2-bit LM-head screen builder: dequantizes
+// `n_chunks * 128` global output rows starting at `n_offset` into a compact local
+// [n_chunks * 128, K] FP16 buffer, reusing the exact WHT-128 + svh dequant helper.
+void launch_exl3_dequant_wht_svh_f16_chunk(
+    const Exl3Linear& w, half* dst_chunk, int n_offset, int n_chunks, cudaStream_t stream) {
+    if (n_chunks <= 0 || w.in_features <= 0) return;
+    launch_exl3_dequant_wht_svh_chunk_f16(w, n_offset, n_chunks * 128, dst_chunk, stream);
+}
+
 // Bit-exact FP32 WHT-128 + svh epilogue over cuBLAS FP32 output Y_rot[M, N].
 // 1 warp handles one 128-element N-block for 1 row (4 floats/lane, coalesced float4!).
 // Grid: (N / 128, (M + 7) / 8), Block: 256 (8 warps = 8 rows per CTA).
@@ -966,10 +975,10 @@ void launch_exl3_linear_prefill(
                 : sb.alloc_typed<float>(static_cast<size_t>(M) * w.out_features);
             if (w.bits == 4) {
                 exl3_dequant_wht_svh_f16_kernel<4, false><<<dq_grid, 256, 0, stream>>>(
-                    w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+                    w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0);
             } else {
                 exl3_dequant_wht_svh_f16_kernel<6, false><<<dq_grid, 256, 0, stream>>>(
-                    w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+                    w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0);
             }
             cublasSetStream(g_exl3_prefill_cublas, stream);
             const float alpha = 1.0f, beta = 0.0f;
@@ -997,10 +1006,10 @@ void launch_exl3_linear_prefill(
         half* y_tmp = (ytmp_bytes > 0) ? sb.alloc_typed<half>(static_cast<size_t>(M) * w.out_features) : nullptr;
         if (w.bits == 4) {
             exl3_dequant_wht_svh_f16_kernel<4, true><<<dq_grid, 256, 0, stream>>>(
-                w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+                w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0);
         } else {
             exl3_dequant_wht_svh_f16_kernel<6, true><<<dq_grid, 256, 0, stream>>>(
-                w.trellis, w.svh, w_eff, w.in_features, w.out_features);
+                w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0);
         }
 
         cublasSetStream(g_exl3_prefill_cublas, stream);

@@ -160,6 +160,20 @@ void launch_exl3_linear(
     cudaStream_t stream
 );
 
+// Chunked dequant of EXL3 trellis -> WHT-128_out + svh FP16 weights into a compact
+// local [n_chunks*128, K] buffer (used by the opt-in 2-bit LM-head screen builder).
+void launch_exl3_dequant_wht_svh_f16_chunk(
+    const Exl3Linear& w, half* dst_chunk, int n_offset, int n_chunks, cudaStream_t stream);
+
+// Exact 6-bpw decode path restricted to selected 128-col blocks (mask bitset).
+void launch_exl3_linear_decode_masked(
+    const half* x_rot,
+    const Exl3Linear& w,
+    float* y_f32,
+    const uint32_t* block_mask,
+    int M,
+    cudaStream_t stream);
+
 // Regime B (M >= 32) Smem-staged 142-TFLOPS EXL3 mul1 Prefill GEMM with fused WHT-128 + svh epilogue.
 void launch_exl3_linear_prefill(
     const half* x,

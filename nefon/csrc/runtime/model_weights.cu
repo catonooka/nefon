@@ -322,6 +322,20 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
     final_mixer = load_gated_residual(loader, arena, "model.language_model.hyper_connection_mixer", false, d_hc_stage, stream);
     lm_head = load_exl3_linear(loader, arena, "lm_head", ModelConfig::HIDDEN_SIZE, ModelConfig::VOCAB_SIZE, stream);
 
+    // Opt-in two-stage greedy LM-head screen (default 0 = baseline exact path untouched).
+    lm_head_screen.release();
+    {
+        const char* screen_env = std::getenv("NEFON_LM_HEAD_SCREEN");
+        if (screen_env != nullptr && std::atoi(screen_env) != 0) {
+            int topk = 256;
+            if (const char* topk_env = std::getenv("NEFON_LM_HEAD_SCREEN_TOPK")) {
+                const int parsed = std::atoi(topk_env);
+                if (parsed > 0) topk = parsed;
+            }
+            lm_head_screen = build_lm_head_screen(lm_head, topk, stream);
+        }
+    }
+
     // 5. Optional Milestone 2 built-in MTP shard (432.2 MiB)
     mtp.loaded = false;
     if (load_mtp && loader.has_tensor("mtp.fc_hidden.trellis")) {

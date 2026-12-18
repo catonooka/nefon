@@ -68,7 +68,8 @@ void exl3_transposed_mma_fast_kernel(
     const half* __restrict__ svh,         // [N] fp16
     float* __restrict__ y_f32,            // [M, N] or [k_grid, M, N] partials if SPLIT_K_PARTIAL
     half* __restrict__ y_f16,             // [M, N] if !SPLIT_K_PARTIAL && !OUT_FP32
-    int M, int K, int N, int k_grid
+    int M, int K, int N, int k_grid,
+    const uint32_t* __restrict__ block_mask
 ) {
     constexpr int TILE_U32 = 8 * K_BITS; // 32 (K=4) or 48 (K=6)
     const uint32_t* trellis_u32 = reinterpret_cast<const uint32_t*>(trellis);
@@ -78,6 +79,10 @@ void exl3_transposed_mma_fast_kernel(
     const int n_tile = blockIdx.x * NW_CTA + warp_id;
     const int n_tiles_total = N >> 4;
     if (n_tile >= n_tiles_total) return;
+    if (block_mask != nullptr) {
+        const int blk128 = n_tile >> 3;
+        if (((block_mask[blk128 >> 5] >> (blk128 & 31)) & 1u) == 0u) return;
+    }
 
     const int total_kt = K >> 4;
     const int ks = blockIdx.y;
@@ -454,26 +459,26 @@ static void launch_exl3_linear_decode_with_partials(
         if (M == 1) {
             if (w.bits == 4) {
                 if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true, true><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1, nullptr);
                 else          exl3_transposed_mma_fast_kernel<4, 8, false, false, true><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1, nullptr);
             } else {
                 if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true, true><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1, nullptr);
                 else          exl3_transposed_mma_fast_kernel<6, 8, false, false, true><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, 1, w.in_features, w.out_features, 1, nullptr);
             }
         } else {
             if (w.bits == 4) {
                 if (out_fp32) exl3_transposed_mma_fast_kernel<4, 8, false, true, false><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1, nullptr);
                 else          exl3_transposed_mma_fast_kernel<4, 8, false, false, false><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1, nullptr);
             } else {
                 if (out_fp32) exl3_transposed_mma_fast_kernel<6, 8, false, true, false><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1, nullptr);
                 else          exl3_transposed_mma_fast_kernel<6, 8, false, false, false><<<n_blocks128, 256, 0, stream>>>(
-                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1);
+                    x_rot, w.trellis, w.svh, y_f32, y_f16, M, w.in_features, w.out_features, 1, nullptr);
             }
         }
     };
@@ -501,23 +506,23 @@ static void launch_exl3_linear_decode_with_partials(
             // Empirically 40% faster on M=1 out_proj/o_proj (4096->2048): NW_CTA=2 -> 1024 balanced CTAs!
             dim3 grid_nw2(n_tiles >> 1, k_grid);
             exl3_transposed_mma_fast_kernel<6, 2, true, true, true><<<grid_nw2, 64, 0, stream>>>(
-                x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
+                x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid, nullptr);
         } else {
             dim3 grid(n_ctas, k_grid);
             if (w.bits == 4) {
                 if (M == 1)
                     exl3_transposed_mma_fast_kernel<4, 4, true, true, true><<<grid, 128, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
+                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid, nullptr);
                 else
                     exl3_transposed_mma_fast_kernel<4, 4, true, true, false><<<grid, 128, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
+                        x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid, nullptr);
             } else {
                 if (M == 1)
                     exl3_transposed_mma_fast_kernel<6, 4, true, true, true><<<grid, 128, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid);
+                        x_rot, w.trellis, w.svh, partials_buf, nullptr, 1, w.in_features, w.out_features, k_grid, nullptr);
                 else
                     exl3_transposed_mma_fast_kernel<6, 4, true, true, false><<<grid, 128, 0, stream>>>(
-                        x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid);
+                        x_rot, w.trellis, w.svh, partials_buf, nullptr, M, w.in_features, w.out_features, k_grid, nullptr);
             }
         }
         // Spread small reductions across SMs (1 warp/CTA when <= 128 blocks -> 16 SMs instead of 2!)
@@ -595,6 +600,39 @@ void launch_exl3_linear(
         launch_wht128_in_f16(xm, w.suh, x_rot, mb, w.in_features, stream);
         launch_exl3_linear_decode_with_partials(x_rot, w, partials, ym_f32, ym_f16, mb, stream);
     }
+}
+
+void launch_exl3_linear_decode_masked(
+    const half* x_rot,
+    const Exl3Linear& w,
+    float* y_f32,
+    const uint32_t* block_mask,
+    int M,
+    cudaStream_t stream
+) {
+    const int n_blocks128 = w.out_features >> 7;
+    if (M == 1) {
+        if (w.bits == 4) {
+            exl3_transposed_mma_fast_kernel<4, 8, false, true, true><<<n_blocks128, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, y_f32, nullptr, 1, w.in_features, w.out_features, 1, block_mask);
+        } else if (w.bits == 6) {
+            exl3_transposed_mma_fast_kernel<6, 8, false, true, true><<<n_blocks128, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, y_f32, nullptr, 1, w.in_features, w.out_features, 1, block_mask);
+        } else {
+            throw std::runtime_error("launch_exl3_linear_decode_masked: unsupported EXL3 bits");
+        }
+    } else {
+        if (w.bits == 4) {
+            exl3_transposed_mma_fast_kernel<4, 8, false, true, false><<<n_blocks128, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features, 1, block_mask);
+        } else if (w.bits == 6) {
+            exl3_transposed_mma_fast_kernel<6, 8, false, true, false><<<n_blocks128, 256, 0, stream>>>(
+                x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features, 1, block_mask);
+        } else {
+            throw std::runtime_error("launch_exl3_linear_decode_masked: unsupported EXL3 bits");
+        }
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 void launch_exl3_linear_prerotated(
