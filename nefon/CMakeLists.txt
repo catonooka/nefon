@@ -274,6 +274,9 @@ if(BUILD_TESTING)
     target_link_libraries(test_hyperfold_moe_cache_fit PRIVATE nefon_core)
     add_test(NAME hyperfold_moe_cache_fit COMMAND test_hyperfold_moe_cache_fit)
     set_tests_properties(hyperfold_moe_cache_fit PROPERTIES LABELS "gpu")
+    # Standalone PCIe roofline & single-CUDA-Graph Zipf-85% micro-benchmark (not registered in CTest).
+    add_executable(bench_chonk_moe_cache tests/bench_chonk_moe_cache.cu)
+    target_link_libraries(bench_chonk_moe_cache PRIVATE nefon_core)
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)
