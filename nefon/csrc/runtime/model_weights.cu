@@ -1,4 +1,5 @@
 #include "model_weights.cuh"
+#include "in_graph_moe_cache.cuh"
 #include "kernel_contract.cuh"
 #include "json.hpp"
 
@@ -162,7 +163,8 @@ GatedResidualWeights load_gated_residual(const SafetensorsLoader& loader, Static
 }
 
 void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
-                    const std::string& prefix, MoEWeights& moe, cudaStream_t stream) {
+                    const std::string& prefix, MoEWeights& moe, cudaStream_t stream,
+                    MappedHostExpertStore* moe_host_store = nullptr, int layer_idx = -1) {
     moe.router_gate = load_f16(loader, arena, prefix + ".gate.weight", 0.0f, stream);
     moe.shared_expert_gate = load_f16(loader, arena, prefix + ".shared_expert_gate.weight", 0.0f, stream);
     moe.shared_gate = load_exl3_linear(loader, arena, prefix + ".shared_expert.gate_proj",
@@ -177,41 +179,50 @@ void load_moe_block(const SafetensorsLoader& loader, StaticGpuArena& arena,
     constexpr size_t H  = ModelConfig::HIDDEN_SIZE;              // 2048
     constexpr size_t I  = ModelConfig::MOE_INTERMEDIATE;         // 512
 
-    uint16_t* g_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.gate.trellis");
+    const bool offload_trellis = (moe_host_store != nullptr && layer_idx >= 0);
+
+    uint16_t* g_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * TS, "moe.gate.trellis");
     half* g_su     = arena.alloc_typed<half>(E * H, "moe.gate.suh");
     half* g_sv     = arena.alloc_typed<half>(E * I, "moe.gate.svh");
 
-    uint16_t* u_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.up.trellis");
+    uint16_t* u_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * TS, "moe.up.trellis");
     half* u_su     = arena.alloc_typed<half>(E * H, "moe.up.suh");
     half* u_sv     = arena.alloc_typed<half>(E * I, "moe.up.svh");
 
-    uint16_t* d_tr = arena.alloc_typed<uint16_t>(E * TS, "moe.down.trellis");
+    uint16_t* d_tr = offload_trellis ? nullptr : arena.alloc_typed<uint16_t>(E * TS, "moe.down.trellis");
     half* d_su     = arena.alloc_typed<half>(E * I, "moe.down.suh");
     half* d_sv     = arena.alloc_typed<half>(E * H, "moe.down.svh");
 
     // Batch-copy contiguous host buffer -> single GPU memcpy per tensor family (zero repacking, fast load!)
-    std::vector<uint16_t> h_tr(E * TS);
-    std::vector<half> h_h(E * H);
-    std::vector<half> h_i(E * I);
+    std::vector<uint16_t> h_tr;
+    if (!offload_trellis) h_tr.resize(E * TS);
 
-    auto load_family = [&](const char* proj, uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
+    auto load_family = [&](const char* proj, MoeTensorKind kind,
+                           uint16_t* d_t, half* d_s1, half* d_s2, size_t s1_dim, size_t s2_dim) {
         std::vector<half> hb1(E * s1_dim);
         std::vector<half> hb2(E * s2_dim);
         for (int e = 0; e < E; ++e) {
             std::string ep = prefix + ".experts." + std::to_string(e) + "." + proj;
-            loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * TS, TS * 2);
+            if (offload_trellis) {
+                loader.copy_to_host(ep + ".trellis",
+                                    moe_host_store->host_expert_ptr(layer_idx, e, kind), TS * 2);
+            } else {
+                loader.copy_to_host(ep + ".trellis", h_tr.data() + static_cast<size_t>(e) * TS, TS * 2);
+            }
             loader.copy_to_host(ep + ".suh", hb1.data() + static_cast<size_t>(e) * s1_dim, s1_dim * 2);
             loader.copy_to_host(ep + ".svh", hb2.data() + static_cast<size_t>(e) * s2_dim, s2_dim * 2);
         }
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * TS * 2, cudaMemcpyHostToDevice, stream));
+        if (!offload_trellis) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_t, h_tr.data(), E * TS * 2, cudaMemcpyHostToDevice, stream));
+        }
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s1, hb1.data(), E * s1_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaMemcpyAsync(d_s2, hb2.data(), E * s2_dim * 2, cudaMemcpyHostToDevice, stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     };
 
-    load_family("gate_proj", g_tr, g_su, g_sv, H, I);
-    load_family("up_proj",   u_tr, u_su, u_sv, H, I);
-    load_family("down_proj", d_tr, d_su, d_sv, I, H);
+    load_family("gate_proj", MoeTensorKind::Gate, g_tr, g_su, g_sv, H, I);
+    load_family("up_proj",   MoeTensorKind::Up,   u_tr, u_su, u_sv, H, I);
+    load_family("down_proj", MoeTensorKind::Down, d_tr, d_su, d_sv, I, H);
 
     moe.gate_trellis = g_tr; moe.gate_suh = g_su; moe.gate_svh = g_sv;
     moe.up_trellis   = u_tr; moe.up_suh   = u_su; moe.up_svh   = u_sv;
@@ -251,7 +262,8 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
                              StaticGpuArena& arena,
                              HostHugePageDma& host_dma,
                              bool load_mtp,
-                             cudaStream_t stream) {
+                             cudaStream_t stream,
+                             MappedHostExpertStore* moe_host_store) {
     auto t0 = std::chrono::steady_clock::now();
     SafetensorsLoader loader;
     loader.open_directory(model_dir);
@@ -315,7 +327,7 @@ void Qwen4ModelWeights::load(const std::string& model_dir,
         } else {
             load_gdn_block(loader, arena, lp + ".linear_attn", lw.gdn, stream);
         }
-        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream);
+        load_moe_block(loader, arena, lp + ".mlp", lw.moe, stream, moe_host_store, l);
     }
 
     // 4. Final combine-less hyper_connection_mixer + 6-bpw lm_head

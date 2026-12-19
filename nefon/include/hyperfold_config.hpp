@@ -141,6 +141,11 @@ struct EngineRuntimeConfig {
     int max_batch_slots = 0;
     // Host RAM budget (GiB) for Tier-1 MoE offloading / background page-cache warming (qwen4exp; 0 = auto)
     size_t moe_ram_gib = 0;
+    // Task 8: In-Graph Zero-Copy MoE Cache for oversized models
+    bool moe_cache_fit = false;
+    size_t moe_cache_mib = 0;
+    int kv_min_tokens = 16384;
+    int moe_fill_ctas = 4;
     // Optional PEFT QSA LoRA adapter directory (adapter_config.json + adapter_model.safetensors)
     std::string lora_dir;
     float lora_scale = 1.0f;
