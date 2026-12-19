@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -107,6 +108,28 @@ struct MoeCacheStats {
     uint64_t total_misses  = 0;
     uint64_t total_evictions = 0;  // victims evicted to make room for new experts
     uint64_t total_bytes_h2d = 0;  // host->device bytes moved (populated by GPU fill path)
+};
+
+// ---------------------------------------------------------------------------
+// Task 7: selective prefill streaming callback.
+//
+// InGraphMoeCache::stream_prefill_layer invokes `run_wave` once per prefill wave.
+// `expert_ids` / `gate_ptrs` / `up_ptrs` / `down_ptrs` are parallel arrays of
+// length `count`. For a resident (hit) expert the pointers reference the expert's
+// in-place VRAM bank slot (0 H2D — the compute reads it where it already lives);
+// for a cold expert they reference a borrowed ping-pong bank slot that
+// stream_prefill_layer has just filled bit-exact from the host store. `ev_wait_down`
+// is the event the compute stream must wait on before consuming the down tensors;
+// `compute_stream` is the stream the wave was dispatched on.
+// ---------------------------------------------------------------------------
+struct PrefillWaveCallback {
+    std::function<void(const int32_t* expert_ids,
+                       const uint8_t* const* gate_ptrs,
+                       const uint8_t* const* up_ptrs,
+                       const uint8_t* const* down_ptrs,
+                       int count,
+                       cudaEvent_t ev_wait_down,
+                       cudaStream_t compute_stream)> run_wave;
 };
 
 // ---------------------------------------------------------------------------
@@ -576,6 +599,26 @@ public:
     void wait_down_ready(cudaStream_t compute_stream);
     void wait_book_ready(cudaStream_t compute_stream);
 
+    // --- Task 7: selective prefill streaming with borrowed VRAM (M > 32) ---
+    // Reserves the tail `borrow_slots` of the slot pool as streaming banks and
+    // invalidates the (layer, expert) map entries currently resident there, so the
+    // decode assign path treats them as cold. Head slots [0, N-borrow) stay
+    // resident. Enqueues on `stream` (no CPU sync).
+    void begin_prefill_borrow(int borrow_slots, cudaStream_t stream);
+
+    // Returns the borrowed tail slots to the free/class-0 LRU and clears the
+    // borrow window so the full N_slots capacity is usable again. Enqueues on
+    // `stream` (no CPU sync).
+    void end_prefill_borrow(cudaStream_t stream);
+
+    // Drives one prefill layer: head hits execute in-place (0 H2D), cold experts
+    // stream bit-exact through the 2 ping-pong borrowed banks. Invokes
+    // `cb.run_wave` per wave with the expert ids + per-kind pointers.
+    void stream_prefill_layer(int layer_id,
+                              const int32_t* h_unique_experts, int n_unique,
+                              const PrefillWaveCallback& cb,
+                              cudaStream_t compute_stream);
+
     // Accessors for downstream kernels & tests.
     const int32_t* d_map() const { return d_map_; }
     const int32_t* d_in_use() const { return d_in_use_; }
@@ -656,6 +699,9 @@ private:
     int      device_id_   = 0;
     const MappedHostExpertStore* store_ = nullptr;
     MoeCacheConfig cfg_;
+    // Task 7: current prefill borrow window size (slots reserved as streaming
+    // banks by begin_prefill_borrow; 0 when no borrow is active).
+    int      borrow_slots_  = 0;
     // Streams + events.
     cudaStream_t stream_fill_ = nullptr;
     cudaStream_t stream_book_ = nullptr;

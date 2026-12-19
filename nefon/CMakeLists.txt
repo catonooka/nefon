@@ -262,6 +262,12 @@ if(BUILD_TESTING)
     add_test(NAME moe_cache_exl3_graph COMMAND test_moe_cache_exl3_graph)
     set_tests_properties(moe_cache_exl3_graph PROPERTIES LABELS "gpu")
 
+    # In-Graph MoE cache: selective prefill streaming with borrowed VRAM (M > 32,
+    # GPU, < 24 MiB VRAM).
+    add_executable(test_moe_cache_prefill_borrow tests/test_moe_cache_prefill_borrow.cu)
+    target_link_libraries(test_moe_cache_prefill_borrow PRIVATE nefon_core)
+    add_test(NAME moe_cache_prefill_borrow COMMAND test_moe_cache_prefill_borrow)
+    set_tests_properties(moe_cache_prefill_borrow PROPERTIES LABELS "gpu")
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)

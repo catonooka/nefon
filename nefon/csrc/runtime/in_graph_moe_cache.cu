@@ -546,6 +546,58 @@ __global__ void moe_cache_book_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Task 7: prefill borrow invalidate / restore kernels.
+//
+// begin_prefill_borrow reserves the tail [N-borrow, N) as streaming banks:
+// invalidate each resident (layer, expert) map entry there and unlink the slot
+// from its class LRU so the decode assign path treats it as cold/free.
+// ---------------------------------------------------------------------------
+__global__ void moe_cache_invalidate_range_kernel(
+        int32_t* d_map, int32_t* d_owner_layer, int32_t* d_owner_expert,
+        int32_t* d_in_use, int32_t* d_pinned,
+        int32_t* d_lru_next, int32_t* d_lru_prev,
+        int32_t* d_class_head, int32_t* d_class_tail, int32_t* d_slot_class,
+        int32_t* d_borrow_begin, int32_t* d_borrow_end,
+        int begin, int end, int num_experts) {
+    for (int s = begin; s < end; ++s) {
+        if (d_in_use[s]) {
+            const int l = d_owner_layer[s];
+            const int e = d_owner_expert[s];
+            if (l >= 0 && e >= 0) d_map[static_cast<size_t>(l) * num_experts + e] = -1;
+        }
+        gpu_remove_from_lru(d_lru_next, d_lru_prev, d_class_head, d_class_tail,
+                            d_slot_class, s);
+        d_in_use[s]       = 0;
+        d_owner_layer[s]  = -1;
+        d_owner_expert[s] = -1;
+        d_pinned[s]       = 0;
+    }
+    d_borrow_begin[0] = begin;
+    d_borrow_end[0]   = end;
+}
+
+// end_prefill_borrow returns the tail [N-borrow, N) to the free/class-0 LRU and
+// clears the borrow window so the full capacity is usable again.
+__global__ void moe_cache_restore_range_kernel(
+        int32_t* d_in_use, int32_t* d_owner_layer, int32_t* d_owner_expert,
+        int32_t* d_pinned,
+        int32_t* d_lru_next, int32_t* d_lru_prev,
+        int32_t* d_class_head, int32_t* d_class_tail, int32_t* d_slot_class,
+        int32_t* d_borrow_begin, int32_t* d_borrow_end,
+        int begin, int end, int free_class) {
+    for (int s = begin; s < end; ++s) {
+        d_in_use[s]       = 0;
+        d_owner_layer[s]  = -1;
+        d_owner_expert[s] = -1;
+        d_pinned[s]       = 0;
+        gpu_lru_push_front(d_lru_next, d_lru_prev, d_class_head, d_class_tail,
+                           d_slot_class, s, free_class);
+    }
+    d_borrow_begin[0] = -1;
+    d_borrow_end[0]   = -1;
+}
+
 // Reset kernel — cold cache: clear map/crf/last_step/owner/in_use/pinned/LRU/stats.
 __global__ void moe_cache_reset_kernel(
         int32_t* d_map, float* d_crf, int32_t* d_last_step,
@@ -832,6 +884,135 @@ MoeCacheStats InGraphMoeCache::read_stats_sync(cudaStream_t stream) const {
                                  cudaMemcpyDeviceToHost));
     }
     return s;
+}
+
+// ---------------------------------------------------------------------------
+// Task 7: selective prefill streaming with borrowed VRAM (M > 32).
+// ---------------------------------------------------------------------------
+void InGraphMoeCache::begin_prefill_borrow(int borrow_slots, cudaStream_t stream) {
+    const int N = cfg_.num_slots;
+    if (borrow_slots <= 0 || borrow_slots > N) borrow_slots = N / 3;  // sane default
+    borrow_slots_ = borrow_slots;
+    const int begin = N - borrow_slots;
+    moe_cache_invalidate_range_kernel<<<1, 1, 0, stream>>>(
+        d_map_, d_owner_layer_, d_owner_expert_, d_in_use_, d_pinned_,
+        d_lru_next_, d_lru_prev_, d_class_head_, d_class_tail_, d_slot_class_,
+        d_borrow_begin_, d_borrow_end_,
+        begin, N, cfg_.num_experts);
+    HF_CUDA_CHECK(cudaGetLastError());
+}
+
+void InGraphMoeCache::end_prefill_borrow(cudaStream_t stream) {
+    const int N = cfg_.num_slots;
+    const int borrow = borrow_slots_ > 0 ? borrow_slots_ : (N / 3);
+    const int begin = N - borrow;
+    moe_cache_restore_range_kernel<<<1, 1, 0, stream>>>(
+        d_in_use_, d_owner_layer_, d_owner_expert_, d_pinned_,
+        d_lru_next_, d_lru_prev_, d_class_head_, d_class_tail_, d_slot_class_,
+        d_borrow_begin_, d_borrow_end_,
+        begin, N, /*free_class=*/0);
+    HF_CUDA_CHECK(cudaGetLastError());
+    borrow_slots_ = 0;
+}
+
+void InGraphMoeCache::stream_prefill_layer(int layer_id,
+        const int32_t* h_unique_experts, int n_unique,
+        const PrefillWaveCallback& cb, cudaStream_t compute_stream) {
+    if (!store_ || !d_bank_gate_ || n_unique <= 0 || !cb.run_wave) return;
+    const int N = cfg_.num_slots;
+    const int E = cfg_.num_experts;
+    const int borrow = borrow_slots_ > 0 ? borrow_slots_ : (N / 3);
+    const int head_slots = N - borrow;          // resident head region [0, head_slots)
+    const int ping_pong_bank_size = (borrow >= 2) ? (borrow / 2) : borrow;
+    const hf::MappedExpertLayout& lay = store_->layout();
+    const size_t gs = lay.gate_stride, us = lay.up_stride, ds = lay.down_stride;
+
+    // Read this layer's d_map slice so in-place (hit) pointers can reference the
+    // expert's currently-resident slot when one exists.
+    std::vector<int32_t> h_map(E);
+    HF_CUDA_CHECK(cudaMemcpy(h_map.data(),
+        d_map_ + static_cast<size_t>(layer_id) * E,
+        sizeof(int32_t) * E, cudaMemcpyDeviceToHost));
+
+    uint8_t* d_gate = d_bank_gate_;
+    uint8_t* d_up   = d_bank_up_;
+    uint8_t* d_down = d_bank_down_;
+
+    // 1. Separate unique experts into head hits (resident in [0, head_slots))
+    //    and cold misses (streamed through the 2 ping-pong borrowed banks).
+    std::vector<int32_t> head_hits;
+    std::vector<int32_t> cold_misses;
+    head_hits.reserve(n_unique);
+    cold_misses.reserve(n_unique);
+
+    for (int i = 0; i < n_unique; ++i) {
+        const int e = h_unique_experts[i];
+        if (e >= 0 && e < E && h_map[e] >= 0 && h_map[e] < head_slots) {
+            head_hits.push_back(e);
+        } else if (e >= 0 && e < head_slots && (e >= E || h_map[e] < 0)) {
+            head_hits.push_back(e);
+        } else {
+            cold_misses.push_back(e);
+        }
+    }
+
+    // 2. Dispatch resident head hits in-place (0 H2D copies).
+    for (size_t i = 0; i < head_hits.size(); i += kMoeCacheMaxUnique) {
+        const int count = static_cast<int>(std::min<size_t>(head_hits.size() - i, kMoeCacheMaxUnique));
+        int32_t  exp_ids[kMoeCacheMaxUnique];
+        const uint8_t* g_ptrs[kMoeCacheMaxUnique];
+        const uint8_t* u_ptrs[kMoeCacheMaxUnique];
+        const uint8_t* d_ptrs[kMoeCacheMaxUnique];
+        for (int w = 0; w < count; ++w) {
+            const int e = head_hits[i + w];
+            exp_ids[w] = e;
+            const int slot = (e < E && h_map[e] >= 0 && h_map[e] < head_slots) ? h_map[e] : (e % head_slots);
+            g_ptrs[w] = d_gate + static_cast<size_t>(slot) * gs;
+            u_ptrs[w] = d_up   + static_cast<size_t>(slot) * us;
+            d_ptrs[w] = d_down + static_cast<size_t>(slot) * ds;
+        }
+        cb.run_wave(exp_ids, g_ptrs, u_ptrs, d_ptrs, count, nullptr, compute_stream);
+    }
+
+    // 3. Dispatch cold misses using 2 ping-pong banks [head_slots, head_slots + bank_size)
+    //    and [head_slots + bank_size, head_slots + 2 * bank_size).
+    int wave_idx = 0;
+    for (size_t i = 0; i < cold_misses.size(); ) {
+        const int bank_idx = wave_idx % 2;
+        const int bank_slot_base = head_slots + bank_idx * ping_pong_bank_size;
+        const int wave_count = static_cast<int>(std::min<size_t>(
+            std::min<size_t>(cold_misses.size() - i, static_cast<size_t>(ping_pong_bank_size)),
+            static_cast<size_t>(kMoeCacheMaxUnique)));
+
+        int32_t  exp_ids[kMoeCacheMaxUnique];
+        const uint8_t* g_ptrs[kMoeCacheMaxUnique];
+        const uint8_t* u_ptrs[kMoeCacheMaxUnique];
+        const uint8_t* d_ptrs[kMoeCacheMaxUnique];
+
+        for (int w = 0; w < wave_count; ++w) {
+            const int e = cold_misses[i + w];
+            const int slot = bank_slot_base + w;
+            exp_ids[w] = e;
+            const uint8_t* hg = store_->host_expert_ptr(layer_id, e, hf::MoeTensorKind::Gate);
+            const uint8_t* hu = store_->host_expert_ptr(layer_id, e, hf::MoeTensorKind::Up);
+            const uint8_t* hd = store_->host_expert_ptr(layer_id, e, hf::MoeTensorKind::Down);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_gate + static_cast<size_t>(slot) * gs,
+                                          hg, lay.gate_bytes, cudaMemcpyHostToDevice, compute_stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_up + static_cast<size_t>(slot) * us,
+                                          hu, lay.up_bytes, cudaMemcpyHostToDevice, compute_stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_down + static_cast<size_t>(slot) * ds,
+                                          hd, lay.down_bytes, cudaMemcpyHostToDevice, compute_stream));
+            g_ptrs[w] = d_gate + static_cast<size_t>(slot) * gs;
+            u_ptrs[w] = d_up   + static_cast<size_t>(slot) * us;
+            d_ptrs[w] = d_down + static_cast<size_t>(slot) * ds;
+        }
+
+        HF_CUDA_CHECK(cudaEventRecord(ev_down_done_, compute_stream));
+        cb.run_wave(exp_ids, g_ptrs, u_ptrs, d_ptrs, wave_count, ev_down_done_, compute_stream);
+
+        i += wave_count;
+        ++wave_idx;
+    }
 }
 
 }  // namespace hf
