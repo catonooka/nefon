@@ -626,6 +626,13 @@ struct Dsv41HttpServer::BatchJob {
     int slot = -1;
     int32_t cur_tok = -1;
     uint64_t rng = 0;
+    WorkspaceSymbolMatcher suffix;
+    DsmlDraftTracker dsml_tracker;
+    const DsmlTrieDrafter* dsml_trie = nullptr;
+    bool use_think_budget = false;
+    bool think_closed = true;
+    int think_tok_count = 0;
+    bool spec_inited = false;
     bool is_stop(int32_t tok, int32_t eos_id) const {
         if (tok == eos_id) return true;
         for (int32_t st : params.stop_token_ids) if (tok == st) return true;
@@ -691,10 +698,58 @@ void Dsv41HttpServer::stop_batch_loop() {
 void Dsv41HttpServer::batch_loop() {
     const int max_b = engine_.max_batch_slots();
     const int32_t eos_id = tok_.eos_token_id();
+    const int32_t think_end_tok = tok_.think_end_id();
     const int vocab = engine_.config().vocab_size;
     const int max_seq = engine_.options().max_seq_len;
+    const char* se_env = std::getenv("NEFON_DSV41_SUFFIX_DRAFT");
+    const bool allow_suffix = !(se_env && se_env[0] == '0');
     std::vector<std::shared_ptr<BatchJob>> active(static_cast<size_t>(max_b));
     int active_cnt = 0;
+
+    auto observe_job_dsml = [&](BatchJob& job, int32_t tk) {
+        const std::string pc = tok_.decode_token(tk);
+        if (job.dsml_trie) {
+            job.dsml_trie->observe_piece(job.dsml_tracker, pc);
+        } else if (!pc.empty()) {
+            job.dsml_tracker.tail_text.append(pc);
+            if (job.dsml_tracker.tail_text.size() > 256) {
+                job.dsml_tracker.tail_text.erase(0, job.dsml_tracker.tail_text.size() - 128);
+            }
+            if (job.dsml_tracker.tail_text.find("</｜DSML｜ parameter>") != std::string::npos ||
+                job.dsml_tracker.tail_text.find("</｜DSML｜ calls>") != std::string::npos) {
+                job.dsml_tracker.in_param_value = false;
+                job.dsml_tracker.tail_text.clear();
+            } else {
+                const size_t p = job.dsml_tracker.tail_text.rfind("<｜DSML｜ parameter");
+                if (p != std::string::npos && job.dsml_tracker.tail_text.find('>', p) != std::string::npos) {
+                    job.dsml_tracker.in_param_value = true;
+                    job.dsml_tracker.tail_text.clear();
+                }
+            }
+        }
+    };
+
+    auto init_job_spec = [&](BatchJob& job) {
+        if (job.spec_inited) return;
+        job.spec_inited = true;
+        job.dsml_trie = (job.params.dsml_drafter && job.params.dsml_drafter->enabled())
+            ? job.params.dsml_drafter.get() : nullptr;
+        job.use_think_budget = (job.params.think_budget_tokens > 0 && job.params.started_in_thinking && think_end_tok >= 0);
+        job.think_closed = !job.params.started_in_thinking;
+        job.think_tok_count = 0;
+        const bool want_sfx = job.params.use_dspark && engine_.dspark_enabled() && allow_suffix;
+        job.suffix.init(job.prompt_ids, want_sfx);
+        // Replay any tokens already generated before entering batched spec decode
+        for (size_t i = 0; i < job.res.gen_ids.size(); ++i) {
+            const int32_t tk = job.res.gen_ids[i];
+            if (job.use_think_budget && !job.think_closed) {
+                if (tk == think_end_tok) job.think_closed = true;
+                else ++job.think_tok_count;
+            }
+            observe_job_dsml(job, tk);
+            if (i + 1 < job.res.gen_ids.size()) job.suffix.push(tk);
+        }
+    };
 
     auto finish_slot = [&](int s, const std::string& reason, const std::string& err = "", bool save_pc = true) {
         auto job = active[s];
@@ -758,6 +813,7 @@ void Dsv41HttpServer::batch_loop() {
                     solo_job->decode_start = std::chrono::steady_clock::now();
                     solo_job->rng = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(
                         std::chrono::steady_clock::now().time_since_epoch().count());
+                    init_job_spec(*solo_job);
                     active[0] = solo_job;
                     active_cnt = 1;
                 } else {
@@ -835,6 +891,7 @@ void Dsv41HttpServer::batch_loop() {
                 next_job->slot = free_s;
                 next_job->cur_tok = tok0;
                 next_job->decode_start = std::chrono::steady_clock::now();
+                init_job_spec(*next_job);
                 active[free_s] = std::move(next_job);
                 ++active_cnt;
                 active_batch_.store(active_cnt, std::memory_order_relaxed);
@@ -848,24 +905,113 @@ void Dsv41HttpServer::batch_loop() {
         if (active_cnt == 0) continue;
 
         int step_slots[Dsv41Engine::kMaxBatchSlots] = {};
-        int32_t step_toks[Dsv41Engine::kMaxBatchSlots] = {};
         int B = 0;
-        bool all_greedy = true;
         for (int s = 0; s < max_b; ++s) {
             if (!active[s]) continue;
             if (batch_stop_) { active[s]->res.aborted = true; finish_slot(s, "abort", "", false); continue; }
-            step_slots[B] = s;
-            step_toks[B] = active[s]->cur_tok;
-            if (active[s]->params.temperature > 1e-6f) all_greedy = false;
-            ++B;
+            step_slots[B++] = s;
         }
         if (B == 0) continue;
 
-        int32_t out_arg[Dsv41Engine::kMaxBatchSlots] = {};
-        std::vector<float> out_logits;
+        const bool eng_dspark = engine_.dspark_enabled();
+        Dsv41Engine::RaggedSpecSlotIn spec_in[Dsv41Engine::kMaxBatchSlots];
+        Dsv41Engine::RaggedSpecSlotOut spec_out[Dsv41Engine::kMaxBatchSlots];
+        bool used_suffix_b[Dsv41Engine::kMaxBatchSlots] = {};
+        int ds_indices[Dsv41Engine::kMaxBatchSlots] = {};
+        int ds_slots[Dsv41Engine::kMaxBatchSlots] = {};
+        int32_t ds_prev[Dsv41Engine::kMaxBatchSlots] = {};
+        int n_ds = 0;
+
+        // Per-slot draft cap so total packed rows M_tot = sum(1 + K_b) <= 32
+        const int base_k_cap = std::min(7, std::max(0, (32 / B) - 1));
+        int budget_rem = 32 - B;
+
         const auto td0 = std::chrono::steady_clock::now();
+        for (int b = 0; b < B; ++b) {
+            const int s = step_slots[b];
+            auto& job = active[s];
+            auto& in = spec_in[b];
+            in.slot = s;
+            in.cur_tok = job->cur_tok;
+            in.temperature = job->params.temperature;
+            in.top_p = job->params.top_p;
+            in.top_k = job->params.top_k;
+            in.rng = &job->rng;
+            in.drafts.clear();
+            in.confs.clear();
+
+            const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
+            const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
+            const int max_k_b = std::min({base_k_cap, budget_rem, std::max(0, rem_toks - 1), std::max(0, room_seq - 1)});
+            if (!eng_dspark || !job->params.use_dspark || max_k_b <= 0) continue;
+
+            // Priority 1: DsmlTrieDrafter (CPU, <1 us, deterministic schema tags)
+            bool drafted = false;
+            if (job->dsml_trie) {
+                const int dt_k = job->dsml_trie->draft(job->suffix.hist, job->cur_tok, job->dsml_tracker,
+                                                       eos_id, rem_toks, max_k_b, in.drafts, in.confs);
+                if (dt_k >= 2 && !in.drafts.empty()) {
+                    if (static_cast<int>(in.drafts.size()) > max_k_b) {
+                        in.drafts.resize(max_k_b);
+                        in.confs.resize(max_k_b);
+                    }
+                    drafted = true;
+                } else {
+                    in.drafts.clear();
+                    in.confs.clear();
+                }
+            }
+            // Priority 2: 131K WorkspaceSymbolMatcher (CPU, <20 us)
+            if (!drafted) {
+                const int sfx_ml = job->suffix.draft(job->cur_tok, eos_id, rem_toks, in.drafts, in.confs,
+                                                     job->dsml_tracker.in_param_value);
+                if (sfx_ml > 0 && !in.drafts.empty()) {
+                    if (static_cast<int>(in.drafts.size()) > max_k_b) {
+                        in.drafts.resize(max_k_b);
+                        in.confs.resize(max_k_b);
+                    }
+                    used_suffix_b[b] = true;
+                    drafted = true;
+                } else {
+                    in.drafts.clear();
+                    in.confs.clear();
+                }
+            }
+            if (drafted) {
+                budget_rem -= static_cast<int>(in.drafts.size());
+            } else {
+                // Priority 3: Queue for batched neural DSpark drafting
+                ds_indices[n_ds] = b;
+                ds_slots[n_ds] = s;
+                ds_prev[n_ds] = job->cur_tok;
+                ++n_ds;
+            }
+        }
+
+        // Run batched neural DSpark across all remaining slots in chunks of <= 8
         try {
-            engine_.decode_batch_tp4(step_slots, step_toks, B, all_greedy, out_arg, all_greedy ? nullptr : &out_logits);
+            for (int off = 0; off < n_ds; off += 8) {
+                const int nb = std::min(8, n_ds - off);
+                std::vector<int32_t> ds_toks[8];
+                std::vector<float> ds_confs[8];
+                engine_.dspark_draft_batch_tp4(ds_slots + off, ds_prev + off, nb, ds_toks, ds_confs);
+                for (int j = 0; j < nb; ++j) {
+                    const int b = ds_indices[off + j];
+                    const int s = step_slots[b];
+                    auto& job = active[s];
+                    const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
+                    const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
+                    const int max_k_b = std::min({base_k_cap, budget_rem, std::max(0, rem_toks - 1), std::max(0, room_seq - 1)});
+                    if (max_k_b > 0 && !ds_toks[j].empty()) {
+                        const int take = std::min(max_k_b, static_cast<int>(ds_toks[j].size()));
+                        spec_in[b].drafts.assign(ds_toks[j].begin(), ds_toks[j].begin() + take);
+                        spec_in[b].confs.assign(ds_confs[j].begin(), ds_confs[j].begin() + take);
+                        budget_rem -= take;
+                    }
+                }
+            }
+
+            engine_.decode_ragged_spec_tp4(spec_in, B, spec_out);
         } catch (const std::exception& ex) {
             for (int b = 0; b < B; ++b) finish_slot(step_slots[b], "error", ex.what(), false);
             continue;
@@ -880,24 +1026,64 @@ void Dsv41HttpServer::batch_loop() {
             auto& job = active[s];
             job->res.decode_ms += step_ms;
             ++job->res.decode_steps;
-            const int32_t nxt = all_greedy
-                ? out_arg[b]
-                : Dsv41Engine::sample_logits(out_logits.data() + static_cast<size_t>(b) * vocab, vocab,
-                                             job->params.temperature, job->params.top_p, job->params.top_k, job->rng);
-            job->res.gen_ids.push_back(nxt);
-            if (job->params.on_token && !job->params.on_token(nxt)) {
-                const bool clean = job->params.clean_stop && job->params.clean_stop->load(std::memory_order_acquire);
-                if (!clean) job->res.aborted = true;
-                finish_slot(s, clean ? "stop" : "abort", "", clean);
-                continue;
+            const int K_b = static_cast<int>(spec_in[b].drafts.size());
+            job->res.spec_drafted += K_b;
+            job->res.spec_accepted += spec_out[b].accepted;
+
+            if (used_suffix_b[b]) {
+                job->suffix.last_hit = (spec_out[b].accepted > 0) ? (spec_out[b].accepted + 1) : 0;
+            } else {
+                job->suffix.last_hit = 0;
             }
-            if (job->is_stop(nxt, eos_id)) { finish_slot(s, "stop"); continue; }
-            if (static_cast<int>(job->res.gen_ids.size()) >= job->params.max_tokens ||
-                engine_.slot_pos(s) >= max_seq - 8) {
-                finish_slot(s, "length");
-                continue;
+            // Push previous cur_tok into suffix matcher before emitting new tokens
+            job->suffix.push(job->cur_tok);
+
+            bool finished = false;
+            const int n_em = static_cast<int>(spec_out[b].emitted.size());
+            for (int ei = 0; ei < n_em; ++ei) {
+                int32_t nxt = spec_out[b].emitted[ei];
+                // Soft think-budget check (only override on final emitted token so KV stays 100% consistent)
+                if (job->use_think_budget && !job->think_closed) {
+                    if (nxt == think_end_tok) {
+                        job->think_closed = true;
+                    } else {
+                        ++job->think_tok_count;
+                        if (ei + 1 == n_em && job->think_tok_count >= job->params.think_budget_tokens) {
+                            const std::string pc = tok_.decode_token(nxt);
+                            const bool boundary = (pc.find('\n') != std::string::npos || pc.find('.') != std::string::npos ||
+                                                   job->think_tok_count >= job->params.think_budget_tokens + 32);
+                            if (boundary) {
+                                nxt = think_end_tok;
+                                job->think_closed = true;
+                            }
+                        }
+                    }
+                }
+                observe_job_dsml(*job, nxt);
+                job->res.gen_ids.push_back(nxt);
+                if (ei + 1 < n_em) job->suffix.push(nxt);
+
+                if (job->params.on_token && !job->params.on_token(nxt)) {
+                    const bool clean = job->params.clean_stop && job->params.clean_stop->load(std::memory_order_acquire);
+                    if (!clean) job->res.aborted = true;
+                    finish_slot(s, clean ? "stop" : "abort", "", clean);
+                    finished = true;
+                    break;
+                }
+                if (job->is_stop(nxt, eos_id)) {
+                    finish_slot(s, "stop");
+                    finished = true;
+                    break;
+                }
+                if (static_cast<int>(job->res.gen_ids.size()) >= job->params.max_tokens ||
+                    engine_.slot_pos(s) >= max_seq - 8) {
+                    finish_slot(s, "length");
+                    finished = true;
+                    break;
+                }
+                job->cur_tok = nxt;
             }
-            job->cur_tok = nxt;
+            (void)finished;
         }
     }
 }

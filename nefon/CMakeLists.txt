@@ -425,6 +425,11 @@ if(BUILD_TESTING)
         add_test(NAME dsv41_paged_kv COMMAND test_dsv41_paged_kv)
         set_tests_properties(dsv41_paged_kv PROPERTIES LABELS "gpu")
 
+        add_executable(test_dsv41_ragged_kernels tests/test_dsv41_ragged_kernels.cu)
+        target_link_libraries(test_dsv41_ragged_kernels PRIVATE nefon_core)
+        add_test(NAME dsv41_ragged_kernels COMMAND test_dsv41_ragged_kernels)
+        set_tests_properties(dsv41_ragged_kernels PROPERTIES LABELS "gpu")
+
         add_executable(test_dsv41_kernels tests/test_dsv41_kernels.cu)
         target_link_libraries(test_dsv41_kernels PRIVATE nefon_core)
         add_test(NAME dsv41_kernels COMMAND test_dsv41_kernels)

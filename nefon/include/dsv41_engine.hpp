@@ -225,6 +225,30 @@ public:
     void save_slot_prefix_cache(int slot);
     void decode_batch_tp4(const int* slots, const int32_t* tokens, int B, bool all_greedy,
                           int32_t* out_argmax, std::vector<float>* out_logits);
+
+    struct RaggedSpecSlotIn {
+        int slot = 0;
+        int32_t cur_tok = 0;
+        float temperature = 0.0f;
+        float top_p = 1.0f;
+        int top_k = 0;
+        uint64_t* rng = nullptr;
+        std::vector<int32_t> drafts;
+        std::vector<float> confs;
+    };
+    struct RaggedSpecSlotOut {
+        int accepted = 0;
+        std::vector<int32_t> emitted; // always 1 + accepted lossless verified tokens
+    };
+    bool dspark_enabled() const { return opts_.enable_dspark && weights_.num_mtp_layers() == 3; }
+    int dspark_block_size() const { return weights_.config().dspark_block_size; }
+    void get_slot_token_history(int slot, std::vector<int32_t>& out) const;
+    void dspark_draft_batch_tp4(
+        const int* slots, const int32_t* prev_toks, int B_ds,
+        std::vector<int32_t>* out_tokens, std::vector<float>* out_confs
+    );
+    void decode_ragged_spec_tp4(const RaggedSpecSlotIn* inputs, int B, RaggedSpecSlotOut* outputs);
+
     int slot_pos(int slot) const;
     void invalidate_slot_live_logits();
     void print_tp4_graph_stats() const;
@@ -323,6 +347,9 @@ private:
         half*  d_ds_m1_f16 = nullptr;
         float* d_ds_conf = nullptr;
         __nv_bfloat16* d_ds_noise = nullptr;
+        int32_t* d_ds_prev_toks = nullptr;
+        Dsv41RaggedMeta* d_ragged_meta = nullptr;
+        int32_t* d_ragged_keep = nullptr;
     };
 
     void run_layer_range(
@@ -408,6 +435,13 @@ private:
     bool compute_head_sample_tp4(int T_rows, int max_chk, float temperature, float top_p, int top_k,
                                  uint64_t& rng_state, const int32_t* drafts, int K,
                                  std::vector<int32_t>& out_toks);
+    void compute_head_sample_ragged_tp4(
+        int M_rows, int B,
+        const int32_t* slot_off, const int32_t* slot_len,
+        const float* slot_temp, const float* slot_top_p, const int* slot_top_k,
+        uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
+        std::vector<int32_t>& out_toks);
+    void dspark_seed_ragged_tp4(const int32_t keep_n[kDsv41RaggedMaxSlots], int M, int B, const int* slots, const int* pos0_arr);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
     void save_spec_checkpoint_tp4(int n_tokens);
@@ -471,7 +505,9 @@ private:
     float** d_ring_ptrs_[4] = {};
     float** d_bak_ptrs_[4] = {};
 
-    static constexpr int kMaxEgPrefetch = 16;
+    static constexpr int kMaxEgPrefetch = 32;
+    Dsv41RaggedMeta* h_ragged_meta_pin_[4] = {};
+    int32_t*         h_ragged_keep_pin_ = nullptr;
     uint8_t* h_eg_codes_pin_[2] = {};
     uint8_t* h_eg_scales_pin_[2] = {};
     int eg_pf_pos_ = -1;
@@ -484,11 +520,12 @@ private:
     };
     static constexpr int kGraphMaxL = 48;
     static constexpr int kGraphMaxT = 8;
+    static constexpr int kGraphBuckets = 12; // {1,2,3,4,5,6,7,8,12,16,24,32}
     struct Tp4RankGraphs {
-        Tp4GraphSlot attn_pre[kGraphMaxL][kGraphMaxT][2];
-        Tp4GraphSlot attn_post[kGraphMaxL][kGraphMaxT];
-        Tp4GraphSlot moe_pre[kGraphMaxL][kGraphMaxT];
-        Tp4GraphSlot moe_buckets[kGraphMaxL][kGraphMaxT];
+        Tp4GraphSlot attn_pre[kGraphMaxL][kGraphBuckets][2];
+        Tp4GraphSlot attn_post[kGraphMaxL][kGraphBuckets];
+        Tp4GraphSlot moe_pre[kGraphMaxL][kGraphBuckets];
+        Tp4GraphSlot moe_buckets[kGraphMaxL][kGraphBuckets];
         Tp4GraphSlot ds_pre[4];
         Tp4GraphSlot ds_post[4];
         Tp4GraphSlot ds_head;

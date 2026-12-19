@@ -4259,12 +4259,15 @@ __global__ void k_dsv41_resolve_moe_dev(
     __shared__ int16_t s_e2u[Dsv41GpuExpertLru::kMaxExperts];
     __shared__ int32_t s_u_exp[Dsv41DevMoePlan::kMaxRoutes];
     __shared__ int32_t s_u_cnt[Dsv41DevMoePlan::kMaxRoutes];
-    __shared__ int32_t s_u_rows[Dsv41DevMoePlan::kMaxRoutes][8];
-    __shared__ float   s_u_wts[Dsv41DevMoePlan::kMaxRoutes][8];
-    __shared__ int32_t s_b_u[4][Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ int32_t s_u_off[Dsv41DevMoePlan::kMaxRoutes + 1];
+    __shared__ int32_t s_u_cur[Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ int32_t s_rows[Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ float   s_wts[Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ int32_t s_b_u[2][Dsv41DevMoePlan::kLegacyRoutes];
     __shared__ int32_t s_b_cnt[4];
     __shared__ int32_t s_f_u[Dsv41DevMoePlan::kMaxRoutes];
     __shared__ int32_t s_f_off[Dsv41DevMoePlan::kMaxRoutes];
+    __shared__ int32_t s_f_m[Dsv41DevMoePlan::kMaxRoutes];
     __shared__ int32_t s_f_cnt;
 
     const int tid = threadIdx.x;
@@ -4284,11 +4287,27 @@ __global__ void k_dsv41_resolve_moe_dev(
                     s_u_exp[u] = e;
                     s_u_cnt[u] = 0;
                 }
-                const int c = s_u_cnt[u]++;
-                s_u_rows[u][c] = t;
-                s_u_wts[u][c] = topk_w[t * top_k + k];
+                ++s_u_cnt[u];
             }
         }
+        int tot_off = 0;
+        for (int u = 0; u < n_uniq; ++u) {
+            s_u_off[u] = tot_off;
+            s_u_cur[u] = tot_off;
+            tot_off += s_u_cnt[u];
+        }
+        s_u_off[n_uniq] = tot_off;
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < top_k; ++k) {
+                const int e = topk_idx[t * top_k + k];
+                if (e < 0 || e >= E) continue;
+                const int u = s_e2u[e];
+                const int p = s_u_cur[u]++;
+                s_rows[p] = t;
+                s_wts[p] = topk_w[t * top_k + k];
+            }
+        }
+
         s_b_cnt[0] = s_b_cnt[1] = s_b_cnt[2] = s_b_cnt[3] = 0;
         int f_cnt = 0;
         int f_pos = 0;
@@ -4301,11 +4320,12 @@ __global__ void k_dsv41_resolve_moe_dev(
         for (int u = 0; u < n_uniq; ++u) {
             const int e = s_u_exp[u];
             const int mc = s_u_cnt[u];
+            const int uoff = s_u_off[u];
             const uint8_t* ptr = expert_ptrs[e];
             if (ptr != nullptr) {
                 if (expert_hits != nullptr) {
                     uint32_t cert_mc = 0u;
-                    for (int j = 0; j < mc; ++j) if (s_u_rows[u][j] < exact_m) ++cert_mc;
+                    for (int j = 0; j < mc; ++j) if (s_rows[uoff + j] < exact_m) ++cert_mc;
                     if (cert_mc > 0u) expert_hits[e] += cert_mc;
                 }
                 if (!is_static || is_static[e]) {
@@ -4315,38 +4335,40 @@ __global__ void k_dsv41_resolve_moe_dev(
                     ++lh;
                 }
                 if (fill_flat) {
-                    s_f_u[f_cnt] = u;
-                    s_f_off[f_cnt] = f_pos;
-                    for (int j = 0; j < mc; ++j) {
-                        plan->flat_op.tok_row[f_pos] = s_u_rows[u][j];
-                        plan->flat_op.exp_of_row[f_pos] = f_cnt;
-                        plan->flat_op.row_wt[f_pos] = s_u_wts[u][j];
-                        ++f_pos;
+                    // Chunk mc > 8 into <=8-row flat_op entries so exl3_mma_flat_kernel (m16n8k16) handles T<=32 cleanly
+                    for (int c0 = 0; c0 < mc; c0 += 8) {
+                        const int cm = min(8, mc - c0);
+                        s_f_u[f_cnt] = u;
+                        s_f_off[f_cnt] = f_pos;
+                        s_f_m[f_cnt] = cm;
+                        for (int j = 0; j < cm; ++j) {
+                            plan->flat_op.tok_row[f_pos] = s_rows[uoff + c0 + j];
+                            plan->flat_op.exp_of_row[f_pos] = f_cnt;
+                            plan->flat_op.row_wt[f_pos] = s_wts[uoff + c0 + j];
+                            ++f_pos;
+                        }
+                        ++f_cnt;
                     }
-                    ++f_cnt;
                 } else {
                     const int bi = (mc == 1) ? 0 : 1;
                     s_b_u[bi][s_b_cnt[bi]++] = u;
                 }
             } else if (miss != nullptr) {
-                // s_u_rows[u] is strictly ascending in token index [0..T).
-                // If ALL tokens requesting this cold expert lie in the uncertified ghost suffix (>= exact_m),
-                // skip the DDR4 DMA and taint from min_row onward (causal prefix [0..min_row) remains bit-exact!).
-                const int min_row = s_u_rows[u][0];
+                const int min_row = s_rows[uoff];
                 if (min_row >= exact_m && min_row < 32) {
                     dirty_m |= (1u << min_row);
                     ++g_skip;
                 } else {
                     if (expert_hits != nullptr) {
                         uint32_t cert_mc = 0u;
-                        for (int j = 0; j < mc; ++j) if (s_u_rows[u][j] < exact_m) ++cert_mc;
+                        for (int j = 0; j < mc; ++j) if (s_rows[uoff + j] < exact_m) ++cert_mc;
                         if (cert_mc > 0u) expert_hits[e] += cert_mc;
                     }
                     miss->miss_exp[m_cnt] = e;
                     miss->miss_off[m_cnt] = m_pos;
                     for (int j = 0; j < mc; ++j) {
-                        miss->miss_rows[m_pos] = s_u_rows[u][j];
-                        miss->miss_wts[m_pos]  = s_u_wts[u][j];
+                        miss->miss_rows[m_pos] = s_rows[uoff + j];
+                        miss->miss_wts[m_pos]  = s_wts[uoff + j];
                         ++m_pos;
                     }
                     ++m_cnt;
@@ -4354,7 +4376,6 @@ __global__ void k_dsv41_resolve_moe_dev(
             }
         }
         if (dirty_m != 0u) {
-            // Causal suffix spread: taint every position >= lowest set bit.
             const uint32_t lsb = dirty_m & (~dirty_m + 1u);
             dirty_m |= (~(lsb - 1u)) & ((T < 32) ? ((1u << T) - 1u) : 0xFFFFFFFFu);
         }
@@ -4382,27 +4403,27 @@ __global__ void k_dsv41_resolve_moe_dev(
     }
     __syncthreads();
 
-    // Populate Exl3FlatMoeOp expert pointers & CSR ranges in parallel (zero dummy rows)
+    // Populate Exl3FlatMoeOp expert pointers & CSR ranges in parallel (zero dummy rows, supports up to 192 chunks)
     if (fill_flat) {
-        if (tid < s_f_cnt) {
-        const int u = s_f_u[tid];
-        const uint8_t* ptr = expert_ptrs[s_u_exp[u]];
-        plan->flat_op.w1_tr[tid]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w1_tr);
-        plan->flat_op.w1_suh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w1_suh);
-        plan->flat_op.w1_svh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w1_svh);
-        plan->flat_op.w3_tr[tid]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w3_tr);
-        plan->flat_op.w3_suh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w3_suh);
-        plan->flat_op.w3_svh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w3_svh);
-        plan->flat_op.w2_tr[tid]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w2_tr);
-        plan->flat_op.w2_suh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w2_suh);
-        plan->flat_op.w2_svh[tid]  = reinterpret_cast<const half*>(ptr + lay.off_w2_svh);
-        plan->flat_op.row_off[tid] = s_f_off[tid];
-        plan->flat_op.m_cnt[tid]   = s_u_cnt[u];
+        for (int fi = tid; fi < s_f_cnt; fi += blockDim.x) {
+            const int u = s_f_u[fi];
+            const uint8_t* ptr = expert_ptrs[s_u_exp[u]];
+            plan->flat_op.w1_tr[fi]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w1_tr);
+            plan->flat_op.w1_suh[fi]  = reinterpret_cast<const half*>(ptr + lay.off_w1_suh);
+            plan->flat_op.w1_svh[fi]  = reinterpret_cast<const half*>(ptr + lay.off_w1_svh);
+            plan->flat_op.w3_tr[fi]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w3_tr);
+            plan->flat_op.w3_suh[fi]  = reinterpret_cast<const half*>(ptr + lay.off_w3_suh);
+            plan->flat_op.w3_svh[fi]  = reinterpret_cast<const half*>(ptr + lay.off_w3_svh);
+            plan->flat_op.w2_tr[fi]   = reinterpret_cast<const uint16_t*>(ptr + lay.off_w2_tr);
+            plan->flat_op.w2_suh[fi]  = reinterpret_cast<const half*>(ptr + lay.off_w2_suh);
+            plan->flat_op.w2_svh[fi]  = reinterpret_cast<const half*>(ptr + lay.off_w2_svh);
+            plan->flat_op.row_off[fi] = s_f_off[fi];
+            plan->flat_op.m_cnt[fi]   = s_f_m[fi];
         }
         return;
     }
 
-    // Populate legacy Exl3DevGroupOp descriptors for 2 buckets (T=1 or opt-out NEFON_DSV41_FLAT_MOE=0)
+    // Populate legacy Exl3DevGroupOp descriptors for 2 buckets (T=1 or opt-out NEFON_DSV41_FLAT_MOE=0, T <= 8 only)
     const int kBM[2] = {1, T};
     for (int bi = 0; bi < 2; ++bi) {
         const int cnt = s_b_cnt[bi];
@@ -4410,20 +4431,21 @@ __global__ void k_dsv41_resolve_moe_dev(
             const int u = s_b_u[bi][tid];
             const int e = s_u_exp[u];
             const int mc = s_u_cnt[u];
+            const int uoff = s_u_off[u];
             const uint8_t* ptr = expert_ptrs[e];
             const int M = kBM[bi];
             const half* xm = nullptr;
             if (bi == 0) {
-                const int r0 = s_u_rows[u][0];
+                const int r0 = s_rows[uoff];
                 plan->m1_row[tid] = r0;
-                plan->m1_wt[tid]  = s_u_wts[u][0];
+                plan->m1_wt[tid]  = s_wts[uoff];
                 xm = d_x_f16 + static_cast<size_t>(r0) * H;
             } else {
                 const int base = tid * M;
                 for (int j = 0; j < M; ++j) {
                     if (j < mc) {
-                        plan->mk_rows[bi - 1][base + j] = s_u_rows[u][j];
-                        plan->mk_wts[bi - 1][base + j]  = s_u_wts[u][j];
+                        plan->mk_rows[bi - 1][base + j] = s_rows[uoff + j];
+                        plan->mk_wts[bi - 1][base + j]  = s_wts[uoff + j];
                     } else {
                         plan->mk_rows[bi - 1][base + j] = 0;
                         plan->mk_wts[bi - 1][base + j]  = 0.0f;
@@ -4568,7 +4590,7 @@ void launch_dsv41_moe_pregate_issue(
 bool dsv41_moe_dev_eligible(const Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw, bool is_mtp, int T, int top_k) {
     const char* dm_env = std::getenv("NEFON_DSV41_DEV_MOE");
     if (dm_env && dm_env[0] == '0') return false;
-    if (!ws.dev_moe_ready || T <= 0 || T > 8 || T * top_k > Dsv41DevMoePlan::kMaxRoutes) return false;
+    if (!ws.dev_moe_ready || T <= 0 || T > 32 || T * top_k > Dsv41DevMoePlan::kMaxRoutes) return false;
     if (lw.expert_layout.bits_w1 != lw.expert_layout.bits_w3) return false;
     if ((lw.expert_layout.in_features & 127) != 0 || (lw.expert_layout.inter_features & 127) != 0) return false;
     if (!is_mtp && ws.lru.capacity < 64 && !lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr) return false;
@@ -4639,7 +4661,7 @@ void launch_dsv41_moe_dev_resolve(
         d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
         ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
         lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix,
-        (T >= 2) && !(std::getenv("NEFON_DSV41_FLAT_MOE") && std::getenv("NEFON_DSV41_FLAT_MOE")[0] == '0'));
+        (T >= 2) && (T > 8 || !(std::getenv("NEFON_DSV41_FLAT_MOE") && std::getenv("NEFON_DSV41_FLAT_MOE")[0] == '0')));
 }
 
 void launch_dsv41_moe_dev_shared_and_resolve(
@@ -4674,7 +4696,7 @@ void launch_dsv41_moe_dev_buckets(
     const int b1 = lw.expert_layout.bits_w1;
     const int b2 = lw.expert_layout.bits_w2;
     const char* fm_env = std::getenv("NEFON_DSV41_FLAT_MOE");
-    const bool use_flat = (T >= 2) && !(fm_env && fm_env[0] == '0');
+    const bool use_flat = (T >= 2) && (T > 8 || !(fm_env && fm_env[0] == '0'));
     if (use_flat) {
         const int max_e = std::min(Exl3FlatMoeOp::kMaxExp, n_rt);
         const int max_r = std::min(Exl3FlatMoeOp::kMaxRows, n_rt);
@@ -5218,6 +5240,254 @@ void launch_dsv41_dspark_markov_conf(
         &beta, d_logits_scratch, CUDA_R_32F, vocab_size,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     k_dsv41_add_and_argmax<<<1, 256, 0, stream>>>(d_logits_f32, d_logits_scratch, vocab_size, d_tok_out);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+
+// ============================================================================
+// Ragged Batched Speculative Decode Kernels (M_tot <= 32, B <= 16, Paged FP4 KV)
+// ============================================================================
+
+__global__ void k_dsv41_ragged_write_ring(
+    const float* __restrict__ kv,
+    const Dsv41RaggedMeta* __restrict__ meta,
+    int li, int M, int D, int win_cap
+) {
+    const int m = blockIdx.y;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M || d >= D) return;
+    const int b = meta->row_slot[m];
+    const int slot = meta->row_pos[m] & (win_cap - 1);
+    float* ring = meta->slot_ring_kv[li][b];
+    ring[static_cast<size_t>(slot) * D + d] = kv[static_cast<size_t>(m) * D + d];
+}
+
+void launch_dsv41_ragged_write_ring(
+    const float* d_kv_f32, const Dsv41RaggedMeta* d_meta,
+    int li, int M, int D, int sliding_window, cudaStream_t stream
+) {
+    if (M <= 0) return;
+    dim3 grid((D + 255) / 256, M);
+    k_dsv41_ragged_write_ring<<<grid, 256, 0, stream>>>(d_kv_f32, d_meta, li, M, D, sliding_window);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ void k_dsv41_ragged_write_dspark_ring(
+    const float* __restrict__ kv,
+    const Dsv41RaggedMeta* __restrict__ meta,
+    const int32_t* __restrict__ keep_n,
+    int mb, int M, int D, int win_cap
+) {
+    const int m = blockIdx.y;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M || d >= D) return;
+    const int b = meta->row_slot[m];
+    if (meta->row_local_t[m] >= keep_n[b]) return;
+    const int slot = meta->row_pos[m] & (win_cap - 1);
+    float* ring = meta->slot_dspark_ring[mb][b];
+    ring[static_cast<size_t>(slot) * D + d] = kv[static_cast<size_t>(m) * D + d];
+}
+
+void launch_dsv41_ragged_write_dspark_ring(
+    const float* d_kv_f32, const Dsv41RaggedMeta* d_meta, const int32_t* d_keep_n,
+    int mb, int M, int D, int sliding_window, cudaStream_t stream
+) {
+    if (M <= 0) return;
+    dim3 grid((D + 255) / 256, M);
+    k_dsv41_ragged_write_dspark_ring<<<grid, 256, 0, stream>>>(d_kv_f32, d_meta, d_keep_n, mb, M, D, sliding_window);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ void k_dsv41_ragged_ring_backup(
+    const Dsv41RaggedMeta* __restrict__ meta, int M
+) {
+    const int m = blockIdx.x;
+    const int li = blockIdx.y;
+    const int d4 = threadIdx.x;
+    if (m >= M) return;
+    const int b = meta->row_slot[m];
+    const int lt = meta->row_local_t[m];
+    const int slot = meta->row_pos[m] & 127;
+    const float* src = meta->slot_ring_kv[li][b] + static_cast<size_t>(slot) * 512;
+    float*       dst = meta->slot_bak_ring[li][b] + static_cast<size_t>(lt) * 512;
+    reinterpret_cast<float4*>(dst)[d4] = reinterpret_cast<const float4*>(src)[d4];
+}
+
+void launch_dsv41_ragged_ring_backup(
+    const Dsv41RaggedMeta* d_meta, int M, int nl, cudaStream_t stream
+) {
+    if (M <= 0 || nl <= 0) return;
+    k_dsv41_ragged_ring_backup<<<dim3(M, nl), 128, 0, stream>>>(d_meta, M);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ void k_dsv41_ragged_ring_restore(
+    const Dsv41RaggedMeta* __restrict__ meta,
+    const int32_t* __restrict__ keep_n,
+    int M
+) {
+    const int m = blockIdx.x;
+    const int li = blockIdx.y;
+    const int d4 = threadIdx.x;
+    if (m >= M) return;
+    const int b = meta->row_slot[m];
+    const int lt = meta->row_local_t[m];
+    if (lt < keep_n[b]) return;
+    const int slot = meta->row_pos[m] & 127;
+    const float* src = meta->slot_bak_ring[li][b] + static_cast<size_t>(lt) * 512;
+    float*       dst = meta->slot_ring_kv[li][b] + static_cast<size_t>(slot) * 512;
+    reinterpret_cast<float4*>(dst)[d4] = reinterpret_cast<const float4*>(src)[d4];
+}
+
+void launch_dsv41_ragged_ring_restore(
+    const Dsv41RaggedMeta* d_meta, const int32_t* d_keep_n, int M, int nl, cudaStream_t stream
+) {
+    if (M <= 0 || nl <= 0) return;
+    k_dsv41_ragged_ring_restore<<<dim3(M, nl), 128, 0, stream>>>(d_meta, d_keep_n, M);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ void k_dsv41_ragged_sparse_attn_splitk(
+    const float* __restrict__ q,
+    const float* __restrict__ d_kv_batch,
+    const float* __restrict__ sink,
+    const int32_t* __restrict__ topk,
+    int topk_stride,
+    const Dsv41RaggedMeta* __restrict__ meta,
+    int li, int kv_src,
+    int M, int H, int D,
+    int sliding_window,
+    float scale,
+    int n_splits,
+    float* __restrict__ part_m, // [M, n_splits, H]
+    float* __restrict__ part_l, // [M, n_splits, H]
+    float* __restrict__ part_o  // [M, n_splits, H, D]
+) {
+    const int m = blockIdx.y;
+    const int h0 = blockIdx.x * 8;
+    const int sp = blockIdx.z;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = h0 + warp;
+    if (m >= M || h >= H || sp >= n_splits) return;
+
+    const int b = meta->row_slot[m];
+    const int q_pos = meta->row_pos[m];
+    const int lt = meta->row_local_t[m];
+    const int pos0_b = meta->slot_pos0[b];
+    const int off_b = meta->slot_off[b];
+    const int tk_b = (kv_src >= 0 && topk != nullptr) ? meta->slot_topk_cnt[kv_src][b] : 0;
+
+    const float* ring_b = meta->slot_ring_kv[li][b];
+    const int32_t* page_table = (kv_src >= 0) ? meta->slot_page_table[kv_src][b] : nullptr;
+    const uint8_t* ckv_codes  = (kv_src >= 0) ? meta->slot_ckv_codes[kv_src][b]  : nullptr;
+    const uint8_t* ckv_scales = (kv_src >= 0) ? meta->slot_ckv_scales[kv_src][b] : nullptr;
+
+    const int w_start = max(0, q_pos - sliding_window + 1);
+    const int w_end   = q_pos + 1;
+    const int n_win   = max(0, w_end - w_start);
+    const int n_tot   = n_win + tk_b;
+
+    float q_reg[16];
+    float o_reg[16];
+    const float* qh = q + (static_cast<size_t>(m) * H + h) * D;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        q_reg[c] = qh[c * 32 + lane];
+        o_reg[c] = 0.0f;
+    }
+
+    float m_max = (sp == 0) ? fmaxf(sink[h], -1e30f) : -1e30f;
+    float l_sum = (sp == 0) ? expf(sink[h] - m_max) : 0.0f;
+
+    __shared__ float s_kv[512];
+    const int32_t* tk_m = (tk_b > 0)
+        ? (topk + static_cast<size_t>(off_b) * topk_stride + static_cast<size_t>(lt) * tk_b)
+        : nullptr;
+    const int ring_mask = sliding_window - 1;
+
+    for (int step = sp; step < n_tot; step += n_splits) {
+        bool has_kv = false;
+        if (step < n_win) {
+            const int gp = w_start + step;
+            const float* kv_src_ptr = (gp >= pos0_b)
+                ? (d_kv_batch + static_cast<size_t>(off_b + (gp - pos0_b)) * D)
+                : (ring_b + static_cast<size_t>(gp & ring_mask) * D);
+            for (int i = threadIdx.x; i < D; i += 256) s_kv[i] = kv_src_ptr[i];
+            has_kv = true;
+        } else {
+            const int32_t cidx = tk_m[step - n_win];
+            if (cidx >= 0 && ckv_codes != nullptr) {
+                const size_t pcidx = page_table
+                    ? ((static_cast<size_t>(page_table[cidx >> 8]) << 8) | static_cast<size_t>(cidx & 255))
+                    : static_cast<size_t>(cidx);
+                const uint8_t* cr = ckv_codes + pcidx * (D >> 1);
+                const uint8_t* sr = ckv_scales + pcidx * (D >> 4);
+                for (int bi = threadIdx.x; bi < (D >> 1); bi += 256) {
+                    const uint8_t packed = cr[bi];
+                    __nv_fp8_e4m3 qs;
+                    qs.__x = sr[bi >> 3];
+                    const float sc = static_cast<float>(qs);
+                    s_kv[2 * bi + 0] = fp4_e2m1_decode(packed & 0x0Fu) * sc;
+                    s_kv[2 * bi + 1] = fp4_e2m1_decode(packed >> 4)    * sc;
+                }
+                has_kv = true;
+            }
+        }
+        __syncthreads();
+        if (has_kv) {
+            float dot = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                dot += q_reg[c] * s_kv[c * 32 + lane];
+            }
+            dot = warp_sum_f32(dot) * scale;
+            const float m_new = fmaxf(m_max, dot);
+            const float alpha = (m_max > -1e29f) ? expf(m_max - m_new) : 0.0f;
+            const float beta  = expf(dot - m_new);
+            l_sum = l_sum * alpha + beta;
+            m_max = m_new;
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                o_reg[c] = o_reg[c] * alpha + beta * s_kv[c * 32 + lane];
+            }
+        }
+        __syncthreads();
+    }
+
+    const size_t idx_sp = (static_cast<size_t>(m) * n_splits + sp) * H + h;
+    if (lane == 0) {
+        part_m[idx_sp] = m_max;
+        part_l[idx_sp] = l_sum;
+    }
+    float* oh = part_o + idx_sp * D;
+    #pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        oh[c * 32 + lane] = o_reg[c];
+    }
+}
+
+void launch_dsv41_ragged_sparse_attn_splitk(
+    const float* d_q_f32, const float* d_kv_batch, const float* d_attn_sink,
+    const int32_t* d_topk_idx, int topk_stride,
+    const Dsv41RaggedMeta* d_meta, int li, int kv_src,
+    int M, int H, int D, int sliding_window, float scale,
+    float* d_out_f32, float* d_split_scratch, cudaStream_t stream
+) {
+    if (M <= 0) return;
+    const int n_splits = 8;
+    const size_t sp_ml = static_cast<size_t>(M) * n_splits * H;
+    float* part_m = d_split_scratch;
+    float* part_l = part_m + sp_ml;
+    float* part_o = part_l + sp_ml;
+    dim3 sgrid((H + 7) / 8, M, n_splits);
+    k_dsv41_ragged_sparse_attn_splitk<<<sgrid, 256, 0, stream>>>(
+        d_q_f32, d_kv_batch, d_attn_sink, d_topk_idx, topk_stride,
+        d_meta, li, kv_src, M, H, D, sliding_window, scale,
+        n_splits, part_m, part_l, part_o);
+    dim3 mgrid((D + 255) / 256, H, M);
+    k_dsv41_sparse_attn_merge<<<mgrid, 256, 0, stream>>>(
+        part_m, part_l, part_o, d_out_f32, M, n_splits, H, D);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

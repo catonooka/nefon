@@ -1366,7 +1366,7 @@ void launch_exl3_flat_moe_dev(
     float swiglu_limit,
     cudaStream_t stream
 ) {
-    if (max_exp <= 0 || max_rows <= 0 || T <= 0 || T > EXL3_MAX_DECODE_M ||
+    if (max_exp <= 0 || max_rows <= 0 || T <= 0 || T > 32 ||
         max_exp > Exl3FlatMoeOp::kMaxExp || max_rows > Exl3FlatMoeOp::kMaxRows ||
         (H & 127) != 0 || (inter & 127) != 0) {
         return;

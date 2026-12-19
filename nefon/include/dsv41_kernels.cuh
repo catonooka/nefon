@@ -167,22 +167,23 @@ private:
 
 // Persistent per-device scratch & cuBLAS handles (zero runtime allocation inside layer loop).
 
-// Zero-sync GPU-resident MoE routing plan & miss packet (for T <= 8 decode/verify).
+// Zero-sync GPU-resident MoE routing plan & miss packet (for T <= 32 ragged decode/verify).
 struct Dsv41DevMoePlan {
-    static constexpr int kMaxRoutes = 48; // T <= 8, top_k <= 6
-    static constexpr int kNumBuckets = 4; // M = 1, 2, 4, 8
-    Exl3FlatMoeOp  flat_op;               // flat-CSR variable-M fused descriptor (0 dummy padding)
+    static constexpr int kMaxRoutes = 192;      // T <= 32, top_k <= 6
+    static constexpr int kLegacyRoutes = 48;    // legacy bucket path (T <= 8 only)
+    static constexpr int kNumBuckets = 4;       // M = 1, 2, 4, 8
+    Exl3FlatMoeOp  flat_op;                     // flat-CSR variable-M fused descriptor (0 dummy padding)
     Exl3DevGroupOp op_13[kNumBuckets];
     Exl3DevGroupOp op_2[kNumBuckets];
     int32_t n_exp[kNumBuckets];
-    int32_t m1_row[kMaxRoutes];
-    float   m1_wt[kMaxRoutes];
-    int32_t mk_rows[3][kMaxRoutes * 8];
-    float   mk_wts[3][kMaxRoutes * 8];
+    int32_t m1_row[kLegacyRoutes];
+    float   m1_wt[kLegacyRoutes];
+    int32_t mk_rows[3][kLegacyRoutes * 8];
+    float   mk_wts[3][kLegacyRoutes * 8];
 };
 
 struct Dsv41DevMoeMiss {
-    static constexpr int kMaxRoutes = 48;
+    static constexpr int kMaxRoutes = 192;
     int32_t  miss_cnt;
     uint32_t n_vram_hit;
     uint32_t n_lru_hit;
@@ -202,7 +203,7 @@ struct Dsv41PtrPatch {
 };
 
 struct Dsv41PtrPatchBatch {
-    static constexpr int kMax = 64;
+    static constexpr int kMax = 256;
     int32_t count;
     int32_t pad;
     Dsv41PtrPatch items[kMax];
@@ -711,6 +712,76 @@ void launch_dsv41_moe_pregate_issue(
     int n_routes, int max_prefetch,
     cudaStream_t compute_stream,
     float min_weight = 0.0f
+);
+
+
+// ============================================================================
+// Ragged Batched Speculative Decode Kernels (M_tot <= 32, B <= 16, Paged FP4 KV)
+// ============================================================================
+static constexpr int kDsv41RaggedMaxRows   = 32;
+static constexpr int kDsv41RaggedMaxSlots  = 16;
+static constexpr int kDsv41RaggedMaxLayers = 40;
+
+struct Dsv41RaggedMeta {
+    int32_t M;
+    int32_t B;
+    int32_t row_slot[kDsv41RaggedMaxRows];
+    int32_t row_pos[kDsv41RaggedMaxRows];
+    int32_t row_local_t[kDsv41RaggedMaxRows];
+    int32_t slot_pos0[kDsv41RaggedMaxSlots];
+    int32_t slot_len[kDsv41RaggedMaxSlots];
+    int32_t slot_off[kDsv41RaggedMaxSlots];
+    int32_t slot_topk_cnt[4][kDsv41RaggedMaxSlots];
+    float*  slot_ring_kv[kDsv41RaggedMaxLayers][kDsv41RaggedMaxSlots];
+    float*  slot_bak_ring[kDsv41RaggedMaxLayers][kDsv41RaggedMaxSlots];
+    float*  slot_dspark_ring[3][kDsv41RaggedMaxSlots];
+    const int32_t* slot_page_table[4][kDsv41RaggedMaxSlots];
+    const uint8_t* slot_ckv_codes[4][kDsv41RaggedMaxSlots];
+    const uint8_t* slot_ckv_scales[4][kDsv41RaggedMaxSlots];
+};
+
+void launch_dsv41_ragged_write_ring(
+    const float* d_kv_f32,
+    const Dsv41RaggedMeta* d_meta,
+    int li, int M, int D, int sliding_window,
+    cudaStream_t stream
+);
+
+void launch_dsv41_ragged_write_dspark_ring(
+    const float* d_kv_f32,
+    const Dsv41RaggedMeta* d_meta,
+    const int32_t* d_keep_n,
+    int mb, int M, int D, int sliding_window,
+    cudaStream_t stream
+);
+
+void launch_dsv41_ragged_ring_backup(
+    const Dsv41RaggedMeta* d_meta,
+    int M, int nl,
+    cudaStream_t stream
+);
+
+void launch_dsv41_ragged_ring_restore(
+    const Dsv41RaggedMeta* d_meta,
+    const int32_t* d_keep_n,
+    int M, int nl,
+    cudaStream_t stream
+);
+
+void launch_dsv41_ragged_sparse_attn_splitk(
+    const float* d_q_f32,         // [M, H, D]
+    const float* d_kv_batch,      // [M, D]
+    const float* d_attn_sink,     // [H]
+    const int32_t* d_topk_idx,    // [M, topk_stride] (per-slot dense [len_b, tk_b] at slot_off[b]*topk_stride)
+    int topk_stride,
+    const Dsv41RaggedMeta* d_meta,
+    int li, int kv_src,
+    int M, int H, int D,
+    int sliding_window,
+    float scale,
+    float* d_out_f32,             // [M, H, D]
+    float* d_split_scratch,
+    cudaStream_t stream
 );
 
 } // namespace dsv41

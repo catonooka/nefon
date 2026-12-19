@@ -308,10 +308,10 @@ void launch_exl3_group_linear_dev(
 // Additive flat-CSR variable-M fused MoE descriptor & launcher (DSV41; Qwen4 untouched).
 // Eliminates M=T bucket padding and fuses gate/up WHT+SwiGLU+down_suh and down WHT+scatter.
 struct Exl3FlatMoeOp {
-    static constexpr int kMaxExp = 48;   // T <= 8, top_k <= 6
-    static constexpr int kMaxRows = 48;  // sum(m_cnt) <= T * top_k <= 48
-    int32_t num_exp;                     // unique resident experts U <= 48
-    int32_t total_rows;                  // total resident (token, expert) pairs R <= 48
+    static constexpr int kMaxExp = 192;  // T <= 32, top_k <= 6 (with <=8-row chunking)
+    static constexpr int kMaxRows = 192; // sum(m_cnt) <= T * top_k <= 192
+    int32_t num_exp;                     // unique resident expert chunks U <= 192
+    int32_t total_rows;                  // total resident (token, expert) pairs R <= 192
     const uint16_t* w1_tr[kMaxExp];
     const half*     w1_suh[kMaxExp];
     const half*     w1_svh[kMaxExp];
