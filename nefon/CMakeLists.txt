@@ -235,6 +235,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_server_helpers PRIVATE nefon_core)
     add_test(NAME server_helpers COMMAND test_server_helpers)
 
+    # In-Graph MoE cache: 8-class Decayed-CRF LRU policy golden model (CPU, 0 VRAM).
+    add_executable(test_moe_cache_policy tests/test_moe_cache_policy.cpp)
+    target_link_libraries(test_moe_cache_policy PRIVATE nefon_core)
+    add_test(NAME moe_cache_policy COMMAND test_moe_cache_policy)
+
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)

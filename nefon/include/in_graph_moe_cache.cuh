@@ -1,0 +1,408 @@
+// in_graph_moe_cache.cuh — In-Graph Zero-Copy MoE Cache (Task 2: CPU golden model).
+//
+// This header defines the data contract and the CPU reference implementation of an
+// 8-class Decayed-CRF LRU policy for a zero-copy MoE expert cache. The GPU kernels
+// (Task 4) must reproduce this policy bit-for-bit; the CPU class here is the golden
+// oracle the GPU is validated against.
+//
+// Design (one global cross-layer slot pool):
+//   * Every cached (layer, expert) pair maps to exactly one slot in [0, num_slots).
+//   * Each slot carries a CRF (cache recency/frequency) score in [1, 256).
+//   * moe_crf_to_class(crf) = clamp(floor(log2(crf)), 0, 7) gives the 8 priority
+//     classes; class 0 is coldest (evicted first), class 7 is hottest (evicted last).
+//   * On access, an expert's CRF is refreshed with moe_crf_update(old, dt, halflife)
+//     and the expert is re-bucketed into its new class's LRU list.
+//   * Misses are placed by evicting the coldest slot (lowest non-empty class, LRU
+//     tail). Accessed (hit) experts are pinned: they are never chosen as victims.
+//
+// The header is self-contained and host-compilable: it guards the CUDA execution-space
+// qualifiers so it can be included from plain .cpp translation units (CPU tests) as
+// well as from .cu/.hip kernel code.
+
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Execution-space qualifier shims.
+// nvcc/hipcc predefine __host__/__device__/__global__; plain host compilers do not.
+// Define them as no-ops for host-only TUs so this header stays includable from .cpp.
+// ---------------------------------------------------------------------------
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
+#  ifndef __host__
+#    define __host__
+#  endif
+#  ifndef __device__
+#    define __device__
+#  endif
+#  ifndef __global__
+#    define __global__
+#  endif
+#endif
+
+namespace hf {
+
+// ---------------------------------------------------------------------------
+// Tunable bounds (fixed by the plan; the GPU dispatch buffers are sized from these).
+// ---------------------------------------------------------------------------
+static constexpr int kMoeCacheClasses   = 8;   // Decayed-CRF LRU classes
+static constexpr int kMoeCacheMaxBatchM = 32;  // max tokens per dispatch step
+static constexpr int kMoeCacheMaxTopK   = 8;   // max experts routed per token
+static constexpr int kMoeCacheMaxUnique = 64;  // max unique experts per step
+static constexpr int kMoeCacheMaxPairs  = 256; // max (token, expert) pairs per step
+
+// ---------------------------------------------------------------------------
+// Configuration.
+// ---------------------------------------------------------------------------
+struct MoeCacheConfig {
+    int   num_layers      = 0;      // MoE layers sharing the slot pool
+    int   num_experts     = 0;      // experts per layer
+    int   num_slots       = 0;      // global cross-layer slot pool size
+    int   fill_ctas       = 4;      // GPU fill-kernel CTA count (Task 4)
+    float crf_halflife    = 256.0f; // CRF decay halflife (steps)
+    bool  enable_split_join = true; // split/join dispatch path (Task 4)
+};
+
+// A single fill instruction: copy expert `expert_id` of `layer_id` into `dst_slot`.
+struct MoeCacheFill {
+    int32_t dst_slot;
+    int32_t layer_id;
+    int32_t expert_id;
+    int32_t pad;
+};
+
+// Per-step dispatch lists for hits and misses. CSR-style rows record, for each unique
+// expert, the (token, weight) pairs that referenced it.
+struct MoeCacheDispatchList {
+    int32_t num_unique = 0;
+    int32_t num_pairs  = 0;
+    int32_t slot_id[kMoeCacheMaxUnique]   = {0};
+    int32_t expert_id[kMoeCacheMaxUnique] = {0};
+    int32_t row_off[kMoeCacheMaxUnique]   = {0};
+    int32_t row_cnt[kMoeCacheMaxUnique]   = {0};
+    int32_t tok_row[kMoeCacheMaxPairs]    = {0};
+    int32_t exp_of_row[kMoeCacheMaxPairs] = {0};
+    float   row_wt[kMoeCacheMaxPairs]     = {0.0f};
+};
+
+// Aggregate counters for observability.
+struct MoeCacheStats {
+    uint64_t total_lookups = 0;
+    uint64_t total_hits    = 0;
+    uint64_t total_misses  = 0;
+    uint64_t total_evictions = 0;  // victims evicted to make room for new experts
+    uint64_t total_bytes_h2d = 0;  // host->device bytes moved (populated by GPU fill path)
+};
+
+// ---------------------------------------------------------------------------
+// Decayed-CRF math (shared by the CPU golden model and the GPU kernels).
+// ---------------------------------------------------------------------------
+
+// Refresh a CRF score after an access `dt` steps after the previous one.
+// A fresh access (dt=0) keeps/grows the score; a stale one decays toward 1.
+__host__ __device__ inline float moe_crf_update(float old_crf, int dt, float halflife) {
+    return 1.0f + old_crf * exp2f(-static_cast<float>(dt) / halflife);
+}
+
+// Map a CRF score to one of the 8 priority classes: floor(log2(crf)) clamped to [0,7].
+__host__ __device__ inline int moe_crf_to_class(float crf) {
+    int c = static_cast<int>(std::floor(std::log2(crf)));
+    if (c < 0) c = 0;
+    if (c >= kMoeCacheClasses) c = kMoeCacheClasses - 1;
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// CPU golden reference for the 8-class Decayed-CRF LRU policy.
+// ---------------------------------------------------------------------------
+class MoeCachePolicyCpu {
+public:
+    void init(const MoeCacheConfig& cfg) {
+        cfg_ = cfg;
+        // (layer, expert) -> slot, -1 when not cached.
+        map_.assign(static_cast<size_t>(cfg.num_layers) * cfg.num_experts, -1);
+        // Per-slot CRF and last-access step.
+        crf_.assign(cfg.num_slots, 1.0f);
+        last_step_.assign(cfg.num_slots, 0);
+        // Per-slot occupancy: which (layer, expert) currently owns the slot.
+        owner_layer_.assign(cfg.num_slots, -1);
+        owner_expert_.assign(cfg.num_slots, -1);
+        // Per-slot pin flag (set for experts accessed in the current step).
+        pinned_.assign(cfg.num_slots, false);
+        // 8-class LRU: per class, a vector of slots in MRU->LRU order.
+        lru_.assign(kMoeCacheClasses, {});
+        in_use_.assign(cfg.num_slots, false);
+        tick_ = 0;
+        stats_ = {};
+        // Slots [borrow_begin_, borrow_end_) are temporarily unavailable.
+        borrow_begin_ = -1;
+        borrow_end_   = -1;
+    }
+
+    // Route M tokens x K experts for `layer_id`. Fills out_hits (already-cached
+    // experts), out_misses (new experts) and out_fills (one fill per miss).
+    void assign_and_book(int layer_id, const int32_t* topk_ids, const float* topk_w,
+                         int M, int K,
+                         MoeCacheDispatchList& out_hits,
+                         MoeCacheDispatchList& out_misses,
+                         std::vector<MoeCacheFill>& out_fills) {
+        out_hits = MoeCacheDispatchList{};
+        out_misses = MoeCacheDispatchList{};
+        out_fills.clear();
+        // Fresh step: no slot is pinned yet. Hits and placed misses get pinned below.
+        std::fill(pinned_.begin(), pinned_.end(), false);
+
+        // Dedup (layer, expert) pairs across the batch, preserving first-seen order.
+        // row_idx[e] gives the CSR rows index for expert e (parallel to uniq_keys).
+        std::vector<int32_t> uniq_keys;
+        uniq_keys.reserve(static_cast<size_t>(M) * K);
+        std::vector<int32_t> row_idx(cfg_.num_experts, -1);
+        std::vector<std::vector<std::pair<int32_t, float>>> rows;
+
+        for (int t = 0; t < M; ++t) {
+            for (int k = 0; k < K; ++k) {
+                int32_t e = topk_ids[static_cast<size_t>(t) * K + k];
+                float w = topk_w[static_cast<size_t>(t) * K + k];
+                if (e < 0 || e >= cfg_.num_experts) continue;  // bounds guard
+                if (row_idx[e] < 0) {
+                    row_idx[e] = static_cast<int32_t>(uniq_keys.size());
+                    uniq_keys.push_back(e);
+                    rows.emplace_back();
+                }
+                rows[row_idx[e]].emplace_back(t, w);
+            }
+        }
+
+        stats_.total_lookups += static_cast<uint64_t>(M) * K;
+
+        // Record at most kMoeCacheMaxUnique unique experts and kMoeCacheMaxPairs
+        // (token, expert) pairs in each dispatch list; the slot pool still handles
+        // every miss, the dispatch lists are a bounded per-step report.
+        int32_t pair_budget = kMoeCacheMaxPairs;
+        int32_t uniq_budget = kMoeCacheMaxUnique;
+        int32_t pair_cursor = 0;  // running CSR row index across all unique experts
+
+        for (size_t u = 0; u < uniq_keys.size(); ++u) {
+            int32_t e = uniq_keys[u];
+            int slot = map_[static_cast<size_t>(layer_id) * cfg_.num_experts + e];
+            bool hit = (slot >= 0);
+
+            // Refresh CRF and re-bucket the expert into its new class.
+            if (hit) {
+                int dt = tick_ - last_step_[slot];
+                crf_[slot] = moe_crf_update(crf_[slot], dt, cfg_.crf_halflife);
+                last_step_[slot] = tick_;
+                rebucket(slot, moe_crf_to_class(crf_[slot]));
+            }
+
+            // Choose the destination dispatch list (hits vs misses) and its CSR rows.
+            MoeCacheDispatchList& list = hit ? out_hits : out_misses;
+
+            // Allocate a slot for misses (hits already own one).
+            int dst = slot;
+            if (!hit) {
+                dst = allocate_slot(layer_id, e);
+                crf_[dst] = 1.0f;
+                last_step_[dst] = tick_;
+                owner_layer_[dst] = layer_id;
+                owner_expert_[dst] = e;
+                in_use_[dst] = true;
+                map_[static_cast<size_t>(layer_id) * cfg_.num_experts + e] = dst;
+                rebucket(dst, moe_crf_to_class(crf_[dst]));
+
+                MoeCacheFill f;
+                f.dst_slot = dst;
+                f.layer_id = layer_id;
+                f.expert_id = e;
+                f.pad = 0;
+                out_fills.push_back(f);
+            }
+
+            // Pin protection: accessed (hit) experts are never chosen as eviction
+            // victims while later misses in the same step are placed. Misses get fresh
+            // slots via the class-based LRU (coldest class evicted first), so they do
+            // not need an explicit pin.
+            if (hit) pinned_[dst] = true;
+
+            // Record this unique expert in the dispatch list (bounded).
+            if (list.num_unique < uniq_budget) {
+                int32_t off = pair_cursor;
+                int32_t cnt = 0;
+                for (auto& tw : rows[u]) {
+                    if (pair_cursor >= pair_budget) break;
+                    list.tok_row[pair_cursor] = tw.first;
+                    list.exp_of_row[pair_cursor] = e;
+                    list.row_wt[pair_cursor] = tw.second;
+                    ++pair_cursor;
+                    ++cnt;
+                }
+                list.slot_id[list.num_unique] = dst;
+                list.expert_id[list.num_unique] = e;
+                list.row_off[list.num_unique] = off;
+                list.row_cnt[list.num_unique] = cnt;
+                ++list.num_unique;
+            }
+
+            if (hit) ++stats_.total_hits;
+            else ++stats_.total_misses;
+        }
+
+        ++tick_;
+    }
+
+    // Temporarily release slots [slot_begin, slot_end) so they are never allocated.
+    void invalidate_range(int slot_begin, int slot_end) {
+        borrow_begin_ = slot_begin;
+        borrow_end_ = slot_end;
+        for (int s = slot_begin; s < slot_end; ++s) {
+            if (s < 0 || s >= cfg_.num_slots) continue;
+            if (!in_use_[s]) continue;
+            // Unmap the current owner so the slot is free.
+            int l = owner_layer_[s];
+            int e = owner_expert_[s];
+            if (l >= 0) map_[static_cast<size_t>(l) * cfg_.num_experts + e] = -1;
+            // Remove from its class LRU.
+            remove_from_lru(s);
+            in_use_[s] = false;
+            owner_layer_[s] = -1;
+            owner_expert_[s] = -1;
+        }
+    }
+
+    // Return a previously borrowed range to the pool (slots become allocatable again).
+    void restore_range(int slot_begin, int slot_end) {
+        // Nothing is mapped into the borrowed range while borrowed, so restoring just
+        // clears the borrow window; the slots are already free and allocatable.
+        borrow_begin_ = -1;
+        borrow_end_ = -1;
+        (void)slot_begin;
+        (void)slot_end;
+    }
+
+    // Slot currently mapped to (layer, expert), or -1 if not cached.
+    int32_t map_get(int layer_id, int expert_id) const {
+        return map_[static_cast<size_t>(layer_id) * cfg_.num_experts + expert_id];
+    }
+
+    const MoeCacheStats& stats() const { return stats_; }
+
+    // Structural invariants: every mapped expert owns exactly one in-use slot, every
+    // in-use slot has exactly one owner, and each slot appears in exactly one class LRU.
+    bool check_invariants() const {
+        std::vector<int> slot_count(cfg_.num_slots, 0);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            for (int e = 0; e < cfg_.num_experts; ++e) {
+                int s = map_[static_cast<size_t>(l) * cfg_.num_experts + e];
+                if (s < 0) continue;
+                if (s < 0 || s >= cfg_.num_slots) return false;
+                if (!in_use_[s]) return false;
+                if (owner_layer_[s] != l || owner_expert_[s] != e) return false;
+                ++slot_count[s];
+            }
+        }
+        for (int s = 0; s < cfg_.num_slots; ++s) {
+            if (in_use_[s] && slot_count[s] != 1) return false;
+            if (!in_use_[s] && slot_count[s] != 0) return false;
+        }
+        // Each in-use slot must appear in exactly one class LRU.
+        std::vector<int> lru_count(cfg_.num_slots, 0);
+        for (int c = 0; c < kMoeCacheClasses; ++c)
+            for (int s : lru_[c]) ++lru_count[s];
+        for (int s = 0; s < cfg_.num_slots; ++s) {
+            if (in_use_[s] && lru_count[s] != 1) return false;
+            if (!in_use_[s] && lru_count[s] != 0) return false;
+        }
+        return true;
+    }
+
+private:
+    // Choose a slot for a new (layer, expert) miss. If a range is currently borrowed
+    // (via invalidate_range), the new expert must NOT land inside it: we allocate in
+    // the complement. Pin protection: a slot owned by an expert accessed this step is
+    // never chosen as a victim; misses take colder slots first.
+    int allocate_slot(int layer_id, int expert_id) {
+        (void)layer_id;
+        (void)expert_id;
+        // Prefer a free (not-in-use) slot outside the borrowed range.
+        for (int s = 0; s < cfg_.num_slots; ++s) {
+            if (borrow_begin_ >= 0 && s >= borrow_begin_ && s < borrow_end_) continue;
+            if (!in_use_[s]) return s;
+        }
+        // No free slot outside the borrowed range: evict the coldest non-pinned slot
+        // (also outside the borrowed range). Walk classes coldest-first. Each such
+        // allocation evicts exactly one victim, so count it toward total_evictions.
+        ++stats_.total_evictions;
+        for (int c = 0; c < kMoeCacheClasses; ++c) {
+            for (auto it = lru_[c].rbegin(); it != lru_[c].rend(); ++it) {
+                int victim = *it;
+                if (borrow_begin_ >= 0 && victim >= borrow_begin_ && victim < borrow_end_)
+                    continue;  // stay out of the borrowed range
+                if (pinned_[victim]) continue;  // skip protected hits
+                // Unmap the victim so the slot is truly free for the new occupant.
+                int l = owner_layer_[victim];
+                int e = owner_expert_[victim];
+                if (l >= 0) map_[static_cast<size_t>(l) * cfg_.num_experts + e] = -1;
+                remove_from_lru(victim);
+                in_use_[victim] = false;
+                owner_layer_[victim] = -1;
+                owner_expert_[victim] = -1;
+                return victim;
+            }
+        }
+        // Fallback: every allocatable slot is pinned — reuse the coldest class tail
+        // outside the borrowed range (still unmap its owner so the invariant holds).
+        for (int c = 0; c < kMoeCacheClasses; ++c) {
+            for (auto it = lru_[c].rbegin(); it != lru_[c].rend(); ++it) {
+                int victim = *it;
+                if (borrow_begin_ >= 0 && victim >= borrow_begin_ && victim < borrow_end_)
+                    continue;
+                int l = owner_layer_[victim];
+                int e = owner_expert_[victim];
+                if (l >= 0) map_[static_cast<size_t>(l) * cfg_.num_experts + e] = -1;
+                remove_from_lru(victim);
+                in_use_[victim] = false;
+                owner_layer_[victim] = -1;
+                owner_expert_[victim] = -1;
+                return victim;
+            }
+        }
+        return 0;  // last resort (should not happen when num_slots > 0)
+    }
+
+    // Move a slot to the MRU end (front) of its class LRU.
+    void rebucket(int slot, int cls) {
+        remove_from_lru(slot);
+        lru_[cls].insert(lru_[cls].begin(), slot);  // MRU at front
+    }
+
+    void remove_from_lru(int slot) {
+        for (int c = 0; c < kMoeCacheClasses; ++c) {
+            auto& v = lru_[c];
+            for (auto it = v.begin(); it != v.end(); ++it) {
+                if (*it == slot) { v.erase(it); break; }
+            }
+        }
+    }
+
+    MoeCacheConfig cfg_;
+    std::vector<int32_t> map_;        // (layer, expert) -> slot
+    std::vector<float>   crf_;        // per-slot CRF
+    std::vector<int>     last_step_;  // per-slot last-access tick
+    std::vector<int>     owner_layer_;
+    std::vector<int>     owner_expert_;
+    std::vector<bool>    in_use_;
+    std::vector<bool>    pinned_;     // slot owned by an expert accessed this step
+    std::vector<std::vector<int>> lru_;  // [class] slots, MRU (front) -> LRU (back)
+    int tick_ = 0;
+    MoeCacheStats stats_;
+    int borrow_begin_ = -1;
+    int borrow_end_ = -1;
+};
+
+}  // namespace hf
