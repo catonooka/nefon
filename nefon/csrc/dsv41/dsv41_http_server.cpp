@@ -623,9 +623,15 @@ struct Dsv41HttpServer::BatchJob {
     bool done = false;
     Dsv41GenResult res;
     std::string error;
+    enum class Phase { Queued, PrefillChunking, Decoding };
+    Phase phase = Phase::Queued;
     int slot = -1;
     int32_t cur_tok = -1;
     uint64_t rng = 0;
+    int pf_done = 0;
+    int pf_orig_hit = 0;
+    bool pf_had_l20_only = false;
+    std::chrono::steady_clock::time_point pf_start{};
     WorkspaceSymbolMatcher suffix;
     DsmlDraftTracker dsml_tracker;
     const DsmlTrieDrafter* dsml_trie = nullptr;
@@ -701,10 +707,52 @@ void Dsv41HttpServer::batch_loop() {
     const int32_t think_end_tok = tok_.think_end_id();
     const int vocab = engine_.config().vocab_size;
     const int max_seq = engine_.options().max_seq_len;
+    constexpr int kConeBase = 128 + 18 * 127; // 2414 (exact L21..L39 causal cone)
+    const int full_pf_chunk = std::max(kConeBase, engine_.options().prefill_chunk);
+
+    int coalesce_us = 2500;
+    if (const char* ce = std::getenv("NEFON_DSV41_COALESCE_US"); ce && ce[0] != '\0') {
+        coalesce_us = std::clamp(std::atoi(ce), 0, 50000);
+    }
+    int coalesce_long_us = 30000;
+    if (const char* cle = std::getenv("NEFON_DSV41_COALESCE_LONG_US"); cle && cle[0] != '\0') {
+        coalesce_long_us = std::clamp(std::atoi(cle), 0, 100000);
+    }
+    int interleave_chunk = 4096;
+    if (const char* ie = std::getenv("NEFON_DSV41_CHUNK_INTERLEAVE"); ie && ie[0] != '\0') {
+        interleave_chunk = std::clamp(std::atoi(ie), 256, full_pf_chunk);
+    }
+    int decode_burst_steps = 28;
+    if (const char* db = std::getenv("NEFON_DSV41_DECODE_BURST"); db && db[0] != '\0') {
+        decode_burst_steps = std::clamp(std::atoi(db), 1, 64);
+    }
+    int dec_steps_since_pf = 0;
     const char* se_env = std::getenv("NEFON_DSV41_SUFFIX_DRAFT");
     const bool allow_suffix = !(se_env && se_env[0] == '0');
+
     std::vector<std::shared_ptr<BatchJob>> active(static_cast<size_t>(max_b));
     int active_cnt = 0;
+
+    auto count_phases = [&](int& n_dec, int& n_pf) {
+        n_dec = 0; n_pf = 0;
+        for (int s = 0; s < max_b; ++s) {
+            if (!active[s]) continue;
+            if (active[s]->phase == BatchJob::Phase::Decoding) ++n_dec;
+            else if (active[s]->phase == BatchJob::Phase::PrefillChunking) ++n_pf;
+        }
+    };
+
+    auto finish_slot = [&](int s, const std::string& reason, const std::string& err = "", bool save_pc = true) {
+        auto job = active[s];
+        if (!job) return;
+        if (save_pc && err.empty() && !job->res.aborted && job->phase == BatchJob::Phase::Decoding) {
+            try { engine_.save_slot_prefix_cache(s); } catch (...) {}
+        }
+        job->finish(reason, err);
+        active[s].reset();
+        --active_cnt;
+        active_batch_.store(active_cnt, std::memory_order_relaxed);
+    };
 
     auto observe_job_dsml = [&](BatchJob& job, int32_t tk) {
         const std::string pc = tok_.decode_token(tk);
@@ -739,7 +787,6 @@ void Dsv41HttpServer::batch_loop() {
         job.think_tok_count = 0;
         const bool want_sfx = job.params.use_dspark && engine_.dspark_enabled() && allow_suffix;
         job.suffix.init(job.prompt_ids, want_sfx);
-        // Replay any tokens already generated before entering batched spec decode
         for (size_t i = 0; i < job.res.gen_ids.size(); ++i) {
             const int32_t tk = job.res.gen_ids[i];
             if (job.use_think_budget && !job.think_closed) {
@@ -751,16 +798,44 @@ void Dsv41HttpServer::batch_loop() {
         }
     };
 
-    auto finish_slot = [&](int s, const std::string& reason, const std::string& err = "", bool save_pc = true) {
-        auto job = active[s];
+    auto classify_lane = [&](const BatchJob& job, size_t uncached) -> int {
+        if (job.params.priority_lane == 0) return 0;
+        if (job.prompt_ids.size() <= 1024 && job.params.max_tokens <= 64 && !job.params.is_compact) return 0;
+        if (job.params.is_compact || uncached > 3072) return 2;
+        return 1;
+    };
+
+    auto transition_to_decoding = [&](int s, const std::vector<float>& logits, bool used_photon) {
+        auto& job = active[s];
         if (!job) return;
-        if (save_pc && err.empty() && !job->res.aborted) {
-            try { engine_.save_slot_prefix_cache(s); } catch (...) {}
+        job->res.prefill_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - job->pf_start).count();
+        job->res.prompt_tokens = static_cast<int>(job->prompt_ids.size());
+        job->res.cached_prompt_tokens = job->pf_orig_hit;
+        job->res.used_photon = used_photon;
+        job->rng = 0x9E3779B97F4A7C15ULL;
+        if (job->params.temperature > 1e-6f) {
+            job->rng ^= static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())
+                      * 0xBF58476D1CE4E5B9ULL + static_cast<uint64_t>(job->prompt_ids.size()) + static_cast<uint64_t>(s) * 1315423911ULL;
         }
-        job->finish(reason, err);
-        active[s].reset();
-        --active_cnt;
-        active_batch_.store(active_cnt, std::memory_order_relaxed);
+        const int32_t tok0 = Dsv41Engine::sample_logits(
+            logits.data(), vocab, job->params.temperature, job->params.top_p, job->params.top_k, job->rng);
+        job->res.gen_ids.push_back(tok0);
+        if (job->params.on_token && !job->params.on_token(tok0)) {
+            const bool clean = job->params.clean_stop && job->params.clean_stop->load(std::memory_order_acquire);
+            if (!clean) job->res.aborted = true;
+            finish_slot(s, clean ? "stop" : "abort", "", clean);
+            return;
+        }
+        if (job->is_stop(tok0, eos_id)) { finish_slot(s, "stop"); return; }
+        if (static_cast<int>(job->res.gen_ids.size()) >= job->params.max_tokens) {
+            finish_slot(s, "length");
+            return;
+        }
+        job->cur_tok = tok0;
+        job->phase = BatchJob::Phase::Decoding;
+        job->decode_start = std::chrono::steady_clock::now();
+        init_job_spec(*job);
     };
 
     while (true) {
@@ -787,13 +862,40 @@ void Dsv41HttpServer::batch_loop() {
                 break;
             }
 
-            // Fast solo path: 0 active, exactly 1 pending, no exclusive waiter -> run full native generate() (DSpark + Suffix-Draft!)
+            // Adaptive burst coalescing window when idle: short prompts wait 2.5ms, >=4K forked contexts wait 30ms
+            // to absorb concurrent JSON-parse & BPE tokenization jitter across parallel Promise.all(fork/spawn) bursts!
+            if (active_cnt == 0 && !pending_.empty() && exclusive_waiters_ == 0 && !batch_stop_ && coalesce_us > 0) {
+                const size_t p0_len = pending_.front()->prompt_ids.size();
+                const int wait_us = (p0_len >= 4096) ? coalesce_long_us : ((p0_len >= 512) ? std::max(coalesce_us, 15000) : coalesce_us);
+                if (wait_us > 0) {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait_us);
+                    while (!batch_stop_ && exclusive_waiters_ == 0 && pending_.size() < static_cast<size_t>(max_b)) {
+                        const size_t prev_sz = pending_.size();
+                        if (std::chrono::steady_clock::now() >= deadline) break;
+                        const auto step_wait = (prev_sz == 1)
+                            ? std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now())
+                            : std::chrono::microseconds(std::min(wait_us, 6000));
+                        if (step_wait.count() <= 0) break;
+                        const bool grew = batch_cv_.wait_for(lk, step_wait, [&] {
+                            return batch_stop_ || exclusive_waiters_ > 0 || pending_.size() > prev_sz;
+                        });
+                        if (!grew) break;
+                    }
+                }
+            }
+
+            // Fast solo path: 0 active, still 1 pending after coalesce window, and uncached <= 8192 -> native generate()
             if (active_cnt == 0 && pending_.size() == 1 && exclusive_waiters_ == 0 && !batch_stop_) {
-                solo_job = std::move(pending_.front());
-                pending_.pop_front();
-                yield_flag_.store(false, std::memory_order_release);
-                busy_.store(true, std::memory_order_relaxed);
-                active_batch_.store(1, std::memory_order_relaxed);
+                const auto& cand = pending_.front();
+                const size_t pfx = engine_.prefix_match_len(cand->prompt_ids);
+                const size_t uncached = (cand->prompt_ids.size() > pfx) ? (cand->prompt_ids.size() - pfx) : 0;
+                if (uncached <= static_cast<size_t>(full_pf_chunk)) {
+                    solo_job = std::move(pending_.front());
+                    pending_.pop_front();
+                    yield_flag_.store(false, std::memory_order_release);
+                    busy_.store(true, std::memory_order_relaxed);
+                    active_batch_.store(1, std::memory_order_relaxed);
+                }
             }
         }
 
@@ -810,6 +912,7 @@ void Dsv41HttpServer::batch_loop() {
                 if (solo_job->res.finish_reason == "yield" && !solo_job->res.gen_ids.empty() && !batch_stop_) {
                     solo_job->slot = 0;
                     solo_job->cur_tok = solo_job->res.gen_ids.back();
+                    solo_job->phase = BatchJob::Phase::Decoding;
                     solo_job->decode_start = std::chrono::steady_clock::now();
                     solo_job->rng = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(
                         std::chrono::steady_clock::now().time_since_epoch().count());
@@ -830,85 +933,311 @@ void Dsv41HttpServer::batch_loop() {
             continue;
         }
 
-        // Admit pending jobs into free slots using prefix-locality + anti-starvation scheduling
+        // =====================================================================
+        // Stage A: Admit pending requests into free KV slots (3-Lane Priority)
+        // =====================================================================
+        std::vector<int> newly_admitted;
         while (!batch_stop_) {
             int free_s = -1;
             for (int s = 0; s < max_b; ++s) { if (!active[s]) { free_s = s; break; } }
             if (free_s < 0) break;
+
             std::shared_ptr<BatchJob> next_job;
             {
                 std::lock_guard<std::mutex> lk(batch_mtx_);
                 if (exclusive_waiters_ > 0 || pending_.empty()) break;
                 const auto now = std::chrono::steady_clock::now();
                 size_t best_i = 0;
-                double best_score = -1.0;
+                int best_lane = 99;
+                double best_score = -1e18;
                 for (size_t i = 0; i < pending_.size(); ++i) {
-                    const double age_ms = std::chrono::duration<double, std::milli>(now - pending_[i]->enqueued_at).count();
-                    const double pfx = static_cast<double>(engine_.prefix_match_len(pending_[i]->prompt_ids));
-                    const double sc = pfx + age_ms * 0.5;
-                    if (sc > best_score) { best_score = sc; best_i = i; }
+                    const auto& pj = *pending_[i];
+                    const double age_ms = std::chrono::duration<double, std::milli>(now - pj.enqueued_at).count();
+                    const size_t pfx = engine_.prefix_match_len(pj.prompt_ids);
+                    const size_t uncached = (pj.prompt_ids.size() > pfx) ? (pj.prompt_ids.size() - pfx) : 0;
+                    const int lane = classify_lane(pj, uncached);
+                    // Anti-starvation: promote Lane 2 after 15s wait
+                    const int eff_lane = (lane == 2 && age_ms > 15000.0) ? 1 : lane;
+                    const double sc = static_cast<double>(pfx) - static_cast<double>(uncached) * 0.25 + age_ms * 1.0;
+                    if (eff_lane < best_lane || (eff_lane == best_lane && sc > best_score)) {
+                        best_lane = eff_lane;
+                        best_score = sc;
+                        best_i = i;
+                    }
                 }
                 next_job = std::move(pending_[best_i]);
                 pending_.erase(pending_.begin() + static_cast<ptrdiff_t>(best_i));
                 busy_.store(true, std::memory_order_relaxed);
             }
-            try {
-                const auto tp0 = std::chrono::steady_clock::now();
-                std::vector<float> logits;
-                int cached = 0; bool used_photon = false;
-                {
-                    struct OvClear { Dsv41Engine& e; ~OvClear() { e.clear_embed_overrides(); } } ov_clr{engine_};
-                    if (!next_job->ov_pos.empty()) {
+
+            next_job->slot = free_s;
+            next_job->pf_start = std::chrono::steady_clock::now();
+
+            // Multimodal jobs use prefill_for_batch_slot directly (handles embed overrides + image spans)
+            if (!next_job->ov_pos.empty()) {
+                try {
+                    std::vector<float> logits;
+                    int cached = 0; bool used_photon = false;
+                    {
+                        struct OvClear { Dsv41Engine& e; ~OvClear() { e.clear_embed_overrides(); } } ov_clr{engine_};
                         engine_.set_embed_overrides(std::move(next_job->ov_pos), std::move(next_job->ov_rows));
+                        engine_.prefill_for_batch_slot(free_s, next_job->prompt_ids, next_job->params.harness_prefix_tokens,
+                                                       logits, cached, used_photon);
                     }
-                    engine_.prefill_for_batch_slot(free_s, next_job->prompt_ids, next_job->params.harness_prefix_tokens,
-                                                   logits, cached, used_photon);
+                    next_job->pf_orig_hit = cached;
+                    next_job->pf_done = static_cast<int>(next_job->prompt_ids.size());
+                    active[free_s] = std::move(next_job);
+                    ++active_cnt;
+                    active_batch_.store(active_cnt, std::memory_order_relaxed);
+                    transition_to_decoding(free_s, logits, used_photon);
+                } catch (const std::exception& ex) {
+                    next_job->finish("error", ex.what());
+                } catch (...) {
+                    next_job->finish("error", "Unknown multimodal prefill error");
                 }
-                next_job->res.prefill_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - tp0).count();
-                next_job->res.prompt_tokens = static_cast<int>(next_job->prompt_ids.size());
-                next_job->res.cached_prompt_tokens = cached;
-                next_job->res.used_photon = used_photon;
-                next_job->rng = 0x9E3779B97F4A7C15ULL;
-                if (next_job->params.temperature > 1e-6f) {
-                    next_job->rng ^= static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())
-                                   * 0xBF58476D1CE4E5B9ULL + static_cast<uint64_t>(next_job->prompt_ids.size());
-                }
-                const int32_t tok0 = Dsv41Engine::sample_logits(
-                    logits.data(), vocab, next_job->params.temperature,
-                    next_job->params.top_p, next_job->params.top_k, next_job->rng);
-                next_job->res.gen_ids.push_back(tok0);
-                if (next_job->params.on_token && !next_job->params.on_token(tok0)) {
-                    const bool clean = next_job->params.clean_stop && next_job->params.clean_stop->load(std::memory_order_acquire);
-                    if (!clean) next_job->res.aborted = true;
-                    next_job->finish(clean ? "stop" : "abort");
-                    continue;
-                }
-                if (next_job->is_stop(tok0, eos_id)) { next_job->finish("stop"); continue; }
-                if (static_cast<int>(next_job->res.gen_ids.size()) >= next_job->params.max_tokens) {
-                    next_job->finish("length"); continue;
-                }
-                next_job->slot = free_s;
-                next_job->cur_tok = tok0;
-                next_job->decode_start = std::chrono::steady_clock::now();
-                init_job_spec(*next_job);
+                continue;
+            }
+
+            // Text job: restore prefix (instant <0.05ms zero-copy COW fork or Radix/Host hit!)
+            try {
+                std::vector<float> exact_logits;
+                const int p_hit = engine_.prepare_slot_prefix_tp4(free_s, next_job->prompt_ids, &exact_logits, -1);
+                next_job->pf_orig_hit = p_hit;
+                next_job->pf_done = p_hit;
+                next_job->phase = BatchJob::Phase::PrefillChunking;
                 active[free_s] = std::move(next_job);
                 ++active_cnt;
                 active_batch_.store(active_cnt, std::memory_order_relaxed);
+
+                if (p_hit == static_cast<int>(active[free_s]->prompt_ids.size()) && !exact_logits.empty()) {
+                    // 100% cache hit -> straight to Decoding!
+                    transition_to_decoding(free_s, exact_logits, false);
+                } else {
+                    newly_admitted.push_back(free_s);
+                }
             } catch (const std::exception& ex) {
-                next_job->finish("error", ex.what());
+                if (active[free_s]) finish_slot(free_s, "error", ex.what(), false);
+                else next_job->finish("error", ex.what());
             } catch (...) {
-                next_job->finish("error", "Unknown prefill error");
+                if (active[free_s]) finish_slot(free_s, "error", "Unknown prefix restore error", false);
+                else next_job->finish("error", "Unknown prefix restore error");
+            }
+        }
+
+        // =====================================================================
+        // Stage B: Singleflight Shared Cold-Prefix Lock (for newly admitted bursts!)
+        // If >=2 newly admitted slots share >=512 uncached prefix tokens, prefill ONCE & COW-fork!
+        // =====================================================================
+        if (newly_admitted.size() >= 2) {
+            int leader_s = -1;
+            int best_lcp = 0;
+            std::vector<int> followers;
+            for (size_t i = 0; i < newly_admitted.size(); ++i) {
+                const int s0 = newly_admitted[i];
+                if (!active[s0] || active[s0]->phase != BatchJob::Phase::PrefillChunking) continue;
+                const auto& t0 = active[s0]->prompt_ids;
+                const int p0 = active[s0]->pf_done;
+                std::vector<int> grp;
+                int min_lcp = static_cast<int>(t0.size()) - 1; // keep >= 1 suffix token for clean logits
+                for (size_t j = i + 1; j < newly_admitted.size(); ++j) {
+                    const int s1 = newly_admitted[j];
+                    if (!active[s1] || active[s1]->phase != BatchJob::Phase::PrefillChunking) continue;
+                    if (active[s1]->pf_done != p0) continue;
+                    const auto& t1 = active[s1]->prompt_ids;
+                    const int nlim = std::min(static_cast<int>(t0.size()), static_cast<int>(t1.size())) - 1;
+                    int lcp = p0;
+                    while (lcp < nlim && t0[lcp] == t1[lcp]) ++lcp;
+                    if (lcp - p0 >= 512) {
+                        grp.push_back(s1);
+                        min_lcp = std::min(min_lcp, lcp);
+                    }
+                }
+                if (!grp.empty() && (min_lcp - p0) > best_lcp) {
+                    best_lcp = min_lcp - p0;
+                    leader_s = s0;
+                    followers = std::move(grp);
+                }
+            }
+            if (leader_s >= 0 && best_lcp >= 512) {
+                auto& ljob = *active[leader_s];
+                const int target_pos = ljob.pf_done + best_lcp;
+                try {
+                    // Prefill shared cold prefix ONCE on leader_s (chunked L0..L20 + final L0..L39 so rings are valid!)
+                    while (ljob.pf_done < target_pos) {
+                        const int rem = target_pos - ljob.pf_done;
+                        const bool is_last = (rem <= full_pf_chunk);
+                        int take = rem;
+                        bool run_l21 = true;
+                        if (!is_last) {
+                            take = std::min(full_pf_chunk, std::max(1, rem - kConeBase));
+                            run_l21 = false;
+                        }
+                        Dsv41Engine::MultiPrefillReq rq;
+                        rq.slot = leader_s;
+                        rq.tokens = ljob.prompt_ids.data() + ljob.pf_done;
+                        rq.len = take;
+                        rq.run_l21_39 = run_l21;
+                        engine_.prefill_multi_tp4(&rq, 1);
+                        ljob.pf_done += take;
+                    }
+                    std::vector<float> empty_lg;
+                    engine_.finalize_slot_prefill_tp4(leader_s, target_pos, ljob.pf_orig_hit, empty_lg, true, false);
+                    // Zero-copy COW fork for every sibling sharing that prefix!
+                    for (int fs : followers) {
+                        if (!active[fs] || active[fs]->phase != BatchJob::Phase::PrefillChunking) continue;
+                        const int new_hit = engine_.prepare_slot_prefix_tp4(fs, active[fs]->prompt_ids, nullptr, target_pos);
+                        if (new_hit > active[fs]->pf_done) {
+                            active[fs]->pf_done = new_hit;
+                            active[fs]->pf_orig_hit = std::max(active[fs]->pf_orig_hit, new_hit);
+                        }
+                    }
+                } catch (const std::exception& ex) {
+                    finish_slot(leader_s, "error", ex.what(), false);
+                } catch (...) {
+                    finish_slot(leader_s, "error", "Unknown singleflight prefix error", false);
+                }
             }
         }
 
         if (active_cnt == 0) continue;
 
+        int n_dec = 0, n_pf = 0;
+        count_phases(n_dec, n_pf);
+
+        // =====================================================================
+        // Stage C: Super-Batch / Chunked Prefill Tick (3-Lane Priority + Interleave!)
+        // =====================================================================
+        if (n_pf > 0) {
+            // Collect all PrefillChunking slots ordered by lane (Lane 0 -> Lane 1 -> Lane 2)
+            struct PfCand { int slot; int lane; int rem; };
+            std::vector<PfCand> cands;
+            for (int s = 0; s < max_b; ++s) {
+                if (!active[s] || active[s]->phase != BatchJob::Phase::PrefillChunking) continue;
+                const int rem = static_cast<int>(active[s]->prompt_ids.size()) - active[s]->pf_done;
+                const int lane = classify_lane(*active[s], static_cast<size_t>(std::max(0, rem)));
+                cands.push_back({s, lane, rem});
+            }
+            std::stable_sort(cands.begin(), cands.end(), [](const PfCand& a, const PfCand& b) {
+                if (a.lane != b.lane) return a.lane < b.lane;
+                return a.rem < b.rem;
+            });
+
+            // If decoders are active and only heavy Lane 2 / large chunks wait, let decoders run a burst
+            // of decode_burst_steps between 4K chunks so ITL P99 stays low and decode stays ~25-40 tok/s!
+            const bool urgent_pf = !cands.empty() && (cands[0].lane <= 1 || cands[0].rem <= 256);
+            const bool run_pf_now = (n_dec == 0) || urgent_pf || (dec_steps_since_pf >= decode_burst_steps);
+
+            // When n_dec == 0 and >= 2 medium spawns (rem <= kConeBase) are queued, cap tick to ~4500
+            // so first spawns get 2x faster TTFT AND incoming Lane 0 session-title preempts 2x faster!
+            int tick_budget = (n_dec > 0) ? interleave_chunk : full_pf_chunk;
+            if (n_dec == 0 && cands.size() >= 2 && cands[0].lane == 1 && cands[0].rem <= kConeBase && cands[0].rem >= 512) {
+                tick_budget = std::min(tick_budget, 4500);
+            }
+
+            // Choose requests to pack into ONE prefill_multi_tp4 super-batch
+            Dsv41Engine::MultiPrefillReq reqs[Dsv41Engine::kMaxBatchSlots];
+            std::vector<float> req_logits[Dsv41Engine::kMaxBatchSlots];
+            int req_slots[Dsv41Engine::kMaxBatchSlots] = {};
+            int K_pf = 0;
+            int M_used = 0;
+            bool tick_has_l21 = false;
+
+            // If top-priority candidate is Lane 0 or small interactive Lane 1 (rem <= full_pf_chunk),
+            // prefer finishing it immediately (and super-batching same-lane siblings!).
+            const int top_lane = cands[0].lane;
+            for (const auto& c : cands) {
+                if (K_pf >= Dsv41Engine::kMaxBatchSlots) break;
+                // Don't mix heavy Lane 2 into an urgent Lane 0 micro-tick
+                if (top_lane == 0 && c.lane > 0) break;
+
+                auto& job = *active[c.slot];
+                const int rem = c.rem;
+                if (rem <= 0) continue;
+
+                // Determine whether this slot can finish in one run_l21_39=true shot or needs an L0..L20 chunk
+                int take = 0;
+                bool run_l21 = false;
+
+                if (rem <= tick_budget && (M_used + rem <= full_pf_chunk)) {
+                    // Fits completely in this tick -> final L0..L39 shot!
+                    if (n_dec > 0 && M_used > 0 && M_used + rem > tick_budget) continue;
+                    take = rem;
+                    run_l21 = true;
+                } else if (rem > kConeBase) {
+                    // Long cold prefill -> safe L0..L20-only chunk keeping >= kConeBase (2414) for final exact cone!
+                    const int max_l20 = rem - kConeBase;
+                    const int avail = std::max(0, tick_budget - M_used);
+                    if (avail <= 0 && M_used > 0) break;
+                    // Share budget evenly among remaining L20-chunkable siblings in this tick
+                    int n_sib = 0;
+                    for (const auto& cc : cands) {
+                        if (cc.rem > kConeBase) ++n_sib;
+                    }
+                    const int share = (n_sib > 1) ? std::max(256, tick_budget / n_sib) : tick_budget;
+                    take = std::min(max_l20, std::max(1, std::min(avail, share)));
+                    run_l21 = false;
+                } else {
+                    // rem <= kConeBase (2414), > tick_budget (only happens when n_dec > 0 and rem in (1024..2414])
+                    if (M_used > 0) break; // run this single final cone chunk cleanly on its own tick!
+                    take = rem;
+                    run_l21 = true;
+                }
+
+                if (take <= 0) continue;
+                // Don't mix L0..L20-only with L21..L39 when n_dec > 0 (keep each interleave tick crisp!)
+                if (n_dec > 0 && K_pf > 0 && run_l21 != tick_has_l21) continue;
+
+                reqs[K_pf].slot = c.slot;
+                reqs[K_pf].tokens = job.prompt_ids.data() + job.pf_done;
+                reqs[K_pf].len = take;
+                reqs[K_pf].run_l21_39 = run_l21;
+                reqs[K_pf].out_last_logits = run_l21 ? &req_logits[K_pf] : nullptr;
+                reqs[K_pf].embed_overrides = nullptr;
+                req_slots[K_pf] = c.slot;
+                if (run_l21) tick_has_l21 = true;
+                M_used += take;
+                ++K_pf;
+
+                if (M_used >= tick_budget) break;
+            }
+
+            if (run_pf_now && K_pf > 0) {
+                dec_steps_since_pf = 0;
+                try {
+                    engine_.prefill_multi_tp4(reqs, K_pf);
+                    for (int i = 0; i < K_pf; ++i) {
+                        const int sl = req_slots[i];
+                        if (!active[sl]) continue;
+                        active[sl]->pf_done += reqs[i].len;
+                        if (!reqs[i].run_l21_39) {
+                            active[sl]->pf_had_l20_only = true;
+                        } else {
+                            // Prefill complete -> publish Radix + snapshot & transition to Decoding!
+                            const bool pin_r = (active[sl]->params.harness_prefix_tokens >= 256 &&
+                                                active[sl]->pf_done <= active[sl]->params.harness_prefix_tokens + 64);
+                            engine_.finalize_slot_prefill_tp4(
+                                sl, static_cast<int>(active[sl]->prompt_ids.size()),
+                                active[sl]->pf_orig_hit, req_logits[i], true, pin_r);
+                            transition_to_decoding(sl, req_logits[i], false);
+                        }
+                    }
+                } catch (const std::exception& ex) {
+                    for (int i = 0; i < K_pf; ++i) finish_slot(req_slots[i], "error", ex.what(), false);
+                } catch (...) {
+                    for (int i = 0; i < K_pf; ++i) finish_slot(req_slots[i], "error", "Unknown multi-prefill error", false);
+                }
+            }
+        }
+
+        // =====================================================================
+        // Stage D: Ragged Batched Speculative Decode Tick (ALL Decoding slots!)
+        // =====================================================================
         int step_slots[Dsv41Engine::kMaxBatchSlots] = {};
         int B = 0;
         for (int s = 0; s < max_b; ++s) {
             if (!active[s]) continue;
             if (batch_stop_) { active[s]->res.aborted = true; finish_slot(s, "abort", "", false); continue; }
+            if (active[s]->phase != BatchJob::Phase::Decoding) continue;
             step_slots[B++] = s;
         }
         if (B == 0) continue;
@@ -917,12 +1246,12 @@ void Dsv41HttpServer::batch_loop() {
         Dsv41Engine::RaggedSpecSlotIn spec_in[Dsv41Engine::kMaxBatchSlots];
         Dsv41Engine::RaggedSpecSlotOut spec_out[Dsv41Engine::kMaxBatchSlots];
         bool used_suffix_b[Dsv41Engine::kMaxBatchSlots] = {};
+        bool used_dsml_b[Dsv41Engine::kMaxBatchSlots] = {};
         int ds_indices[Dsv41Engine::kMaxBatchSlots] = {};
         int ds_slots[Dsv41Engine::kMaxBatchSlots] = {};
         int32_t ds_prev[Dsv41Engine::kMaxBatchSlots] = {};
         int n_ds = 0;
 
-        // Per-slot draft cap so total packed rows M_tot = sum(1 + K_b) <= 32
         const int base_k_cap = std::min(7, std::max(0, (32 / B) - 1));
         int budget_rem = 32 - B;
 
@@ -945,7 +1274,6 @@ void Dsv41HttpServer::batch_loop() {
             const int max_k_b = std::min({base_k_cap, budget_rem, std::max(0, rem_toks - 1), std::max(0, room_seq - 1)});
             if (!eng_dspark || !job->params.use_dspark || max_k_b <= 0) continue;
 
-            // Priority 1: DsmlTrieDrafter (CPU, <1 us, deterministic schema tags)
             bool drafted = false;
             if (job->dsml_trie) {
                 const int dt_k = job->dsml_trie->draft(job->suffix.hist, job->cur_tok, job->dsml_tracker,
@@ -955,13 +1283,13 @@ void Dsv41HttpServer::batch_loop() {
                         in.drafts.resize(max_k_b);
                         in.confs.resize(max_k_b);
                     }
+                    used_dsml_b[b] = true;
                     drafted = true;
                 } else {
                     in.drafts.clear();
                     in.confs.clear();
                 }
             }
-            // Priority 2: 131K WorkspaceSymbolMatcher (CPU, <20 us)
             if (!drafted) {
                 const int sfx_ml = job->suffix.draft(job->cur_tok, eos_id, rem_toks, in.drafts, in.confs,
                                                      job->dsml_tracker.in_param_value);
@@ -980,7 +1308,6 @@ void Dsv41HttpServer::batch_loop() {
             if (drafted) {
                 budget_rem -= static_cast<int>(in.drafts.size());
             } else {
-                // Priority 3: Queue for batched neural DSpark drafting
                 ds_indices[n_ds] = b;
                 ds_slots[n_ds] = s;
                 ds_prev[n_ds] = job->cur_tok;
@@ -988,7 +1315,6 @@ void Dsv41HttpServer::batch_loop() {
             }
         }
 
-        // Run batched neural DSpark across all remaining slots in chunks of <= 8
         try {
             for (int off = 0; off < n_ds; off += 8) {
                 const int nb = std::min(8, n_ds - off);
@@ -1020,6 +1346,7 @@ void Dsv41HttpServer::batch_loop() {
             continue;
         }
         const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        ++dec_steps_since_pf;
 
         for (int b = 0; b < B; ++b) {
             const int s = step_slots[b];
@@ -1027,22 +1354,26 @@ void Dsv41HttpServer::batch_loop() {
             job->res.decode_ms += step_ms;
             ++job->res.decode_steps;
             const int K_b = static_cast<int>(spec_in[b].drafts.size());
-            job->res.spec_drafted += K_b;
-            job->res.spec_accepted += spec_out[b].accepted;
+            if (K_b > 0) {
+                ++job->res.spec_steps;
+                job->res.spec_drafted += K_b;
+                job->res.spec_accepted += spec_out[b].accepted;
+                if (used_dsml_b[b]) {
+                    ++job->res.dsml_trie_steps;
+                    job->res.dsml_trie_accepted += spec_out[b].accepted;
+                }
+            }
 
             if (used_suffix_b[b]) {
                 job->suffix.last_hit = (spec_out[b].accepted > 0) ? (spec_out[b].accepted + 1) : 0;
             } else {
                 job->suffix.last_hit = 0;
             }
-            // Push previous cur_tok into suffix matcher before emitting new tokens
             job->suffix.push(job->cur_tok);
 
-            bool finished = false;
             const int n_em = static_cast<int>(spec_out[b].emitted.size());
             for (int ei = 0; ei < n_em; ++ei) {
                 int32_t nxt = spec_out[b].emitted[ei];
-                // Soft think-budget check (only override on final emitted token so KV stays 100% consistent)
                 if (job->use_think_budget && !job->think_closed) {
                     if (nxt == think_end_tok) {
                         job->think_closed = true;
@@ -1067,23 +1398,16 @@ void Dsv41HttpServer::batch_loop() {
                     const bool clean = job->params.clean_stop && job->params.clean_stop->load(std::memory_order_acquire);
                     if (!clean) job->res.aborted = true;
                     finish_slot(s, clean ? "stop" : "abort", "", clean);
-                    finished = true;
                     break;
                 }
-                if (job->is_stop(nxt, eos_id)) {
-                    finish_slot(s, "stop");
-                    finished = true;
-                    break;
-                }
+                if (job->is_stop(nxt, eos_id)) { finish_slot(s, "stop"); break; }
                 if (static_cast<int>(job->res.gen_ids.size()) >= job->params.max_tokens ||
                     engine_.slot_pos(s) >= max_seq - 8) {
                     finish_slot(s, "length");
-                    finished = true;
                     break;
                 }
                 job->cur_tok = nxt;
             }
-            (void)finished;
         }
     }
 }

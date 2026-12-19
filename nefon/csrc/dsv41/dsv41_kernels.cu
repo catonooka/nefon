@@ -87,17 +87,74 @@ bool Dsv41GpuExpertLru::set_ephemeral_enabled(bool enable) {
     ephemeral_enabled = enable;
     const int new_cap = enable ? total_capacity : base_capacity;
     capacity = new_cap;
+
+    // Preserve all valid resident base slots [0..base_capacity) so prefill<->decode toggles
+    // NEVER wipe the hot dynamic base cache! Only evict ephemeral slots >= base_capacity.
+    int max_kept = -1;
+    for (int s = 0; s < total_capacity; ++s) {
+        const uint32_t k = slot_key[s];
+        if (k == 0xFFFFFFFFu) continue;
+        if (s < base_capacity) {
+            max_kept = s;
+        } else {
+            const int l = static_cast<int>(k >> 16);
+            const int e = static_cast<int>(k & 0xFFFFu);
+            if (l >= 0 && l < kMaxLayers && e >= 0 && e < kMaxExperts) {
+                key_to_slot[l * kMaxExperts + e] = -1;
+            }
+            slot_key[s] = 0xFFFFFFFFu;
+            slot_freq[s] = 0;
+        }
+    }
+
     std::fill(prev.begin(), prev.end(), -1);
     std::fill(next.begin(), next.end(), -1);
-    std::fill(slot_key.begin(), slot_key.end(), 0xFFFFFFFFu);
-    std::fill(key_to_slot.begin(), key_to_slot.end(), int16_t(-1));
-    std::fill(slot_freq.begin(), slot_freq.end(), uint8_t(0));
-    count = 0;
     head = tail = -1;
     s_head = s_tail = s_cnt = 0;
     m_head = m_tail = m_cnt = 0;
     s_cap = use_s3fifo ? std::min(capacity - 4, std::max(capacity >= 64 ? 16 : 8, capacity / 6)) : 0;
     m_cap = use_s3fifo ? (capacity - s_cap) : 0;
+    // Maintain strict high-water invariant: every s in [0..count) is tracked in q_s/q_m (or head..tail),
+    // and every s in [count..capacity) is completely empty so count++ never collides with a resident slot!
+    count = max_kept + 1;
+
+    if (use_s3fifo) {
+        // First put empty holes [0..count) at front of q_s so they are reclaimed immediately on next miss
+        for (int s = 0; s < count; ++s) {
+            if (slot_key[s] != 0xFFFFFFFFu) continue;
+            if (s_cnt < s_cap) {
+                q_s[s_tail] = s; s_tail = (s_tail + 1) % capacity; ++s_cnt;
+            } else {
+                q_m[m_tail] = s; m_tail = (m_tail + 1) % capacity; ++m_cnt;
+            }
+        }
+        // Then place all valid base slots into protected q_m (overflow to q_s)
+        for (int s = 0; s < count; ++s) {
+            if (slot_key[s] == 0xFFFFFFFFu) continue;
+            if (m_cnt < m_cap) {
+                q_m[m_tail] = s; m_tail = (m_tail + 1) % capacity; ++m_cnt;
+                if (slot_freq[s] == 0) slot_freq[s] = 1;
+            } else {
+                q_s[s_tail] = s; s_tail = (s_tail + 1) % capacity; ++s_cnt;
+            }
+        }
+    } else {
+        // Valid slots near MRU head, empty holes near LRU tail so holes are evicted first
+        for (int s = 0; s < count; ++s) {
+            if (slot_key[s] != 0xFFFFFFFFu) continue;
+            prev[s] = -1; next[s] = head;
+            if (head >= 0) prev[head] = s;
+            head = s;
+            if (tail < 0) tail = s;
+        }
+        for (int s = 0; s < count; ++s) {
+            if (slot_key[s] == 0xFFFFFFFFu) continue;
+            prev[s] = -1; next[s] = head;
+            if (head >= 0) prev[head] = s;
+            head = s;
+            if (tail < 0) tail = s;
+        }
+    }
     return true;
 }
 

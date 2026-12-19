@@ -4732,7 +4732,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
 void Dsv41Engine::dspark_seed_slot_tp4(int slot, int p0, int n_rows, int tap_row_offset) {
     if (!opts_.enable_dspark || weights_.num_mtp_layers() < 3 || n_rows <= 0) return;
     const int n_clamped = std::min(n_rows, 128);
-    if (n_clamped > 8) ensure_ephemeral_tp4(false);
+    // 128 * 3 * 5120 * 2B = 3.75 MiB < 4 MiB keep_b on x_f16 -> safe with ephemeral LRU enabled!
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
     auto get_kv = [&](int sl, int r) -> Dsv41KvState& {
@@ -4850,7 +4850,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
     }
 
     flush_engram_prefetch();
-    if (M_tot > 8) ensure_ephemeral_tp4(false);
+    if (M_tot > 32) ensure_ephemeral_tp4(false);
 
     // 1. Append tokens to each slot's history & submit unified Engram batch across all M_tot tokens
     eg_row_ids_host_.resize(static_cast<size_t>(M_tot) * 2 * 24);
@@ -5093,8 +5093,13 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                                       M_cur, H, hc, gb.a_pre, gb.a_post, gb.a_comb, s,
                                       reinterpret_cast<float*>(ws_[r].exl3_scratch));
             launch_dsv41_hc_pre_rmsnorm(gb.h, gb.pre, lw.attn_norm, cfg.rms_norm_eps, M_cur, H, hc, gb.x_f32, gb.x_f16, s);
-            launch_exl3_linear(gb.x_f16, ws_[r].exl3_scratch, lw.wq_a, gb.qr, nullptr, M_cur, s);
-            launch_exl3_linear(gb.x_f16, ws_[r].exl3_scratch, lw.wkv,  gb.kv, nullptr, M_cur, s);
+            for (int m0 = 0; m0 < M_cur; m0 += T_attn) {
+                const int mb = std::min(T_attn, M_cur - m0);
+                launch_exl3_linear(gb.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wq_a,
+                                   gb.qr + static_cast<size_t>(m0) * cfg.q_lora_rank, nullptr, mb, s);
+                launch_exl3_linear(gb.x_f16 + static_cast<size_t>(m0) * H, ws_[r].exl3_scratch, lw.wkv,
+                                   gb.kv + static_cast<size_t>(m0) * cfg.head_dim, nullptr, mb, s);
+            }
             launch_dsv41_finish(gb.qr, lw.q_norm, cfg.rms_norm_eps, M_cur, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
                                 Dsv41QuantMode::NONE, gb.qr_f16, s);
 
@@ -5178,6 +5183,53 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 else if (active_kv_src >= 0 && ratio > 0 && cur_topk_cnt[k] == 0) cur_topk_cnt[k] = std::min(cfg.index_topk, cur_clen);
 
                 const int32_t* d_pt_k = (active_kv_src >= 0 && kv.comp[active_kv_src].paged) ? kv.comp[active_kv_src].d_page_table : nullptr;
+                const int causal_off = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].causal_offset : 0;
+                const half* d_qbmin  = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_bmin : nullptr;
+                const half* d_qbmax  = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_bmax : nullptr;
+                const half* d_qb2min = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_b256_min : nullptr;
+                const half* d_qb2max = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_b256_max : nullptr;
+                const bool shard_idx = lw.indexer.present && ratio > 0 && cur_topk_cnt[k] > 0 && (len >= 64) && (cur_clen > 512) &&
+                    !(std::getenv("NEFON_DSV41_NO_SHARD_IDX") && std::getenv("NEFON_DSV41_NO_SHARD_IDX")[0] == '1');
+                if (shard_idx) {
+                    const int my_t0 = (len * r) / 4;
+                    const int my_t1 = (len * (r + 1)) / 4;
+                    for (int q0 = my_t0; q0 < my_t1; q0 += T_attn) {
+                        const int qb = std::min(T_attn, my_t1 - q0);
+                        launch_dsv41_indexer_topk_pos(
+                            ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
+                            gb.x_f16 + static_cast<size_t>(off + q0) * H,
+                            gb.qr    + static_cast<size_t>(off + q0) * cfg.q_lora_rank,
+                            nullptr, gb.rope_comp, nullptr, q0,
+                            p0 + q0, p0 + q0 - causal_off, ratio, qb, cur_clen, 0, cur_topk_cnt[k],
+                            comp_cand_layer, use_cand_layer,
+                            cfg.candidate_topk_blocks, cfg.candidate_block_size,
+                            gb.cand_mask + static_cast<size_t>(off + q0) * gb.cand_stride,
+                            gb.cand_stride, gb.topk_idx + static_cast<size_t>(off + q0) * cfg.index_topk,
+                            gb.idx_work, gb.idx_work_elems, nullptr, s,
+                            d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max,
+                            nullptr, nullptr, 0, nullptr, d_pt_k);
+                    }
+                    size_t toffs[4], tbytes[4];
+                    for (int rr = 0; rr < 4; ++rr) {
+                        const int rt0 = (len * rr) / 4, rt1 = (len * (rr + 1)) / 4;
+                        toffs[rr]  = static_cast<size_t>(rt0) * cfg.index_topk * sizeof(int32_t);
+                        tbytes[rr] = static_cast<size_t>(rt1 - rt0) * cfg.index_topk * sizeof(int32_t);
+                    }
+                    tp4_comm_.allgather_large_host_bytes(
+                        r, gb.topk_idx + static_cast<size_t>(off + my_t0) * cfg.index_topk,
+                        gb.topk_idx + static_cast<size_t>(off) * cfg.index_topk, toffs, tbytes, s);
+                    if (comp_cand_layer) {
+                        size_t coffs[4], cbytes[4];
+                        for (int rr = 0; rr < 4; ++rr) {
+                            const int rt0 = (len * rr) / 4, rt1 = (len * (rr + 1)) / 4;
+                            coffs[rr]  = static_cast<size_t>(rt0) * gb.cand_stride;
+                            cbytes[rr] = static_cast<size_t>(rt1 - rt0) * gb.cand_stride;
+                        }
+                        tp4_comm_.allgather_large_host_bytes(
+                            r, gb.cand_mask + static_cast<size_t>(off + my_t0) * gb.cand_stride,
+                            gb.cand_mask + static_cast<size_t>(off) * gb.cand_stride, coffs, cbytes, s);
+                    }
+                }
                 for (int t0 = 0; t0 < len; t0 += T_attn) {
                     const int tb = std::min(T_attn, len - t0);
                     const int sub_pos0 = p0 + t0;
@@ -5192,12 +5244,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                                             cfg.qk_rope_head_dim, fc, nullptr, sub_pos0, nh_r, 1, false,
                                             Dsv41QuantMode::NONE, nullptr, s);
 
-                    if (lw.indexer.present && ratio > 0 && cur_topk_cnt[k] > 0) {
-                        const int causal_off = (active_kv_src >= 0) ? kv.comp[active_kv_src].causal_offset : 0;
-                        const half* d_qbmin  = (active_kv_src >= 0) ? kv.comp[active_kv_src].ik_bmin : nullptr;
-                        const half* d_qbmax  = (active_kv_src >= 0) ? kv.comp[active_kv_src].ik_bmax : nullptr;
-                        const half* d_qb2min = (active_kv_src >= 0) ? kv.comp[active_kv_src].ik_b256_min : nullptr;
-                        const half* d_qb2max = (active_kv_src >= 0) ? kv.comp[active_kv_src].ik_b256_max : nullptr;
+                    if (!shard_idx && lw.indexer.present && ratio > 0 && cur_topk_cnt[k] > 0) {
                         launch_dsv41_indexer_topk_pos(
                             ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
                             x16_sub, qr_sub, nullptr, gb.rope_comp,
