@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "host_hugepage_dma.cuh"
 
@@ -86,26 +87,31 @@ public:
     const uint8_t* device_layer_base(int layer, MoeTensorKind kind) const;
 
     // Persistent device pointer table [num_layers] of device_layer_base(l, kind)
-    // for the given kind. Built lazily on first use and cached for the store's
-    // lifetime, so the fill launchers can hand the kernel a graph-capturable
-    // pointer table without allocating during stream capture. Caller must NOT
-    // free it; release() frees the cached tables.
+    // for the given kind. Pre-built inside init() when zero_copy_mapped() is true
+    // so fill launchers stay 100% capture-safe (zero runtime cudaMalloc / sync).
+    // Caller must NOT free it; release() frees the tables.
     const uint8_t* const* device_layer_bases(MoeTensorKind kind) const;
 
     static size_t slab_bytes_for(const MappedExpertLayout& layout);
 
 private:
     size_t offset_of(int layer, int expert, MoeTensorKind kind) const;
-    static bool valid_layer(int layer);
+    bool valid_layer(int layer) const;
     static bool valid_kind(MoeTensorKind kind);
 
     MappedExpertLayout layout_{};
-    HugePageRegion region_{};       // host slab (munmap/free handled by free_hugepage)
-    const uint8_t* d_slab_ = nullptr;  // device-visible base (== host ptr under UVA)
+    HugePageRegion region_{};          // host slab (munmap/free handled by free_hugepage)
+    std::vector<void*> registered_chunks_;  // <= 2 GiB chunks registered via cudaHostRegister
+    const uint8_t* d_slab_ = nullptr;  // device-visible base (verified via cudaPointerGetAttributes)
     int device_id_ = 0;
     bool zero_copy_mapped_ = false;
-    // Cached device pointer tables, one per MoeTensorKind (Gate/Up/Down).
-    mutable std::array<const uint8_t* const*, 3> d_layer_base_tables_ = {nullptr, nullptr, nullptr};
+    // Device pointer tables built in init(), one per MoeTensorKind (Gate/Up/Down).
+    std::array<const uint8_t* const*, 3> d_layer_base_tables_ = {nullptr, nullptr, nullptr};
 };
+
+// Test helper wrapper (no cross-TU __global__ launch!): copies `n_bytes` from
+// mapped device pointer `d_src` to `d_dst` on GPU to verify zero-copy visibility.
+void launch_mapped_probe_copy(const uint8_t* d_src, uint8_t* d_dst,
+                              size_t n_bytes, cudaStream_t stream = nullptr);
 
 }  // namespace hf

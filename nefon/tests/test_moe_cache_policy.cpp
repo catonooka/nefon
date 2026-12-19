@@ -72,8 +72,11 @@ static void test_same_layer_pin_protection() {
         cache.assign_and_book(0, ids, w, 6, 1, hits, misses, fills);
     }
 
-    // Request 6 experts in layer 0: experts 0,1 are hits; 6..9 are misses.
-    int32_t ids[6] = {0, 1, 6, 7, 8, 9};
+    // Request 6 experts in layer 0 where misses appear BEFORE hits in routing order:
+    // 6..9 are misses; 4,5 are hits (actually the coldest in class 0 from warm-up!).
+    // Two-phase pre-pinning MUST protect hits 4 and 5 from being evicted by 6..9,
+    // AND placed misses 6..9 must protect each other from same-step clobbering.
+    int32_t ids[6] = {6, 7, 8, 9, 4, 5};
     float w[6] = {1, 1, 1, 1, 1, 1};
     MoeCacheDispatchList hits, misses;
     std::vector<MoeCacheFill> fills;
@@ -81,11 +84,17 @@ static void test_same_layer_pin_protection() {
 
     check(hits.num_unique == 2, "2 hits reported");
     check(misses.num_unique == 4, "4 misses reported");
+    check(hits.num_pairs == 2, "hits.num_pairs == 2 (independent CSR)");
+    check(misses.num_pairs == 4, "misses.num_pairs == 4 (independent CSR)");
+    check(hits.row_off[0] == 0 && hits.row_off[1] == 1, "hits CSR starts at 0");
+    check(misses.row_off[0] == 0 && misses.row_off[3] == 3, "misses CSR starts at 0");
+    check(hits.exp_of_row[0] == 0 && hits.exp_of_row[1] == 1, "hits exp_of_row == u in [0..U-1]");
+    check(misses.exp_of_row[0] == 0 && misses.exp_of_row[3] == 3, "misses exp_of_row == u in [0..U-1]");
     check(static_cast<int>(fills.size()) == 4, "4 fills emitted (one per miss)");
 
-    // The 2 hits must still be mapped (not evicted).
-    check(cache.map_get(0, 0) >= 0, "hit expert 0 still mapped");
-    check(cache.map_get(0, 1) >= 0, "hit expert 1 still mapped");
+    // The 2 trailing hits must still be mapped (not evicted by leading misses!).
+    check(cache.map_get(0, 4) >= 0, "trailing hit expert 4 still mapped");
+    check(cache.map_get(0, 5) >= 0, "trailing hit expert 5 still mapped");
     // The 4 misses must each occupy a distinct slot.
     std::vector<int> slots;
     for (int e : {6, 7, 8, 9}) {
@@ -185,13 +194,18 @@ static void test_scan_resistance() {
         cache.assign_and_book(0, ids, w, 24, 1, hits, misses, fills);
     }
 
-    // Flood 400 one-hit-wonder misses.
-    int32_t ids[400];
-    float w[400];
-    for (int i = 0; i < 400; ++i) { ids[i] = 24 + (i % 100); w[i] = 0.01f; }
-    MoeCacheDispatchList hits, misses;
-    std::vector<MoeCacheFill> fills;
-    cache.assign_and_book(0, ids, w, 400, 1, hits, misses, fills);
+    // Flood 400 one-hit-wonder misses in 10 realistic decode steps (40 per step).
+    for (int step = 0; step < 10; ++step) {
+        int32_t ids[40];
+        float w[40];
+        for (int i = 0; i < 40; ++i) {
+            ids[i] = 24 + ((step * 40 + i) % 100);
+            w[i] = 0.01f;
+        }
+        MoeCacheDispatchList hits, misses;
+        std::vector<MoeCacheFill> fills;
+        cache.assign_and_book(0, ids, w, 40, 1, hits, misses, fills);
+    }
 
     // At least 22 of the 24 hot experts must survive.
     int survivors = 0;

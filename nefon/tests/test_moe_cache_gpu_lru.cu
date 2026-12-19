@@ -2,20 +2,12 @@
 //
 // GPU test for the device-resident assign/book kernels of InGraphMoeCache. The
 // GPU policy must reproduce the CPU golden model (MoeCachePolicyCpu) bit-for-bit:
-// same dedup order, same victim selection, same dispatch lists, same stats. Sized
-// to run alongside a live :8082 server in < 8 MiB of VRAM (policy state + tiny
-// banks only; expert tensors stay in the zero-copy host slab).
-//
-// Coverage (per the plan):
-//   * test_gpu_batch_dedup_parity — L=4, E=32, N_slots=16; 500 randomized Zipf
-//     steps cycling M in {1,2,4,8}, K=4, run on BOTH the CPU golden model and the
-//     GPU cache. Every 25 steps (and at step 500) D2H-copy d_map, d_hit_list,
-//     d_miss_list, d_fills, d_stats and assert 100% exact equality.
-//   * test_gpu_same_layer_no_clobber — N_slots=8, M=1, K=8 (4 hits + 4 misses):
-//     all 8 unique experts reside in 8 distinct slots simultaneously after assign.
+// same dedup order, same victim selection, same full CSR dispatch lists, same stats.
+// Sized to run alongside a live :8082 server in < 8 MiB of VRAM.
 
 #include "in_graph_moe_cache.cuh"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -41,16 +33,12 @@ int g_failures = 0;
         }                                                                      \
     } while (0)
 
-// Deterministic tinyxor shift RNG so CPU and GPU see the identical routing stream.
 struct Rng {
     uint32_t s = 0x9E3779B9u;
     uint32_t next() {
         s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s;
     }
-    // Zipf-ish expert id in [0, E): skewed toward low ids (hot experts).
     int zipf(int E) {
-        // r in [0,1) biased small: (next >> 8) / 2^24 gives [0,1); square it to
-        // skew toward 0, then scale to E.
         double r = static_cast<double>(next() >> 8) / 16777216.0;
         r = r * r;
         int e = static_cast<int>(r * static_cast<double>(E));
@@ -59,7 +47,6 @@ struct Rng {
     }
 };
 
-// Build a device top-k routing input (M*K ids + M*K weights) from a host vector.
 void upload_routing(const std::vector<int32_t>& ids, const std::vector<float>& w,
                     const int32_t** d_ids, const float** d_w) {
     int32_t* di = nullptr;
@@ -72,6 +59,57 @@ void upload_routing(const std::vector<int32_t>& ids, const std::vector<float>& w
     *d_w = dw;
 }
 
+bool compare_dispatch_list(const hf::MoeCacheDispatchList& cpu_l,
+                           const hf::MoeCacheDispatchList& gpu_l,
+                           const char* tag, int step_1b,
+                           char* fail_buf, size_t fail_cap) {
+    if (cpu_l.num_unique != gpu_l.num_unique) {
+        std::snprintf(fail_buf, fail_cap, "step %d %s: num_unique cpu=%d gpu=%d",
+                      step_1b, tag, cpu_l.num_unique, gpu_l.num_unique);
+        return false;
+    }
+    if (cpu_l.num_pairs != gpu_l.num_pairs) {
+        std::snprintf(fail_buf, fail_cap, "step %d %s: num_pairs cpu=%d gpu=%d",
+                      step_1b, tag, cpu_l.num_pairs, gpu_l.num_pairs);
+        return false;
+    }
+    for (int u = 0; u < cpu_l.num_unique; ++u) {
+        if (cpu_l.slot_id[u] != gpu_l.slot_id[u] ||
+            cpu_l.expert_id[u] != gpu_l.expert_id[u] ||
+            cpu_l.row_off[u] != gpu_l.row_off[u] ||
+            cpu_l.row_cnt[u] != gpu_l.row_cnt[u]) {
+            std::snprintf(fail_buf, fail_cap,
+                          "step %d %s: expert row[%d] mismatch cpu=(s=%d,e=%d,off=%d,cnt=%d) "
+                          "gpu=(s=%d,e=%d,off=%d,cnt=%d)",
+                          step_1b, tag, u,
+                          cpu_l.slot_id[u], cpu_l.expert_id[u], cpu_l.row_off[u], cpu_l.row_cnt[u],
+                          gpu_l.slot_id[u], gpu_l.expert_id[u], gpu_l.row_off[u], gpu_l.row_cnt[u]);
+            return false;
+        }
+    }
+    for (int r = 0; r < cpu_l.num_pairs; ++r) {
+        if (cpu_l.tok_row[r] != gpu_l.tok_row[r] ||
+            cpu_l.exp_of_row[r] != gpu_l.exp_of_row[r] ||
+            std::fabs(cpu_l.row_wt[r] - gpu_l.row_wt[r]) > 1e-7f) {
+            std::snprintf(fail_buf, fail_cap,
+                          "step %d %s: pair[%d] mismatch cpu=(tok=%d,u=%d,wt=%g) "
+                          "gpu=(tok=%d,u=%d,wt=%g)",
+                          step_1b, tag, r,
+                          cpu_l.tok_row[r], cpu_l.exp_of_row[r], cpu_l.row_wt[r],
+                          gpu_l.tok_row[r], gpu_l.exp_of_row[r], gpu_l.row_wt[r]);
+            return false;
+        }
+        // Invariant for Exl3FlatMoeOp: exp_of_row[r] MUST be local index u in [0..num_unique-1].
+        if (gpu_l.exp_of_row[r] < 0 || gpu_l.exp_of_row[r] >= gpu_l.num_unique) {
+            std::snprintf(fail_buf, fail_cap,
+                          "step %d %s: exp_of_row[%d]=%d out of [0, %d)",
+                          step_1b, tag, r, gpu_l.exp_of_row[r], gpu_l.num_unique);
+            return false;
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Test 1: 500-step randomized Zipf parity between CPU golden model and GPU cache.
 // ---------------------------------------------------------------------------
@@ -79,11 +117,11 @@ void test_gpu_batch_dedup_parity() {
     std::printf("[test_gpu_batch_dedup_parity]\n");
     const int L = 4, E = 32, N_slots = 16, K = 4;
     const int num_steps = 500;
-    const size_t copy_bytes = 512;  // tiny expert tensors; policy is what matters
+    const size_t gate_bytes = 512, up_bytes = 512, down_bytes = 768;  // asymmetric strides!
 
     hf::MappedHostExpertStore store;
     hf::MappedExpertLayout layout =
-        hf::MappedExpertLayout::make(L, E, copy_bytes, copy_bytes, copy_bytes);
+        hf::MappedExpertLayout::make(L, E, gate_bytes, up_bytes, down_bytes);
     CHECK(store.init(0, layout), "store.init succeeds (gpu lru parity)");
 
     hf::MoeCacheConfig cfg;
@@ -94,20 +132,25 @@ void test_gpu_batch_dedup_parity() {
     cfg.crf_halflife = 256.0f;
     cfg.enable_split_join = true;
 
-    // VRAM bank: 3 kinds x N_slots x copy_bytes (well under 8 MiB).
-    const size_t bank_bytes = 3 * static_cast<size_t>(N_slots) * copy_bytes;
+    const size_t bank_bytes = static_cast<size_t>(N_slots) *
+                              (layout.gate_stride + layout.up_stride + layout.down_stride);
     void* d_bank = nullptr;
     CUDA_OK(cudaMalloc(&d_bank, bank_bytes));
 
     hf::InGraphMoeCache cache;
     cache.init(cfg, store, d_bank, bank_bytes, /*device_id=*/0);
+    CHECK(cache.bank_ptr(hf::MoeTensorKind::Up) ==
+              cache.bank_ptr(hf::MoeTensorKind::Gate) + N_slots * layout.gate_stride,
+          "bank_ptr(Up) 256B-aligned per layout.gate_stride");
+    CHECK(cache.bank_ptr(hf::MoeTensorKind::Down) ==
+              cache.bank_ptr(hf::MoeTensorKind::Up) + N_slots * layout.up_stride,
+          "bank_ptr(Down) 256B-aligned per layout.up_stride");
 
     hf::MoeCachePolicyCpu cpu;
     cpu.init(cfg);
 
-    cudaStream_t compute = nullptr, book = nullptr;
+    cudaStream_t compute = nullptr;
     CUDA_OK(cudaStreamCreate(&compute));
-    CUDA_OK(cudaStreamCreate(&book));
 
     Rng rng;
     const int m_choices[4] = {1, 2, 4, 8};
@@ -118,7 +161,6 @@ void test_gpu_batch_dedup_parity() {
         const int M = m_choices[step % 4];
         const int layer = step % L;
 
-        // Identical routing stream for CPU and GPU.
         std::vector<int32_t> ids(static_cast<size_t>(M) * K);
         std::vector<float> w(static_cast<size_t>(M) * K);
         for (int t = 0; t < M; ++t)
@@ -128,76 +170,20 @@ void test_gpu_batch_dedup_parity() {
                     static_cast<float>((rng.next() >> 8) & 0xFFFF) / 65536.0f;
             }
 
-        // CPU golden step.
         hf::MoeCacheDispatchList cpu_hits, cpu_misses;
         std::vector<hf::MoeCacheFill> cpu_fills;
         cpu.assign_and_book(layer, ids.data(), w.data(), M, K, cpu_hits, cpu_misses, cpu_fills);
 
-        // GPU step: assign (compute stream) + book (book stream), then join.
         const int32_t* d_ids = nullptr;
         const float* d_w = nullptr;
         upload_routing(ids, w, &d_ids, &d_w);
         cache.launch_assign(layer, d_ids, d_w, M, K, compute);
-        cache.launch_book_async(book);
+        cache.launch_book_async(compute);
         cache.wait_book_ready(compute);
         CUDA_OK(cudaStreamSynchronize(compute));
-        CUDA_OK(cudaStreamSynchronize(book));
 
-        // DEBUG (non-destructive): record the FIRST step where d_map diverges,
-        // then keep running so all later checkpoints are still exercised.
-        static bool dbg_reported = false;
-        if (!dbg_reported) {
-            std::vector<int32_t> dbg_map(static_cast<size_t>(L) * E);
-            CUDA_OK(cudaMemcpy(dbg_map.data(), cache.d_map(),
-                               sizeof(int32_t) * static_cast<size_t>(L) * E,
-                               cudaMemcpyDeviceToHost));
-            for (int l = 0; l < L && !dbg_reported; ++l)
-                for (int e = 0; e < E; ++e) {
-                    int32_t want = cpu.map_get(l, e);
-                    int32_t got = dbg_map[static_cast<size_t>(l) * E + e];
-                    if (want != got) {
-                        std::printf("[dbg] FIRST d_map divergence at step %d (1-based): "
-                                    "layer=%d expert=%d cpu=%d gpu=%d\n",
-                                    step + 1, l, e, want, got);
-                        // Dump full GPU policy state to diagnose the eviction.
-                        std::vector<int32_t> in_use(N_slots), olayer(N_slots),
-                            oexp(N_slots), sclass(N_slots);
-                        CUDA_OK(cudaMemcpy(in_use.data(), cache.d_in_use(),
-                                           sizeof(int32_t) * N_slots, cudaMemcpyDeviceToHost));
-                        CUDA_OK(cudaMemcpy(olayer.data(), cache.d_owner_layer(),
-                                           sizeof(int32_t) * N_slots, cudaMemcpyDeviceToHost));
-                        CUDA_OK(cudaMemcpy(oexp.data(), cache.d_owner_expert(),
-                                           sizeof(int32_t) * N_slots, cudaMemcpyDeviceToHost));
-                        CUDA_OK(cudaMemcpy(sclass.data(), cache.d_slot_class(),
-                                           sizeof(int32_t) * N_slots, cudaMemcpyDeviceToHost));
-                        std::printf("[dbg] slot: in_use owner(layer,expert) class\n");
-                        int free_ct = 0;
-                        for (int s = 0; s < N_slots; ++s) {
-                            std::printf("[dbg]  %2d: %d  (%2d,%2d)  cls=%d%s\n", s,
-                                        in_use[s], olayer[s], oexp[s], sclass[s],
-                                        in_use[s] ? "" : "  <-- FREE");
-                            if (in_use[s]) ++free_ct;
-                        }
-                        std::printf("[dbg] in-use slots: %d / %d\n", free_ct, N_slots);
-                        // Dump CPU per-class LRU (MRU front -> LRU back) for comparison.
-                        auto cpu_lru = cpu.debug_class_lru();
-                        std::printf("[dbg] CPU class LRU (class: slot MRU->LRU):\n");
-                        for (int c = 0; c < 8; ++c) {
-                            std::printf("[dbg]  cls %d:", c);
-                            for (auto& [cc, s] : cpu_lru) if (cc == c)
-                                std::printf(" %d", s);
-                            std::printf("\n");
-                        }
-                        dbg_reported = true;
-                        break;
-                    }
-                }
-        }
-
-        // Checkpoint every 25 steps and at the final step.
         const bool checkpoint = ((step + 1) % 25 == 0) || (step + 1 == num_steps);
         if (checkpoint) {
-            // d_map parity.
             std::vector<int32_t> gpu_map(static_cast<size_t>(L) * E);
             CUDA_OK(cudaMemcpy(gpu_map.data(), cache.d_map(),
                                sizeof(int32_t) * static_cast<size_t>(L) * E,
@@ -215,24 +201,18 @@ void test_gpu_batch_dedup_parity() {
                     }
                 }
 
-            // hit/miss num_unique parity.
             hf::MoeCacheDispatchList gpu_hits, gpu_misses;
             CUDA_OK(cudaMemcpy(&gpu_hits, cache.d_hit_list(), sizeof(gpu_hits), cudaMemcpyDeviceToHost));
             CUDA_OK(cudaMemcpy(&gpu_misses, cache.d_miss_list(), sizeof(gpu_misses), cudaMemcpyDeviceToHost));
-            if (parity_ok && gpu_hits.num_unique != cpu_hits.num_unique) {
+            if (parity_ok && !compare_dispatch_list(cpu_hits, gpu_hits, "hits",
+                                                    step + 1, first_fail, sizeof(first_fail))) {
                 parity_ok = false;
-                std::snprintf(first_fail, sizeof(first_fail),
-                              "step %d: hit num_unique cpu=%d gpu=%d", step + 1,
-                              cpu_hits.num_unique, gpu_hits.num_unique);
             }
-            if (parity_ok && gpu_misses.num_unique != cpu_misses.num_unique) {
+            if (parity_ok && !compare_dispatch_list(cpu_misses, gpu_misses, "misses",
+                                                    step + 1, first_fail, sizeof(first_fail))) {
                 parity_ok = false;
-                std::snprintf(first_fail, sizeof(first_fail),
-                              "step %d: miss num_unique cpu=%d gpu=%d", step + 1,
-                              cpu_misses.num_unique, gpu_misses.num_unique);
             }
 
-            // d_fills parity (order + every field).
             int32_t n_fills = 0;
             CUDA_OK(cudaMemcpy(&n_fills, cache.d_n_fills(), sizeof(int32_t), cudaMemcpyDeviceToHost));
             if (parity_ok && static_cast<int>(cpu_fills.size()) != n_fills) {
@@ -247,7 +227,8 @@ void test_gpu_batch_dedup_parity() {
                                    sizeof(hf::MoeCacheFill) * static_cast<size_t>(n_fills),
                                    cudaMemcpyDeviceToHost));
                 for (int i = 0; i < n_fills; ++i) {
-                    if (std::memcmp(&cpu_fills[static_cast<size_t>(i)], &gpu_fills[static_cast<size_t>(i)],
+                    if (std::memcmp(&cpu_fills[static_cast<size_t>(i)],
+                                    &gpu_fills[static_cast<size_t>(i)],
                                     sizeof(hf::MoeCacheFill)) != 0) {
                         parity_ok = false;
                         std::snprintf(first_fail, sizeof(first_fail),
@@ -257,31 +238,31 @@ void test_gpu_batch_dedup_parity() {
                 }
             }
 
-            // stats parity.
             hf::MoeCacheStats gpu_stats = cache.read_stats_sync(compute);
             const hf::MoeCacheStats& cpu_stats = cpu.stats();
-            if (parity_ok && gpu_stats.total_hits != cpu_stats.total_hits) {
+            if (parity_ok && (gpu_stats.total_lookups != cpu_stats.total_lookups ||
+                              gpu_stats.total_hits != cpu_stats.total_hits ||
+                              gpu_stats.total_misses != cpu_stats.total_misses ||
+                              gpu_stats.total_evictions != cpu_stats.total_evictions ||
+                              gpu_stats.total_bytes_h2d == 0)) {
                 parity_ok = false;
                 std::snprintf(first_fail, sizeof(first_fail),
-                              "step %d: total_hits cpu=%llu gpu=%llu", step + 1,
+                              "step %d: stats mismatch hits(%llu/%llu) misses(%llu/%llu) "
+                              "evict(%llu/%llu) h2d=%llu",
+                              step + 1,
                               (unsigned long long)cpu_stats.total_hits,
-                              (unsigned long long)gpu_stats.total_hits);
-            }
-            if (parity_ok && gpu_stats.total_misses != cpu_stats.total_misses) {
-                parity_ok = false;
-                std::snprintf(first_fail, sizeof(first_fail),
-                              "step %d: total_misses cpu=%llu gpu=%llu", step + 1,
+                              (unsigned long long)gpu_stats.total_hits,
                               (unsigned long long)cpu_stats.total_misses,
-                              (unsigned long long)gpu_stats.total_misses);
-            }
-            if (parity_ok && gpu_stats.total_evictions != cpu_stats.total_evictions) {
-                parity_ok = false;
-                std::snprintf(first_fail, sizeof(first_fail),
-                              "step %d: total_evictions cpu=%llu gpu=%llu", step + 1,
+                              (unsigned long long)gpu_stats.total_misses,
                               (unsigned long long)cpu_stats.total_evictions,
-                              (unsigned long long)gpu_stats.total_evictions);
+                              (unsigned long long)gpu_stats.total_evictions,
+                              (unsigned long long)gpu_stats.total_bytes_h2d);
             }
-            if (!parity_ok) break;
+            if (!parity_ok) {
+                CUDA_OK(cudaFree(const_cast<int32_t*>(d_ids)));
+                CUDA_OK(cudaFree(const_cast<float*>(d_w)));
+                break;
+            }
         }
 
         CUDA_OK(cudaFree(const_cast<int32_t*>(d_ids)));
@@ -293,17 +274,18 @@ void test_gpu_batch_dedup_parity() {
 
     CUDA_OK(cudaFree(d_bank));
     CUDA_OK(cudaStreamDestroy(compute));
-    CUDA_OK(cudaStreamDestroy(book));
     cache.release();
     store.release();
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: same-layer no-clobber — 8 unique experts land in 8 distinct slots.
+// Test 2: warm N_slots=8, then M=1, K=8 with 4 misses BEFORE 4 hits!
+// Asserts two-phase pre-pinning + miss pinning keep all 8 experts in 8 distinct
+// slots simultaneously without same-layer eviction clobbering.
 // ---------------------------------------------------------------------------
 void test_gpu_same_layer_no_clobber() {
     std::printf("[test_gpu_same_layer_no_clobber]\n");
-    const int L = 2, E = 16, N_slots = 8, K = 8, M = 1;
+    const int L = 2, E = 16, N_slots = 8;
     const size_t copy_bytes = 256;
 
     hf::MappedHostExpertStore store;
@@ -324,49 +306,94 @@ void test_gpu_same_layer_no_clobber() {
     hf::InGraphMoeCache cache;
     cache.init(cfg, store, d_bank, bank_bytes, /*device_id=*/0);
 
-    // One token routed to 8 distinct experts (4 will be hits after a warm step,
-    // 4 misses) — but on a cold cache all 8 are misses; the point is 8 distinct slots.
-    std::vector<int32_t> ids = {0, 1, 2, 3, 4, 5, 6, 7};
+    cudaStream_t compute = nullptr;
+    CUDA_OK(cudaStreamCreate(&compute));
+
+    // Step 1 (Warm): fill all 8 slots with layer 0 experts {0..7}.
+    // After book: LRU order in class 0 is MRU {7,6,5,4,3,2,1,0} LRU (so 0..3 are coldest!).
+    {
+        std::vector<int32_t> warm_ids = {0, 1, 2, 3, 4, 5, 6, 7};
+        std::vector<float> warm_w(8, 0.125f);
+        const int32_t* d_ids = nullptr;
+        const float* d_w = nullptr;
+        upload_routing(warm_ids, warm_w, &d_ids, &d_w);
+        cache.launch_assign(0, d_ids, d_w, /*M=*/1, /*K=*/8, compute);
+        cache.launch_book_async(compute);
+        cache.wait_book_ready(compute);
+        CUDA_OK(cudaStreamSynchronize(compute));
+        CUDA_OK(cudaFree(const_cast<int32_t*>(d_ids)));
+        CUDA_OK(cudaFree(const_cast<float*>(d_w)));
+    }
+
+    // Step 2 (Adversarial 4 misses + 4 coldest hits): misses {8,9,10,11} come FIRST,
+    // hits {0,1,2,3} (the coldest slots!) come AFTER. Without two-phase pre-pinning,
+    // misses {8..11} would evict {0..3} before {0..3} were seen!
+    std::vector<int32_t> ids = {8, 9, 10, 11, 0, 1, 2, 3};
     std::vector<float> w(8, 0.125f);
     const int32_t* d_ids = nullptr;
     const float* d_w = nullptr;
     upload_routing(ids, w, &d_ids, &d_w);
 
-    cudaStream_t compute = nullptr, book = nullptr;
-    CUDA_OK(cudaStreamCreate(&compute));
-    CUDA_OK(cudaStreamCreate(&book));
-
-    cache.launch_assign(0, d_ids, d_w, M, K, compute);
-    cache.launch_book_async(book);
+    cache.launch_assign(0, d_ids, d_w, /*M=*/1, /*K=*/8, compute);
+    cache.launch_book_async(compute);
     cache.wait_book_ready(compute);
     CUDA_OK(cudaStreamSynchronize(compute));
-    CUDA_OK(cudaStreamSynchronize(book));
 
-    // All 8 experts of layer 0 must map to 8 DISTINCT slots in [0, 8).
     std::vector<int32_t> gpu_map(static_cast<size_t>(L) * E);
     CUDA_OK(cudaMemcpy(gpu_map.data(), cache.d_map(),
                        sizeof(int32_t) * static_cast<size_t>(L) * E,
                        cudaMemcpyDeviceToHost));
     bool distinct = true;
     bool seen[8] = {false};
-    for (int e = 0; e < 8; ++e) {
+    for (int e : ids) {
         int32_t s = gpu_map[static_cast<size_t>(0) * E + e];
-        if (s < 0 || s >= N_slots) { distinct = false; break; }
-        if (seen[s]) { distinct = false; break; }
+        if (s < 0 || s >= N_slots || seen[s]) { distinct = false; break; }
         seen[s] = true;
     }
-    CHECK(distinct, "8 unique experts occupy 8 distinct slots after assign");
+    CHECK(distinct, "4 misses + 4 trailing hits occupy all 8 distinct slots without clobber");
 
-    // The miss list must report exactly 8 unique experts (cold cache -> all misses).
-    hf::MoeCacheDispatchList gpu_misses;
+    hf::MoeCacheDispatchList gpu_hits, gpu_misses;
+    CUDA_OK(cudaMemcpy(&gpu_hits, cache.d_hit_list(), sizeof(gpu_hits), cudaMemcpyDeviceToHost));
     CUDA_OK(cudaMemcpy(&gpu_misses, cache.d_miss_list(), sizeof(gpu_misses), cudaMemcpyDeviceToHost));
-    CHECK(gpu_misses.num_unique == 8, "cold assign reports 8 unique misses");
+    CHECK(gpu_hits.num_unique == 4 && gpu_hits.num_pairs == 4, "4 hits in hit_list");
+    CHECK(gpu_misses.num_unique == 4 && gpu_misses.num_pairs == 4, "4 misses in miss_list");
+
+    // Step 3 (CUDA Graph multi-stream capture + replay):
+    // Capture assign (compute) + forked fill (stream_fill) + forked book (stream_book)
+    // + joins (wait_gu_ready, wait_down_ready, wait_book_ready) into ONE CUDA graph
+    // and replay it twice with zero CPU sync inside replay.
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_OK(cudaStreamBeginCapture(compute, cudaStreamCaptureModeGlobal));
+    cache.launch_assign(1, d_ids, d_w, /*M=*/1, /*K=*/8, compute);
+    cache.launch_fill_async(compute);
+    cache.launch_book_async(compute);
+    cache.wait_gu_ready(compute);
+    cache.wait_down_ready(compute);
+    cache.wait_book_ready(compute);
+    CUDA_OK(cudaStreamEndCapture(compute, &graph));
+    CHECK(graph != nullptr, "assign+fill+book multi-stream graph captured");
+    if (graph) {
+        CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CHECK(exec != nullptr, "assign+fill+book graph instantiated");
+        if (exec) {
+            CUDA_OK(cudaGraphLaunch(exec, compute));
+            CUDA_OK(cudaGraphLaunch(exec, compute));
+            CUDA_OK(cudaStreamSynchronize(compute));
+            hf::MoeCacheStats st = cache.read_stats_sync(compute);
+            // Step 1 (8 misses) + Step 2 (4 hits + 4 misses) + Replay 1 (8 misses on layer 1)
+            // + Replay 2 (8 hits on layer 1!) => total_hits = 12, total_misses = 20.
+            CHECK(st.total_hits == 12 && st.total_misses == 20,
+                  "graph replay mutates state: replay 1 = 8 misses, replay 2 = 8 hits");
+        }
+        if (exec) CUDA_OK(cudaGraphExecDestroy(exec));
+        CUDA_OK(cudaGraphDestroy(graph));
+    }
 
     CUDA_OK(cudaFree(const_cast<int32_t*>(d_ids)));
     CUDA_OK(cudaFree(const_cast<float*>(d_w)));
     CUDA_OK(cudaFree(d_bank));
     CUDA_OK(cudaStreamDestroy(compute));
-    CUDA_OK(cudaStreamDestroy(book));
     cache.release();
     store.release();
 }

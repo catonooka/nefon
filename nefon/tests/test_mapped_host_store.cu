@@ -46,17 +46,6 @@ void check(bool cond, const char* what) {
         }                                                                         \
     } while (0)
 
-// Simple grid-stride byte copy used to prove the zero-copy device pointer is
-// readable from a kernel and matches what the host wrote.
-__global__ void copy_bytes_kernel(const uint8_t* __restrict__ src,
-                                  uint8_t* __restrict__ dst, size_t n) {
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < n; i += stride) {
-        dst[i] = src[i];
-    }
-}
-
 // --- 1. Layout math -----------------------------------------------------------
 void test_layout_make() {
     std::printf("test_layout_make\n");
@@ -97,12 +86,11 @@ void test_zero_copy_roundtrip() {
     check(hp != nullptr, "host_expert_ptr non-null");
     for (size_t i = 0; i < bytes; ++i) hp[i] = static_cast<uint8_t>(i * 7 + 1);
 
-    // Read it back on the GPU through the zero-copy device pointer.
+    // Read it back on the GPU through the zero-copy device pointer via host wrapper.
     uint8_t* d_buf = nullptr;
     HF_CHECK(cudaMalloc(&d_buf, bytes));
     const uint8_t* d_src = store.device_expert_ptr(1, 3, hf::MoeTensorKind::Gate);
-    copy_bytes_kernel<<<4, 256>>>(d_src, d_buf, bytes);
-    HF_CHECK(cudaGetLastError());
+    hf::launch_mapped_probe_copy(d_src, d_buf, bytes);
     HF_CHECK(cudaDeviceSynchronize());
 
     std::vector<uint8_t> out(bytes);
@@ -152,6 +140,12 @@ void test_bounds_and_release() {
 
     check(store.host_expert_ptr(-1, 0, hf::MoeTensorKind::Gate) == nullptr,
           "negative layer -> nullptr");
+    check(store.host_expert_ptr(2, 0, hf::MoeTensorKind::Gate) == nullptr,
+          "layer >= num_layers -> nullptr");
+    check(store.device_expert_ptr(2, 0, hf::MoeTensorKind::Gate) == nullptr,
+          "device_expert_ptr(layer >= num_layers) -> nullptr");
+    check(store.device_layer_base(2, hf::MoeTensorKind::Gate) == nullptr,
+          "device_layer_base(layer >= num_layers) -> nullptr");
     check(store.host_expert_ptr(0, 99, hf::MoeTensorKind::Gate) == nullptr,
           "expert >= num_experts -> nullptr");
     check(store.host_expert_ptr(0, 0, static_cast<hf::MoeTensorKind>(7)) == nullptr,

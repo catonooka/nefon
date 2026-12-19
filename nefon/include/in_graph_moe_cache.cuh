@@ -58,7 +58,6 @@ static constexpr int kMoeCacheMaxBatchM = 32;  // max tokens per dispatch step
 static constexpr int kMoeCacheMaxTopK   = 8;   // max experts routed per token
 static constexpr int kMoeCacheMaxUnique = 64;  // max unique experts per step
 static constexpr int kMoeCacheMaxPairs  = 256; // max (token, expert) pairs per step
-static constexpr int kMoeCacheMaxSlots  = 256; // max slot pool size (book-kernel local arrays)
 
 // ---------------------------------------------------------------------------
 // Configuration.
@@ -113,9 +112,10 @@ __host__ __device__ inline float moe_crf_update(float old_crf, int dt, float hal
     return 1.0f + old_crf * exp2f(-static_cast<float>(dt) / halflife);
 }
 
-// Map a CRF score to one of the 8 priority classes: floor(log2(crf)) clamped to [0,7].
+// Map a CRF score to one of the 8 priority classes: floor(log2(max(crf, 1))) clamped to [0,7].
 __host__ __device__ inline int moe_crf_to_class(float crf) {
-    int c = static_cast<int>(std::floor(std::log2(crf)));
+    const float safe = (crf < 1.0f) ? 1.0f : crf;
+    int c = static_cast<int>(floorf(log2f(safe)));
     if (c < 0) c = 0;
     if (c >= kMoeCacheClasses) c = kMoeCacheClasses - 1;
     return c;
@@ -128,15 +128,16 @@ class MoeCachePolicyCpu {
 public:
     void init(const MoeCacheConfig& cfg) {
         cfg_ = cfg;
+        const size_t total_le = static_cast<size_t>(cfg.num_layers) * cfg.num_experts;
         // (layer, expert) -> slot, -1 when not cached.
-        map_.assign(static_cast<size_t>(cfg.num_layers) * cfg.num_experts, -1);
-        // Per-slot CRF and last-access step.
-        crf_.assign(cfg.num_slots, 1.0f);
-        last_step_.assign(cfg.num_slots, 0);
+        map_.assign(total_le, -1);
+        // Per-(layer, expert) CRF and last-access step (survives transient eviction).
+        crf_.assign(total_le, 0.0f);
+        last_step_.assign(total_le, 0);
         // Per-slot occupancy: which (layer, expert) currently owns the slot.
         owner_layer_.assign(cfg.num_slots, -1);
         owner_expert_.assign(cfg.num_slots, -1);
-        // Per-slot pin flag (set for experts accessed in the current step).
+        // Per-slot pin flag (set for all hits AND placed misses of the current step).
         pinned_.assign(cfg.num_slots, false);
         // 8-class LRU: per class, a vector of slots in MRU->LRU order.
         lru_.assign(kMoeCacheClasses, {});
@@ -158,13 +159,13 @@ public:
         out_hits = MoeCacheDispatchList{};
         out_misses = MoeCacheDispatchList{};
         out_fills.clear();
-        // Fresh step: no slot is pinned yet. Hits and placed misses get pinned below.
+        // Fresh step: no slot is pinned yet.
         std::fill(pinned_.begin(), pinned_.end(), false);
 
         // Dedup (layer, expert) pairs across the batch, preserving first-seen order.
-        // row_idx[e] gives the CSR rows index for expert e (parallel to uniq_keys).
+        // Bounded to kMoeCacheMaxUnique unique experts (matches GPU dispatch budget).
         std::vector<int32_t> uniq_keys;
-        uniq_keys.reserve(static_cast<size_t>(M) * K);
+        uniq_keys.reserve(static_cast<size_t>(kMoeCacheMaxUnique));
         std::vector<int32_t> row_idx(cfg_.num_experts, -1);
         std::vector<std::vector<std::pair<int32_t, float>>> rows;
 
@@ -174,6 +175,7 @@ public:
                 float w = topk_w[static_cast<size_t>(t) * K + k];
                 if (e < 0 || e >= cfg_.num_experts) continue;  // bounds guard
                 if (row_idx[e] < 0) {
+                    if (static_cast<int>(uniq_keys.size()) >= kMoeCacheMaxUnique) continue;
                     row_idx[e] = static_cast<int32_t>(uniq_keys.size());
                     uniq_keys.push_back(e);
                     rows.emplace_back();
@@ -184,40 +186,36 @@ public:
 
         stats_.total_lookups += static_cast<uint64_t>(M) * K;
 
-        // Record at most kMoeCacheMaxUnique unique experts and kMoeCacheMaxPairs
-        // (token, expert) pairs in each dispatch list; the slot pool still handles
-        // every miss, the dispatch lists are a bounded per-step report.
-        int32_t pair_budget = kMoeCacheMaxPairs;
-        int32_t uniq_budget = kMoeCacheMaxUnique;
-        int32_t pair_cursor = 0;  // running CSR row index across all unique experts
-
+        // Pass 1 (Two-phase pin protection): pre-pin EVERY hit slot in this layer
+        // BEFORE allocating/evicting any miss. This prevents an earlier miss in
+        // uniq_keys from evicting a hit that appears later in the same step.
         for (size_t u = 0; u < uniq_keys.size(); ++u) {
-            int32_t e = uniq_keys[u];
-            int slot = map_[static_cast<size_t>(layer_id) * cfg_.num_experts + e];
-            bool hit = (slot >= 0);
+            const int32_t e = uniq_keys[u];
+            const int slot = map_[static_cast<size_t>(layer_id) * cfg_.num_experts + e];
+            if (slot >= 0) pinned_[slot] = true;
+        }
 
-            // Refresh CRF and re-bucket the expert into its new class.
-            if (hit) {
-                int dt = tick_ - last_step_[slot];
-                crf_[slot] = moe_crf_update(crf_[slot], dt, cfg_.crf_halflife);
-                last_step_[slot] = tick_;
-                rebucket(slot, moe_crf_to_class(crf_[slot]));
-            }
+        // Pass 2: assign hits and misses, pin every placed miss so later misses
+        // in the same layer cannot clobber it, and build independent CSR dispatch
+        // lists for hits and misses. (CRF refresh + LRU re-bucketing run in a
+        // separate book pass after all U experts of this step are placed, matching
+        // the GPU assign -> async stream_book split!)
+        std::vector<std::pair<int, size_t>> touched;
+        touched.reserve(uniq_keys.size());
+        for (size_t u = 0; u < uniq_keys.size(); ++u) {
+            const int32_t e = uniq_keys[u];
+            const size_t le = static_cast<size_t>(layer_id) * cfg_.num_experts + e;
+            const int slot = map_[le];
+            const bool hit = (slot >= 0);
 
-            // Choose the destination dispatch list (hits vs misses) and its CSR rows.
-            MoeCacheDispatchList& list = hit ? out_hits : out_misses;
-
-            // Allocate a slot for misses (hits already own one).
             int dst = slot;
             if (!hit) {
                 dst = allocate_slot(layer_id, e);
-                crf_[dst] = 1.0f;
-                last_step_[dst] = tick_;
                 owner_layer_[dst] = layer_id;
                 owner_expert_[dst] = e;
                 in_use_[dst] = true;
-                map_[static_cast<size_t>(layer_id) * cfg_.num_experts + e] = dst;
-                rebucket(dst, moe_crf_to_class(crf_[dst]));
+                map_[le] = dst;
+                pinned_[dst] = true;  // protect newly placed miss for the rest of this step
 
                 MoeCacheFill f;
                 f.dst_slot = dst;
@@ -227,33 +225,46 @@ public:
                 out_fills.push_back(f);
             }
 
-            // Pin protection: accessed (hit) experts are never chosen as eviction
-            // victims while later misses in the same step are placed. Misses get fresh
-            // slots via the class-based LRU (coldest class evicted first), so they do
-            // not need an explicit pin.
-            if (hit) pinned_[dst] = true;
+            touched.emplace_back(dst, le);
 
-            // Record this unique expert in the dispatch list (bounded).
-            if (list.num_unique < uniq_budget) {
-                int32_t off = pair_cursor;
+            // Choose the destination dispatch list (hits vs misses) with an
+            // independent CSR pair cursor and exp_of_row[r] = u_in_list in [0..U-1].
+            MoeCacheDispatchList& list = hit ? out_hits : out_misses;
+            if (list.num_unique < kMoeCacheMaxUnique) {
+                const int32_t u_in_list = list.num_unique;
+                const int32_t off = list.num_pairs;
                 int32_t cnt = 0;
                 for (auto& tw : rows[u]) {
-                    if (pair_cursor >= pair_budget) break;
-                    list.tok_row[pair_cursor] = tw.first;
-                    list.exp_of_row[pair_cursor] = e;
-                    list.row_wt[pair_cursor] = tw.second;
-                    ++pair_cursor;
+                    if (list.num_pairs >= kMoeCacheMaxPairs) break;
+                    const int32_t r = list.num_pairs;
+                    list.tok_row[r]    = tw.first;
+                    list.exp_of_row[r] = u_in_list;
+                    list.row_wt[r]     = tw.second;
+                    ++list.num_pairs;
                     ++cnt;
                 }
-                list.slot_id[list.num_unique] = dst;
-                list.expert_id[list.num_unique] = e;
-                list.row_off[list.num_unique] = off;
-                list.row_cnt[list.num_unique] = cnt;
+                list.slot_id[u_in_list]   = dst;
+                list.expert_id[u_in_list] = e;
+                list.row_off[u_in_list]   = off;
+                list.row_cnt[u_in_list]   = cnt;
                 ++list.num_unique;
             }
 
             if (hit) ++stats_.total_hits;
             else ++stats_.total_misses;
+        }
+
+        // Pass 3 (Book): update per-(layer, expert) Decayed-CRF and re-bucket each
+        // touched slot to the MRU front of its new class.
+        for (const auto& [dst, le] : touched) {
+            const int dt = (crf_[le] > 0.0f) ? (tick_ - last_step_[le]) : 0;
+            crf_[le] = moe_crf_update(crf_[le], dt, cfg_.crf_halflife);
+            last_step_[le] = tick_;
+            if (in_use_[dst] &&
+                static_cast<size_t>(owner_layer_[dst]) * cfg_.num_experts +
+                    owner_expert_[dst] == le) {
+                rebucket(dst, moe_crf_to_class(crf_[le]));
+            }
         }
 
         ++tick_;
@@ -294,16 +305,6 @@ public:
     }
 
     const MoeCacheStats& stats() const { return stats_; }
-
-    // Debug: dump per-class LRU ordering (MRU front -> LRU back) for comparison
-    // against the GPU book kernel's committed LRU. Returns a flat vector of
-    // (class, slot) pairs in class-major, MRU->LRU order.
-    std::vector<std::pair<int,int>> debug_class_lru() const {
-        std::vector<std::pair<int,int>> out;
-        for (int c = 0; c < kMoeCacheClasses; ++c)
-            for (int s : lru_[c]) out.emplace_back(c, s);
-        return out;
-    }
 
     // Structural invariants: every mapped expert owns exactly one in-use slot, every
     // in-use slot has exactly one owner, and each slot appears in exactly one class LRU.
@@ -489,10 +490,10 @@ public:
     InGraphMoeCache(const InGraphMoeCache&) = delete;
     InGraphMoeCache& operator=(const InGraphMoeCache&) = delete;
 
-    // Allocates all device policy state + banks + events + side streams. `store`
-    // is retained for the fill path (launch_fill_async); `vram_bank_base`/`bytes`
-    // back the three per-kind VRAM banks (partitioned evenly). Idempotent: re-init
-    // releases any prior state first.
+    // Allocates all device policy state + events + side streams. `store` is retained
+    // for the fill path (launch_fill_async); `vram_bank_base`/`bytes` back the three
+    // per-kind VRAM banks sized strictly from `store.layout()` (256B-aligned).
+    // Idempotent: re-init releases any prior state first.
     void init(const MoeCacheConfig& cfg,
               const MappedHostExpertStore& store,
               void* vram_bank_base, size_t vram_bank_bytes,
@@ -544,9 +545,9 @@ public:
 
 private:
     // Device policy state (allocated in init, freed in release).
-    int32_t* d_map_       = nullptr;  // (layer, expert) -> slot, -1 uncached
-    float*   d_crf_       = nullptr;  // per-slot CRF
-    int32_t* d_last_step_ = nullptr;  // per-slot last-access tick
+    int32_t* d_map_       = nullptr;  // [L * E] (layer, expert) -> slot, -1 uncached
+    float*   d_crf_       = nullptr;  // [L * E] per-(layer, expert) Decayed-CRF
+    int32_t* d_last_step_ = nullptr;  // [L * E] per-(layer, expert) last-access tick
     int32_t* d_owner_layer_  = nullptr;
     int32_t* d_owner_expert_ = nullptr;
     int32_t* d_in_use_    = nullptr;  // per-slot occupancy (0/1)
@@ -559,26 +560,34 @@ private:
     int32_t* d_lru_prev_  = nullptr;
     int32_t* d_class_head_ = nullptr;  // [8] MRU head per class (-1 empty)
     int32_t* d_class_tail_ = nullptr;  // [8] LRU tail per class (-1 empty)
-    int32_t* d_slot_class_ = nullptr;  // current class of each slot
-    // Dedup scratch (sized from cfg).
+    int32_t* d_slot_class_ = nullptr;  // current class of each slot (-1 unlinked)
+    // Dedup + 2-pass CSR scratch (sized from cfg).
     int32_t* d_row_idx_   = nullptr;  // [num_experts] expert -> unique index (-1 unseen)
     int32_t* d_uniq_exp_  = nullptr;  // [kMoeCacheMaxUnique] unique experts, first-seen
     int32_t* d_uniq_cnt_  = nullptr;  // [1] number of unique experts this step
-    int32_t* d_pair_tok_  = nullptr;  // [kMoeCacheMaxPairs] flat (token, expert, weight)
-    int32_t* d_pair_exp_  = nullptr;
-    float*   d_pair_wt_   = nullptr;
+    int32_t* d_pair_tok_  = nullptr;  // [kMoeCacheMaxPairs] flat token index
+    float*   d_pair_wt_   = nullptr;  // [kMoeCacheMaxPairs] flat routing weight
     int32_t* d_pair_off_  = nullptr;  // [kMoeCacheMaxUnique] CSR offset per unique expert
     int32_t* d_pair_cnt_  = nullptr;  // [kMoeCacheMaxUnique] CSR count per unique expert
+    // Touch log passed from assign -> async O(U) book kernel (0 bytes dynamic smem).
+    int32_t* d_touch_slot_  = nullptr;  // [kMoeCacheMaxUnique]
+    int32_t* d_touch_le_    = nullptr;  // [kMoeCacheMaxUnique]
+    int32_t* d_num_touched_ = nullptr;  // [1]
+    int32_t* d_touch_tick_  = nullptr;  // [1]
     // Dispatch outputs.
     MoeCacheDispatchList* d_hit_list_  = nullptr;
     MoeCacheDispatchList* d_miss_list_ = nullptr;
     MoeCacheFill* d_fills_   = nullptr;  // [kMoeCacheMaxUnique] one fill per miss
     int32_t*   d_n_fills_   = nullptr;   // [1] active fill count
     MoeCacheStats* d_stats_ = nullptr;
-    // VRAM banks + fill wiring.
-    void*  d_bank_base_ = nullptr;
-    size_t bank_bytes_  = 0;
-    int    device_id_   = 0;
+    // VRAM banks + fill wiring (256B-aligned per-kind partitions from store.layout()).
+    void*    d_bank_base_ = nullptr;
+    uint8_t* d_bank_gate_ = nullptr;
+    uint8_t* d_bank_up_   = nullptr;
+    uint8_t* d_bank_down_ = nullptr;
+    size_t   bank_bytes_  = 0;
+    size_t   bytes_per_expert_fill_ = 0;
+    int      device_id_   = 0;
     const MappedHostExpertStore* store_ = nullptr;
     MoeCacheConfig cfg_;
     // Streams + events.

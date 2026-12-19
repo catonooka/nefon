@@ -7,6 +7,7 @@
 
 #include "mapped_host_store.cuh"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -64,7 +65,9 @@ size_t MappedHostExpertStore::slab_bytes_for(const MappedExpertLayout& layout) {
 
 MappedHostExpertStore::~MappedHostExpertStore() { release(); }
 
-bool MappedHostExpertStore::valid_layer(int layer) { return layer >= 0; }
+bool MappedHostExpertStore::valid_layer(int layer) const {
+    return layer >= 0 && layer < layout_.num_layers;
+}
 
 bool MappedHostExpertStore::valid_kind(MoeTensorKind kind) {
     const int k = static_cast<int>(kind);
@@ -123,37 +126,90 @@ bool MappedHostExpertStore::init(int device_id, const MappedExpertLayout& layout
 
     if (!opts.allow_zero_copy) return false;  // host-only fallback
 
-    // Zero-copy registration: mapped + portable so any stream/device can read it.
-    cudaError_t reg = cudaHostRegister(region_.ptr, region_.bytes,
-                                       cudaHostRegisterMapped | cudaHostRegisterPortable);
-    if (reg != cudaSuccess) {
-        cudaGetLastError();  // clear the sticky error; fall back to host-only
+    // Zero-copy registration in <= 2 GiB chunks so large slabs (40–90 GiB) do not
+    // hit single-call cudaHostRegister driver limits. Mapped + portable allows any
+    // stream/device to read the slab directly over PCIe without a bounce-copy.
+    constexpr size_t kRegChunk = 2ULL << 30;
+    uint8_t* slab_u8 = static_cast<uint8_t*>(region_.ptr);
+    bool reg_ok = true;
+    for (size_t off = 0; off < region_.bytes; off += kRegChunk) {
+        const size_t len = std::min(kRegChunk, region_.bytes - off);
+        void* chunk_ptr = slab_u8 + off;
+        cudaError_t reg = cudaHostRegister(
+            chunk_ptr, len, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (reg != cudaSuccess) {
+            cudaGetLastError();  // clear sticky error before rollback
+            reg_ok = false;
+            break;
+        }
+        registered_chunks_.push_back(chunk_ptr);
+    }
+
+    auto rollback_reg = [&]() {
+        for (void* chunk_ptr : registered_chunks_) {
+            cudaHostUnregister(chunk_ptr);
+        }
+        registered_chunks_.clear();
+        cudaGetLastError();  // clear any sticky error
+    };
+
+    if (!reg_ok) {
+        rollback_reg();
         return false;
     }
-    region_.cuda_registered = true;
 
-    // Cache the device-visible base pointer. Under UVA this equals the host
-    // pointer; if the query fails we still use the host pointer (valid on device).
+    // Obtain and verify the device-visible base pointer. Never blindly assume
+    // raw host pointers are device-accessible if the query fails.
     void* d_ptr = nullptr;
     cudaError_t dp = cudaHostGetDevicePointer(&d_ptr, region_.ptr, 0);
-    d_slab_ = (dp == cudaSuccess && d_ptr != nullptr)
-                  ? static_cast<const uint8_t*>(d_ptr)
-                  : static_cast<const uint8_t*>(region_.ptr);
+    if (dp != cudaSuccess || d_ptr == nullptr) {
+        rollback_reg();
+        return false;
+    }
+    cudaPointerAttributes attr{};
+    cudaError_t pa = cudaPointerGetAttributes(&attr, d_ptr);
+    const bool attr_ok = (pa == cudaSuccess) && (attr.devicePointer != nullptr);
+    if (!attr_ok) {
+        rollback_reg();
+        return false;
+    }
+
+    d_slab_ = static_cast<const uint8_t*>(d_ptr);
     zero_copy_mapped_ = true;
+
+    // Pre-build the [num_layers] device pointer tables for Gate/Up/Down inside
+    // init() so fill launchers stay 100% capture-safe (zero runtime cudaMalloc).
+    const int L = layout_.num_layers;
+    const size_t table_bytes = sizeof(const uint8_t*) * static_cast<size_t>(L);
+    std::vector<const uint8_t*> host_table(static_cast<size_t>(L), nullptr);
+    for (int k = 0; k < 3; ++k) {
+        const MoeTensorKind kind = static_cast<MoeTensorKind>(k);
+        for (int l = 0; l < L; ++l) {
+            host_table[static_cast<size_t>(l)] = device_layer_base(l, kind);
+        }
+        void* raw = nullptr;
+        HF_CUDA_CHECK(cudaMalloc(&raw, table_bytes));
+        HF_CUDA_CHECK(cudaMemcpy(raw, host_table.data(), table_bytes,
+                                 cudaMemcpyHostToDevice));
+        d_layer_base_tables_[k] = reinterpret_cast<const uint8_t* const*>(raw);
+    }
     return true;
 }
 
 void MappedHostExpertStore::release() {
-    if (region_.ptr != nullptr) {
-        // free_hugepage calls cudaHostUnregister when cuda_registered is set.
-        HostHugePageDma::free_hugepage(region_);
-    }
-    // Free any cached device pointer tables built by device_layer_bases().
     for (auto& t : d_layer_base_tables_) {
         if (t != nullptr) {
             cudaFree(const_cast<const uint8_t**>(t));
             t = nullptr;
         }
+    }
+    for (void* chunk_ptr : registered_chunks_) {
+        cudaHostUnregister(chunk_ptr);
+    }
+    registered_chunks_.clear();
+    if (region_.ptr != nullptr) {
+        // region_.cuda_registered stays false because we manage chunked unregister above.
+        HostHugePageDma::free_hugepage(region_);
     }
     d_slab_ = nullptr;
     zero_copy_mapped_ = false;
@@ -210,26 +266,28 @@ const uint8_t* MappedHostExpertStore::device_layer_base(int layer, MoeTensorKind
 const uint8_t* const* MappedHostExpertStore::device_layer_bases(MoeTensorKind kind) const {
     if (!zero_copy_mapped_ || d_slab_ == nullptr) return nullptr;
     if (!valid_kind(kind)) return nullptr;
-
     const int idx = static_cast<int>(kind);
-    if (idx < 0 || idx > 2) return nullptr;
+    return (idx >= 0 && idx < 3) ? d_layer_base_tables_[idx] : nullptr;
+}
 
-    // Build once, cache for the store's lifetime. Stream-ordered allocation keeps
-    // this capture-safe so the fill launchers can call it inside a CUDA graph.
-    if (d_layer_base_tables_[idx] == nullptr) {
-        const int L = layout_.num_layers;
-        const size_t bytes = sizeof(const uint8_t*) * static_cast<size_t>(L);
-        void* raw = nullptr;
-        HF_CUDA_CHECK(cudaMallocAsync(&raw, bytes, /*stream=*/nullptr));
-        std::vector<const uint8_t*> host_table(static_cast<size_t>(L), nullptr);
-        for (int l = 0; l < L; ++l)
-            host_table[l] = device_layer_base(l, kind);
-        HF_CUDA_CHECK(cudaMemcpyAsync(raw, host_table.data(), bytes,
-                                      cudaMemcpyHostToDevice, /*stream=*/nullptr));
-        HF_CUDA_CHECK(cudaStreamSynchronize(nullptr));  // make table readable before first kernel
-        d_layer_base_tables_[idx] = reinterpret_cast<const uint8_t* const*>(raw);
+namespace {
+
+__global__ void mapped_probe_copy_kernel(const uint8_t* __restrict__ src,
+                                         uint8_t* __restrict__ dst, size_t n) {
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += stride) {
+        dst[i] = src[i];
     }
-    return d_layer_base_tables_[idx];
+}
+
+}  // namespace
+
+void launch_mapped_probe_copy(const uint8_t* d_src, uint8_t* d_dst,
+                              size_t n_bytes, cudaStream_t stream) {
+    if (n_bytes == 0 || !d_src || !d_dst) return;
+    mapped_probe_copy_kernel<<<4, 256, 0, stream>>>(d_src, d_dst, n_bytes);
+    HF_CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace hf
