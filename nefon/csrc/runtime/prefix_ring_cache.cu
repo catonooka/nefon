@@ -777,6 +777,78 @@ Hash128 PrefixRingCache::chain_hash(const int64_t* tokens, int n_blocks) {
     return h;
 }
 
+bool PrefixRingCache::has_resident_kv(const Hash128& hash) const {
+    if (!enabled_ || hash.is_zero()) return false;
+    auto it = entries_.find(hash);
+    return it != entries_.end() && kv_slot_live(it->second);
+}
+
+bool PrefixRingCache::install_prefetched_kv_chunk(const Hash128& hash, const uint8_t* payload,
+                                                  const PrefixDiskSpill::KvDiskMeta& meta) {
+    if (!enabled_ || hash.is_zero() || payload == nullptr || kv_chunk_bytes_ == 0) return false;
+    auto it = entries_.find(hash);
+    if (it != entries_.end() && kv_slot_live(it->second)) return false;
+
+    const int ks = alloc_kv_slot_locked();
+    if (ks < 0) return false;
+    kv_slot_gen_[ks] = 0; // invalidate victim before overwriting its host buffer
+    uint8_t* dst = kv_pool_base_ + static_cast<size_t>(ks) * kv_chunk_bytes_;
+    std::memcpy(dst, payload, kv_chunk_bytes_);
+
+    const uint64_t kg = ++gen_counter_;
+    kv_slot_gen_[ks] = kg;
+    kv_slot_owner_[ks] = hash;
+    kv_slot_epoch_[ks] = ++access_epoch_;
+    kv_slot_hits_[ks] = 1;
+    kv_slot_pinned_[ks] = 0;
+    kv_slot_has_exact_mask_[ks] = meta.has_exact_mask ? 1 : 0;
+    std::memcpy(&kv_slot_exact_mask_[static_cast<size_t>(ks) * 8], meta.exact_mask, 8 * sizeof(uint64_t));
+
+    if (it == entries_.end()) {
+        auto [ins_it, inserted] = entries_.try_emplace(hash);
+        (void)inserted;
+        ImprintEntry& e = ins_it->second;
+        e.hash = hash;
+        e.parent_hash = meta.parent_hash;
+        e.prefix_len = meta.prefix_tokens;
+        e.state_slot = -1;
+        e.state_gen = 0;
+        e.kv_slot = ks;
+        e.kv_gen = kg;
+        e.kv_has_exact_mask = meta.has_exact_mask;
+    } else {
+        ImprintEntry& e = it->second;
+        if (e.parent_hash.is_zero() && !meta.parent_hash.is_zero()) e.parent_hash = meta.parent_hash;
+        if (e.prefix_len == 0) e.prefix_len = meta.prefix_tokens;
+        e.kv_slot = ks;
+        e.kv_gen = kg;
+        if (meta.has_exact_mask) e.kv_has_exact_mask = true;
+    }
+    prefetch_warmed_chunks_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+size_t PrefixRingCache::prefetch_blocks_from_disk(const int64_t* tokens, int total_len,
+                                                  const std::atomic<bool>* stop) {
+    if (!enabled_ || !spill_.enabled() || tokens == nullptr || total_len <= BLOCK_TOKENS) return 0;
+    const int num_blocks = (total_len - 1) / BLOCK_TOKENS;
+    size_t warmed = 0;
+    Hash128 h{};
+    for (int i = 0; i < num_blocks; ++i) {
+        if (stop && stop->load(std::memory_order_relaxed)) break;
+        h = blake3_128_chain(h, tokens + static_cast<size_t>(i) * BLOCK_TOKENS, BLOCK_TOKENS);
+        if (has_resident_kv(h)) continue;
+        PrefixDiskSpill::KvDiskMeta km{};
+        if (!spill_.has_kv(h, &km)) continue;
+        if (stop && stop->load(std::memory_order_relaxed)) break;
+        std::vector<uint8_t> payload(kv_chunk_bytes_);
+        if (!spill_.read_kv(h, payload.data(), payload.size(), &km)) continue;
+        if (stop && stop->load(std::memory_order_relaxed)) break;
+        if (install_prefetched_kv_chunk(h, payload.data(), km)) ++warmed;
+    }
+    return warmed;
+}
+
 void PrefixRingCache::pack_exact_mask_512(const uint8_t* bytes_512, uint64_t out_mask[8]) {
     if (!bytes_512) {
         for (int w = 0; w < 8; ++w) out_mask[w] = ~0ULL;

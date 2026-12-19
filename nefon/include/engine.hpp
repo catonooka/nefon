@@ -3,7 +3,9 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <algorithm>
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -14,6 +16,7 @@
 #include "model_weights.cuh"
 #include "kernel_contract.cuh"
 #include "prefix_ring_cache.cuh"
+#include "cache_scout.hpp"
 #include "sampler_248k.cuh"
 #include "dfly2_drafter.cuh"
 #include "qwen4_dflash2.cuh"
@@ -34,7 +37,7 @@ struct RequestCancelled : std::runtime_error {
 // Standalone Single-GPU Hybrid Inference Engine (HyperFold-3090)
 class HyperFoldEngine {
 public:
-    HyperFoldEngine() = default;
+    HyperFoldEngine();
     ~HyperFoldEngine();
 
     HyperFoldEngine(const HyperFoldEngine&) = delete;
@@ -304,6 +307,17 @@ public:
     int  lora_rank() const { return weights_.lora_rank; }
     double vram_lora_mib() const { return double(weights_.total_lora_bytes) / (1024.0 * 1024.0); }
     const PrefixRingCache& prefix_ring() const { return prefix_ring_; }
+
+    // --- CacheScout: non-blocking NVMe->RAM prefix warm-up ---
+    // Computes block hashes for `prompt_tokens` and queues spilled 2,048-token KV chunks on a
+    // single background worker (deduplicated in-flight). Never touches GPU memory/streams and
+    // never holds inference locks during disk I/O. Returns tokens covered by queued blocks
+    // (0 when NEFON_CACHE_SCOUT=0, no L3 spill, or the prompt has no full block).
+    size_t prefetch_prefix_async(const std::vector<int64_t>& prompt_tokens);
+    // Stop/join the background prefetch worker and drop pending block hashes.
+    void stop_prefetch_async();
+    // Server wires its inference lock here so RAM-ring installs run only while inference is idle.
+    void set_prefetch_install_gate(std::function<void(const std::function<void()>&)> gate);
     bool has_tier2_kv() const { return tier2_kv_.enabled; }
     int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
 
@@ -613,6 +627,12 @@ private:
     void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
 
+    // CacheScout worker + install gate (gate serializes only brief host-RAM ring installs).
+    void prefetch_one_block_(const Hash128& hash, const std::atomic<bool>& stop);
+    void run_prefetch_gate_(const std::function<void()>& fn);
+    CacheScout cache_scout_;
+    mutable std::mutex prefetch_gate_mtx_;
+    std::function<void(const std::function<void()>&)> prefetch_install_gate_;
     bool initialized_ = false;
 };
 

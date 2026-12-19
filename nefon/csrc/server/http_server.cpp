@@ -9,6 +9,8 @@
 #include "httplib.h"
 #include "json.hpp"
 #include "web_tools.hpp"
+#include "cache_scout.hpp"
+#include "prefix_telemetry.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -81,6 +83,22 @@ static int json_int_or(const nlohmann::json& obj, const char* key, int def) {
     auto it = obj.find(key);
     if (it != obj.end() && it->is_number_integer()) return it->get<int>();
     return def;
+}
+
+static void set_prefix_hit_headers(httplib::Response& res, size_t prompt_tokens, int hit) {
+    const size_t hit_tokens = hit > 0 ? static_cast<size_t>(hit) : 0;
+    res.set_header("X-Nefon-Prefix-Hit", std::to_string(hit_tokens));
+    res.set_header("X-Nefon-Prefix-Prompt", std::to_string(prompt_tokens));
+    res.set_header("X-Nefon-Prefix-Class", prefix_hit_class_name(classify_prefix_hit(prompt_tokens, hit_tokens)));
+}
+
+static std::string prefix_hit_log_tag(size_t prompt_tokens, int hit) {
+    const size_t hit_tokens = hit > 0 ? static_cast<size_t>(hit) : 0;
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "hit_pct=%.1f class=%s",
+                  prefix_hit_ratio(prompt_tokens, hit_tokens) * 100.0,
+                  prefix_hit_class_name(classify_prefix_hit(prompt_tokens, hit_tokens)));
+    return std::string(buf);
 }
 
 static inline bool prefix_diff_log_enabled() {
@@ -622,7 +640,8 @@ void OpenAiHttpServer::record_request(size_t in, int hit, int out, double prefil
     // out == 0: the client was gone when the first token was ready (the prefill still ran in full).
     if (out == 0) ++stats_.zero_output;
     stats_.prompt_tokens += in;
-    stats_.prefix_hit_tokens += hit;
+    const size_t hit_tokens = hit > 0 ? static_cast<size_t>(hit) : 0;
+    stats_.record(in, hit_tokens);
     stats_.output_tokens += out;
     stats_.reasoning_tokens += reasoning;
     stats_.prefill_us += static_cast<uint64_t>(prefill_ms * 1000.0);
@@ -643,7 +662,7 @@ void OpenAiHttpServer::record_request(size_t in, int hit, int out, double prefil
     rec.id = req_id;
     rec.api = api ? api : "openai";
     rec.in_tokens = in;
-    rec.prefix_hit = hit > 0 ? static_cast<size_t>(hit) : 0;
+    rec.prefix_hit = hit_tokens;
     rec.out_tokens = out > 0 ? static_cast<size_t>(out) : 0;
     rec.prefill_ms = prefill_ms;
     rec.decode_ms = decode_ms;
@@ -999,6 +1018,7 @@ struct OpenAiHttpServer::BatchScheduler {
 
 OpenAiHttpServer::~OpenAiHttpServer() {
     if (scheduler_) scheduler_->stop_and_join();
+    engine_.stop_prefetch_async();
 }
 
 void OpenAiHttpServer::run() {
@@ -1016,6 +1036,16 @@ void OpenAiHttpServer::run() {
     svr.set_write_timeout(600, 0);
     svr.set_keep_alive_timeout(30);
     svr.set_payload_max_length(64ULL << 20); // 64 MiB JSON body for 400K..2M prompts
+
+    // CacheScout installs host-RAM ring slots only while inference is idle; disk I/O runs unlocked.
+    engine_.set_prefetch_install_gate([this](const std::function<void()>& fn) {
+        std::lock_guard<std::mutex> lk(gen_mtx_);
+        fn();
+    });
+    struct PrefetchStopGuard {
+        HyperFoldEngine& e;
+        ~PrefetchStopGuard() { e.stop_prefetch_async(); }
+    } prefetch_stop_guard{engine_};
 
     if (engine_.max_batch_slots() > 1) {
         scheduler_ = std::make_unique<BatchScheduler>(*this);
@@ -1105,6 +1135,8 @@ void OpenAiHttpServer::run() {
                 {"state_live", engine_.prefix_ring().live_state_slots()},
                 {"state_slots", engine_.prefix_ring().num_state_slots()},
                 {"spill_enabled", engine_.prefix_ring().disk_spill().enabled()},
+                {"cache_scout_enabled", cache_scout_env_enabled()},
+                {"prefetch_warmed_chunks", engine_.prefix_ring().prefetch_warmed_chunks()},
                 {"l3_hits", engine_.prefix_ring().disk_spill().l3_kv_hits()},
                 {"l3_spills", engine_.prefix_ring().disk_spill().l3_spills()},
                 {"spill_mib", std::round(engine_.prefix_ring().disk_spill().total_bytes() / 104857.6) / 10.0},
@@ -1125,7 +1157,14 @@ void OpenAiHttpServer::run() {
                 {"errors", err_count_.load()},
                 {"cancelled", s.cancelled.load()},
                 {"prompt_tokens", s.prompt_tokens.load()},
-                {"prefix_hit_tokens", s.prefix_hit_tokens.load()},
+                {"prefix_hit_tokens", s.prefix_hit_tokens_total.load()},
+                {"prefix_prompt_tokens_total", s.prefix_prompt_tokens_total.load()},
+                {"prefix_hit_tokens_total", s.prefix_hit_tokens_total.load()},
+                {"prefix_full_hits", s.prefix_full_hits.load()},
+                {"prefix_cold", s.prefix_cold.load()},
+                {"prefix_mismatch_early", s.prefix_mismatch_early.load()},
+                {"prefix_mismatch_late", s.prefix_mismatch_late.load()},
+                {"prefix_hit_ratio", s.ratio()},
                 {"output_tokens", s.output_tokens.load()},
                 {"reasoning_tokens", s.reasoning_tokens.load()},
                 {"prefill_s", s.prefill_us.load() / 1e6},
@@ -1168,6 +1207,9 @@ void OpenAiHttpServer::run() {
                 }
                 if (vision_ && vision_->loaded()) {
                     f.push_back("vision_tower");
+                }
+                if (cache_scout_env_enabled()) {
+                    f.push_back("cache_scout");
                 }
                 if (lsa_memory_) {
                     f.push_back("lsa_memory_v1");
@@ -1264,7 +1306,13 @@ void OpenAiHttpServer::run() {
         metric("counter", "requests_cancelled_total", "Requests cancelled by a client disconnect mid-run.", double(s.cancelled.load()));
         metric("counter", "requests_zero_output_total", "Completed requests with no output token (client left during prefill).", double(s.zero_output.load()));
         metric("counter", "prompt_tokens_total", "Prompt tokens received.", double(s.prompt_tokens.load()));
-        metric("counter", "prefix_hit_tokens_total", "Prompt tokens restored from a cache instead of prefilled.", double(s.prefix_hit_tokens.load()));
+        metric("counter", "prefix_prompt_tokens_total", "Prompt tokens evaluated for prefix-cache hit classification.", double(s.prefix_prompt_tokens_total.load()));
+        metric("counter", "prefix_hit_tokens_total", "Prompt tokens restored from a cache instead of prefilled.", double(s.prefix_hit_tokens_total.load()));
+        metric("counter", "prefix_full_hits_total", "Requests whose restored prefix was a full hit (>=95% or within 16 tokens).", double(s.prefix_full_hits.load()));
+        metric("counter", "prefix_cold_total", "Requests with a cold prefix cache (0..63 hit tokens).", double(s.prefix_cold.load()));
+        metric("counter", "prefix_mismatch_early_total", "Requests with an early prefix mismatch (<25% hit).", double(s.prefix_mismatch_early.load()));
+        metric("counter", "prefix_mismatch_late_total", "Requests with a late prefix mismatch (25%..<95% hit).", double(s.prefix_mismatch_late.load()));
+        metric("gauge", "prefix_hit_ratio", "Aggregate restored prompt-token ratio across completed requests.", s.ratio());
         const uint64_t out_toks = s.output_tokens.load();
         const uint64_t reas_toks = s.reasoning_tokens.load();
         metric("counter", "output_tokens_total", "Tokens generated.", double(out_toks));
@@ -1303,6 +1351,65 @@ void OpenAiHttpServer::run() {
             cfg_.max_context_override,
             static_cast<int64_t>(std::time(nullptr)));
         res.set_content(j.dump(), "application/json");
+    });
+
+    // CacheScout async NVMe->RAM prefix warm-up. Returns immediately; disk I/O runs on the
+    // engine's background worker and never holds inference locks. NEFON_CACHE_SCOUT=0 opts out.
+    svr.Post("/v1/cache/prefetch", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto disabled = [&]() {
+            res.status = 200;
+            res.set_content(nlohmann::json{{"ok", true}, {"enabled", false}}.dump(), "application/json");
+        };
+        if (!cache_scout_env_enabled()) {
+            disabled();
+            return;
+        }
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception&) {
+            disabled();
+            return;
+        }
+        if (!body.is_object() || !body.contains("messages") || !body["messages"].is_array() ||
+            body["messages"].empty() || count_visual_blocks(body["messages"]) > 0) {
+            disabled();
+            return;
+        }
+        try {
+            nlohmann::json tools = (body.contains("tools") && body["tools"].is_array())
+                ? body["tools"] : nlohmann::json::array();
+            ChatEncodeOptions copts;
+            copts.add_generation_prompt = true;
+            const nlohmann::json* ctk = (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object())
+                ? &body["chat_template_kwargs"] : nullptr;
+            if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
+                copts.enable_thinking = body["enable_thinking"].get<bool>();
+            } else if (ctk && ctk->contains("enable_thinking") && (*ctk)["enable_thinking"].is_boolean()) {
+                copts.enable_thinking = (*ctk)["enable_thinking"].get<bool>();
+            }
+            if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
+                copts.reasoning_effort = body["reasoning_effort"].get<std::string>();
+            } else if (ctk && ctk->contains("reasoning_effort") && (*ctk)["reasoning_effort"].is_string()) {
+                copts.reasoning_effort = (*ctk)["reasoning_effort"].get<std::string>();
+            }
+            if (body.contains("preserve_thinking") && body["preserve_thinking"].is_boolean()) {
+                copts.preserve_thinking = body["preserve_thinking"].get<bool>();
+            } else if (ctk && ctk->contains("preserve_thinking") && (*ctk)["preserve_thinking"].is_boolean()) {
+                copts.preserve_thinking = (*ctk)["preserve_thinking"].get<bool>();
+            }
+            const std::vector<int64_t> pids = chat_.render_tokens(body["messages"], tools, copts);
+            const size_t queued_tokens = pids.empty() ? 0 : engine_.prefetch_prefix_async(pids);
+            if (queued_tokens == 0) {
+                disabled();
+                return;
+            }
+            res.status = 202;
+            res.set_content(nlohmann::json{{"ok", true}, {"queued_tokens", queued_tokens}, {"enabled", true}}.dump(),
+                            "application/json");
+        } catch (const std::exception&) {
+            disabled();
+        }
     });
 
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
@@ -1592,14 +1699,16 @@ void OpenAiHttpServer::run() {
                             {"avg_accepted", spec_steps > 0 ? double(spec_accepted) / spec_steps : 0.0}
                         }}
                     };
+                    set_prefix_hit_headers(res, job->prompt_ids.size(), restored);
                     res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(prefix_first_diff));
                     res.set_content(resp.dump(), "application/json");
                     record_request(job->prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                    spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
                                    rseq, "openai", false);
                     std::fprintf(stderr,
-                        "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d bat=%d acc=%.2f | T=%.2f stream=0\n",
-                        static_cast<unsigned long long>(rseq), job->prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms,
+                        "[Req #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d bat=%d acc=%.2f | T=%.2f stream=0\n",
+                        static_cast<unsigned long long>(rseq), job->prompt_ids.size(), restored,
+                        prefix_hit_log_tag(job->prompt_ids.size(), restored).c_str(), out_tokens, dec_tps, prefill_ms,
                         spec_steps, m1_steps, batch_steps,
                         spec_steps > 0 ? double(spec_accepted) / spec_steps : 0.0, double(job->sp.temperature));
                 } catch (const RequestCancelled&) {
@@ -1800,14 +1909,16 @@ void OpenAiHttpServer::run() {
                         {"avg_accepted", spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0}
                     }}
                 };
+                set_prefix_hit_headers(res, prompt_ids.size(), restored);
                 res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
                 res.set_content(resp.dump(), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
                                rseq, "openai", false);
                 std::fprintf(stderr,
-                    "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=0%s\n",
-                    static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms,
+                    "[Req #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=0%s\n",
+                    static_cast<unsigned long long>(rseq), prompt_ids.size(), restored,
+                    prefix_hit_log_tag(prompt_ids.size(), restored).c_str(), out_tokens, dec_tps, prefill_ms,
                     spec.total_spec_steps, spec.total_m1_steps,
                     spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0,
                     double(sp.temperature), visual_ms_tag(has_visuals, visual_ms).c_str());
@@ -2039,8 +2150,9 @@ void OpenAiHttpServer::run() {
                                        spec_steps, spec_accepted, m1_steps + batch_steps, finish_reason, false, 0,
                                        rseq, "openai", true);
                         std::fprintf(stderr,
-                            "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d bat=%d acc=%.2f | T=%.2f stream=1\n",
-                            static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms,
+                            "[Req #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d bat=%d acc=%.2f | T=%.2f stream=1\n",
+                            static_cast<unsigned long long>(rseq), pids.size(), restored,
+                            prefix_hit_log_tag(pids.size(), restored).c_str(), out_tokens, dec_tps, prefill_ms,
                             spec_steps, m1_steps, batch_steps,
                             spec_steps > 0 ? double(spec_accepted) / spec_steps : 0.0, double(job->sp.temperature));
                     } catch (const RequestCancelled&) {
@@ -2351,8 +2463,9 @@ void OpenAiHttpServer::run() {
                                    spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, finish_reason, think.fired, think.used,
                                    rseq, "openai", true);
                     std::fprintf(stderr,
-                        "[Req #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=1\n",
-                        static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms,
+                        "[Req #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | spec=%d m1=%d acc=%.2f | T=%.2f stream=1\n",
+                        static_cast<unsigned long long>(rseq), pids.size(), restored,
+                        prefix_hit_log_tag(pids.size(), restored).c_str(), out_tokens, dec_tps, prefill_ms,
                         spec.total_spec_steps, spec.total_m1_steps,
                         spec.total_spec_steps > 0 ? double(spec.total_accepted) / spec.total_spec_steps : 0.0,
                         double(sp.temperature));
@@ -2736,14 +2849,16 @@ void OpenAiHttpServer::run() {
                         {"output_tokens", out_tokens}
                     }}
                 };
+                set_prefix_hit_headers(res, prompt_ids.size(), restored);
                 res.set_header("X-Nefon-Prefix-First-Diff", std::to_string(last_prefix_first_diff_.load(std::memory_order_relaxed)));
                 res.set_content(resp.dump(), "application/json");
                 record_request(prompt_ids.size(), restored, out_tokens, prefill_ms, decode_ms,
                                spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
                                rseq, "anthropic", false);
                 std::fprintf(stderr,
-                    "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=0%s\n",
-                    static_cast<unsigned long long>(rseq), prompt_ids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str(), visual_ms_tag(has_visuals, visual_ms).c_str());
+                    "[Anthropic #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=0%s\n",
+                    static_cast<unsigned long long>(rseq), prompt_ids.size(), restored,
+                    prefix_hit_log_tag(prompt_ids.size(), restored).c_str(), out_tokens, dec_tps, prefill_ms, stop_reason.c_str(), visual_ms_tag(has_visuals, visual_ms).c_str());
             if (has_visuals) std::fprintf(stderr, "[Anthropic #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
             } catch (const RequestCancelled&) {
                 ++stats_.cancelled;
@@ -3093,8 +3208,9 @@ void OpenAiHttpServer::run() {
                                    spec.total_spec_steps, spec.total_accepted, spec.total_m1_steps, stop_reason, think.fired, think.used,
                                    rseq, "anthropic", true);
                     std::fprintf(stderr,
-                        "[Anthropic #%llu] in=%zu(hit=%d) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=1\n",
-                        static_cast<unsigned long long>(rseq), pids.size(), restored, out_tokens, dec_tps, prefill_ms, stop_reason.c_str());
+                        "[Anthropic #%llu] in=%zu(hit=%d %s) out=%d dec=%.1f tok/s | prefill=%.0fms | stop=%s stream=1\n",
+                        static_cast<unsigned long long>(rseq), pids.size(), restored,
+                        prefix_hit_log_tag(pids.size(), restored).c_str(), out_tokens, dec_tps, prefill_ms, stop_reason.c_str());
                 if (has_visuals) std::fprintf(stderr, "[Anthropic #%llu] visual: decode+embed %.0fms\n", static_cast<unsigned long long>(rseq), visual_ms);
                 } catch (const RequestCancelled&) {
                     ++stats_.cancelled;

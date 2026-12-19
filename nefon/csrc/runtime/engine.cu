@@ -726,12 +726,18 @@ static void build_seeded_islands_from_tiles(
 
 } // namespace
 
+HyperFoldEngine::HyperFoldEngine()
+    : cache_scout_([this](const Hash128& h, const std::atomic<bool>& stop) {
+          prefetch_one_block_(h, stop);
+      }) {}
+
 HyperFoldEngine::~HyperFoldEngine() {
     release();
 }
 
 void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConfig& cfg) {
     release();
+    cache_scout_.reset();
     cfg_ = cfg;
     HF_CUDA_CHECK(cudaSetDevice(cfg_.device_id));
     if (const char* cs = std::getenv("HF_PREFILL_CHUNK")) {
@@ -1441,6 +1447,7 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
 }
 
 void HyperFoldEngine::release() {
+    stop_prefetch_async();
     destroy_m1_graphs();
     for (int i = 0; i < M1_PKT_RING; ++i) {
         if (ev_m1_dma_[i]) { cudaEventDestroy(ev_m1_dma_[i]); ev_m1_dma_[i] = nullptr; }
@@ -1471,6 +1478,71 @@ void HyperFoldEngine::release() {
     d_photon_gdn_anchor_f16_ = nullptr;
     has_photon_gdn_anchor_   = false;
     initialized_ = false;
+}
+
+void HyperFoldEngine::set_prefetch_install_gate(std::function<void(const std::function<void()>&)> gate) {
+    std::lock_guard<std::mutex> lk(prefetch_gate_mtx_);
+    prefetch_install_gate_ = std::move(gate);
+}
+
+void HyperFoldEngine::stop_prefetch_async() {
+    {
+        std::lock_guard<std::mutex> lk(prefetch_gate_mtx_);
+        prefetch_install_gate_ = nullptr;
+    }
+    cache_scout_.stop();
+}
+
+void HyperFoldEngine::run_prefetch_gate_(const std::function<void()>& fn) {
+    std::function<void(const std::function<void()>&)> gate;
+    {
+        std::lock_guard<std::mutex> lk(prefetch_gate_mtx_);
+        gate = prefetch_install_gate_;
+    }
+    if (gate) gate(fn);
+    else fn();
+}
+
+void HyperFoldEngine::prefetch_one_block_(const Hash128& hash, const std::atomic<bool>& stop) {
+    if (stop.load(std::memory_order_relaxed)) return;
+    PrefixRingCache& ring = prefix_ring_;
+    if (!ring.enabled() || !ring.disk_spill().enabled()) return;
+
+    // Check whether the block is already resident in the RAM ring (under the install gate, no disk I/O).
+    bool resident = false;
+    run_prefetch_gate_([&]() { resident = ring.has_resident_kv(hash); });
+    if (resident || stop.load(std::memory_order_relaxed)) return;
+
+    PrefixDiskSpill::KvDiskMeta meta{};
+    if (!ring.disk_spill().has_kv(hash, &meta)) return;
+    if (stop.load(std::memory_order_relaxed)) return;
+
+    // Disk read happens WITHOUT any inference lock.
+    std::vector<uint8_t> payload(ring.kv_chunk_bytes());
+    if (!ring.disk_spill().read_kv(hash, payload.data(), payload.size(), &meta)) return;
+    if (stop.load(std::memory_order_relaxed)) return;
+
+    // Install into the host RAM ring under the brief install gate (no disk I/O inside).
+    run_prefetch_gate_([&]() { ring.install_prefetched_kv_chunk(hash, payload.data(), meta); });
+}
+
+size_t HyperFoldEngine::prefetch_prefix_async(const std::vector<int64_t>& prompt_tokens) {
+    if (!cache_scout_env_enabled()) return 0;
+    if (!prefix_ring_.enabled() || !prefix_ring_.disk_spill().enabled()) return 0;
+    const int total_len = static_cast<int>(prompt_tokens.size());
+    if (total_len <= PrefixRingCache::BLOCK_TOKENS) return 0;
+    const int num_blocks = (total_len - 1) / PrefixRingCache::BLOCK_TOKENS;
+    std::vector<Hash128> hashes;
+    hashes.reserve(static_cast<size_t>(num_blocks));
+    Hash128 h{};
+    for (int i = 0; i < num_blocks; ++i) {
+        h = blake3_128_chain(h, prompt_tokens.data() + static_cast<size_t>(i) * PrefixRingCache::BLOCK_TOKENS,
+                             PrefixRingCache::BLOCK_TOKENS);
+        hashes.push_back(h);
+    }
+    const size_t accepted = cache_scout_.enqueue_blocks(hashes);
+    if (accepted == 0 && cache_scout_.in_flight_count() == 0) return 0;
+    return static_cast<size_t>(num_blocks) * static_cast<size_t>(PrefixRingCache::BLOCK_TOKENS);
 }
 
 void HyperFoldEngine::disarm_lazy_photon() {

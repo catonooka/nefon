@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "engine.hpp"
+#include "prefix_telemetry.hpp"
 #include "tokenizer.hpp"
 #include "chat_encoder.hpp"
 #include "vision_tower.hpp"
@@ -128,9 +129,9 @@ private:
     std::atomic<bool> busy_{false};
     float calibrated_m1_ms_[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // [0]=<2K, [1]=2K..32K, [2]=32K..128K, [3]=>=128K; guarded by gen_mtx_
     // Cumulative totals for GET /metrics. Times are microseconds so they stay integral atomics.
-    struct Stats {
+    struct Stats : PrefixHitTelemetry {
         std::atomic<uint64_t> completed{0}, cancelled{0}, zero_output{0};
-        std::atomic<uint64_t> prompt_tokens{0}, prefix_hit_tokens{0}, output_tokens{0}, reasoning_tokens{0};
+        std::atomic<uint64_t> prompt_tokens{0}, output_tokens{0}, reasoning_tokens{0};
         std::atomic<uint64_t> prefill_us{0}, decode_us{0}, decode_tokens{0};
         std::atomic<uint64_t> spec_steps{0}, spec_accepted{0}, m1_steps{0}, think_forced{0};
     } stats_;

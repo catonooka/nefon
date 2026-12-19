@@ -309,6 +309,12 @@ if(BUILD_TESTING)
     target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME think_budget COMMAND test_think_budget)
 
+    # Prefix-hit telemetry classifier + CacheScout async prefetch worker (CPU).
+    add_executable(test_prefix_scout tests/test_prefix_scout.cpp)
+    target_include_directories(test_prefix_scout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_prefix_scout PRIVATE Threads::Threads)
+    add_test(NAME prefix_scout COMMAND test_prefix_scout)
+
     # CPU-only: LSA pre-RoPE NEOX inverse rotation roundtrip.
     add_executable(test_lsa_rope_utils tests/test_lsa_rope_utils.cpp)
     target_include_directories(test_lsa_rope_utils PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

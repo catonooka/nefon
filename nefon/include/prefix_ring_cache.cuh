@@ -110,6 +110,18 @@ public:
     PrefixDiskSpill& disk_spill() { return spill_; }
     const PrefixDiskSpill& disk_spill() const { return spill_; }
 
+    // CacheScout helpers: host-RAM ring warm-up from L3 disk spill (pure CPU + disk I/O,
+    // never touches GPU memory/streams). `has_resident_kv` / `install_prefetched_kv_chunk`
+    // require serialization with ring users; the async engine path runs them under its gate.
+    bool has_resident_kv(const Hash128& hash) const;
+    bool install_prefetched_kv_chunk(const Hash128& hash, const uint8_t* payload,
+                                     const PrefixDiskSpill::KvDiskMeta& meta);
+    size_t prefetch_blocks_from_disk(const int64_t* tokens, int total_len,
+                                     const std::atomic<bool>* stop = nullptr);
+    uint64_t prefetch_warmed_chunks() const {
+        return prefetch_warmed_chunks_.load(std::memory_order_relaxed);
+    }
+
     // Pin a boundary (both its KV chunk and state slot, if live) so routine eviction
     // does not drop system/tools prefixes or PHOTON front anchors (capped at <=20% KV / <=25% state).
     void pin_boundary(const Hash128& boundary_hash);
@@ -321,6 +333,7 @@ private:
     mutable std::unordered_map<Hash128, ImprintEntry, Hash128Hasher> entries_;
     mutable PrefixDiskSpill spill_;
     mutable uint64_t dram_chunk_hits_ = 0;
+    mutable std::atomic<uint64_t> prefetch_warmed_chunks_{0};
 
     kvarn::KVarNMode kv_mode_ = kvarn::KVarNMode::OFF;
     size_t kv_chunk_bytes_ = KV_CHUNK_BYTES;
