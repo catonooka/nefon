@@ -31,6 +31,9 @@ struct RequestCancelled : std::runtime_error {
     RequestCancelled() : std::runtime_error("request cancelled: client disconnected") {}
 };
 
+// Cached environment toggle (default on; =0 restores exact baseline).
+bool mtp_idx_reuse_enabled();
+
 // Standalone Single-GPU Hybrid Inference Engine (HyperFold-3090)
 class HyperFoldEngine {
 public:

@@ -188,7 +188,7 @@ if(BUILD_TESTING)
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
-            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu
+            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_mtp_idx_reuse.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -276,6 +276,12 @@ if(BUILD_TESTING)
     add_test(NAME mtp_nanospec COMMAND test_mtp_nanospec)
     set_tests_properties(mtp_nanospec PROPERTIES LABELS "gpu")
 
+    # MTP Step-0 QSA indexer reuse + forced-tool LM-head skip parity (synthetic weights, GPU).
+    add_executable(test_mtp_idx_reuse tests/test_mtp_idx_reuse.cu)
+    target_link_libraries(test_mtp_idx_reuse PRIVATE nefon_core)
+    add_test(NAME mtp_idx_reuse COMMAND test_mtp_idx_reuse)
+    set_tests_properties(mtp_idx_reuse PROPERTIES LABELS "gpu")
+
     # HIP M=1 Split-K / MoE router epilogue fusion parity (fuse=0 vs fuse=1).
     add_executable(test_hip_splitk_fusion tests/test_hip_splitk_fusion.cu)
     target_link_libraries(test_hip_splitk_fusion PRIVATE nefon_core)
@@ -329,6 +335,7 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_ggml_quants.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_qwen4exp_draft.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_hip_qsa_parity.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_mtp_idx_reuse.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_ggml_quants tests/test_ggml_quants.cu)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)

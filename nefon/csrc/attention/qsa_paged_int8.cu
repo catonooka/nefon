@@ -6193,6 +6193,114 @@ void qsa_ring_attend_gate_kernel(
     }
 }
 } // namespace
+// ============================================================================
+// 7b. MTP Step-0 Indexer Reuse: copy the snapshotted Top-512 block list and
+//     ensure every 4-token block that completed between the snapshot base and
+//     the current position (including ring-wrapped physical block ids) is
+//     present. 1 warp, 2 KiB static shared memory (CUDA + HIP portable).
+// ============================================================================
+__global__ __launch_bounds__(32)
+void qsa_idx_reuse_patch_tail_blocks_kernel(
+    const int32_t* __restrict__ snap_blks,  // [QSA_IDX_TOPK_BLOCKS]
+    const int32_t* __restrict__ snap_cnt,   // [1]
+    int32_t* __restrict__ sel_blks,         // [QSA_IDX_TOPK_BLOCKS]
+    int32_t* __restrict__ sel_cnt,          // [1]
+    int base_pos,
+    int past_len,
+    int block_limit,
+    int ring_max_tokens,
+    int ring_sink,
+    int ring_len
+) {
+    constexpr int KMAX = ModelConfig::QSA_IDX_TOPK_BLOCKS; // 512
+    __shared__ int32_t s_blks[KMAX];
+    __shared__ int32_t s_cnt;
+    const int lane = threadIdx.x; // 0..31
+    int n0 = (snap_cnt != nullptr) ? __ldg(snap_cnt) : 0;
+    n0 = (n0 < 0) ? 0 : ((n0 > KMAX) ? KMAX : n0);
+    for (int i = lane; i < KMAX; i += 32) {
+        s_blks[i] = (i < n0) ? __ldg(snap_blks + i) : 0;
+    }
+    if (lane == 0) s_cnt = n0;
+    __syncthreads();
+
+    if (lane == 0) {
+        int n = s_cnt;
+        int first_lb = base_pos >> 2;
+        // Query at past_len sees complete blocks 0..((past_len + 1) >> 2) - 1.
+        const int last_lb = ((past_len + 1) >> 2) - 1;
+        if (first_lb < 0) first_lb = 0;
+        if (last_lb - first_lb + 1 > KMAX) first_lb = last_lb - KMAX + 1;
+        auto map_tail_blk = [&](int lb) -> int {
+            int phys_blk = lb;
+            if (ring_max_tokens > 0) {
+                const int phys_pos = qsa_ring_phys_slot(lb * 4, ring_max_tokens, ring_sink, ring_len);
+                phys_blk = phys_pos >> 2;
+                const int ring_blks = ring_max_tokens >> 2;
+                if (phys_blk < 0 || phys_blk >= ring_blks) return -1;
+            }
+            if (block_limit > 0 && phys_blk >= block_limit) return -1;
+            return phys_blk;
+        };
+        int replace_pos = n0 - 1;
+        for (int lb = first_lb; lb <= last_lb; ++lb) {
+            const int phys_blk = map_tail_blk(lb);
+            if (phys_blk < 0) continue;
+            bool found = false;
+            for (int i = 0; i < n; ++i) {
+                if (s_blks[i] == phys_blk) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) continue;
+            if (n < KMAX) {
+                s_blks[n++] = phys_blk;
+            } else {
+                // Top-512 compaction is ascending in block id, so trailing slots often
+                // hold the most recent tail blocks; skip [first_lb, last_lb] when evicting.
+                while (replace_pos >= 0) {
+                    const int32_t cand = s_blks[replace_pos];
+                    bool is_tail = false;
+                    for (int pb = first_lb; pb <= last_lb; ++pb) {
+                        if (cand == map_tail_blk(pb)) {
+                            is_tail = true;
+                            break;
+                        }
+                    }
+                    if (!is_tail) break;
+                    --replace_pos;
+                }
+                if (replace_pos >= 0) {
+                    s_blks[replace_pos--] = phys_blk;
+                }
+            }
+        }
+        s_cnt = n;
+    }
+    __syncthreads();
+    for (int i = lane; i < KMAX; i += 32) sel_blks[i] = s_blks[i];
+    if (lane == 0) *sel_cnt = s_cnt;
+}
+
+void launch_qsa_idx_reuse_patch_tail_blocks(
+    const int32_t* snap_blks,
+    const int32_t* snap_cnt,
+    int32_t* sel_blks,
+    int32_t* sel_cnt,
+    int base_pos,
+    int past_len,
+    int block_limit,
+    int ring_max_tokens,
+    int ring_sink,
+    int ring_len,
+    cudaStream_t stream
+) {
+    qsa_idx_reuse_patch_tail_blocks_kernel<<<1, 32, 0, stream>>>(
+        snap_blks, snap_cnt, sel_blks, sel_cnt,
+        base_pos, past_len, block_limit, ring_max_tokens, ring_sink, ring_len);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
 
 void launch_qsa_forward(
     const half* x_f16,
@@ -6214,7 +6322,8 @@ void launch_qsa_forward(
     const QsaBatchDesc* batch_desc,
     int kv_base_offset,
     half* idx_raw_override,
-    int hoist_wht_override
+    int hoist_wht_override,
+    int idx_reuse_mode
 ) {
     const bool is_batch      = (batch_desc != nullptr);
     const bool photon_mode_a = (!is_batch && photon != nullptr && photon->skip_layer != nullptr && !photon->mode_b_recgen);
@@ -6556,11 +6665,31 @@ void launch_qsa_forward(
         const int total_graph_blocks = vram_blocks + ((tier2 && tier2->enabled && tier2->has_vram_idx) ? t2_cold_blks : 0);
         const int score_stride = ring_mode ? vram_blocks
             : ((d_past_len != nullptr) ? total_graph_blocks : (max_end_pos >> 2));
-        qsa_indexer_q_norm_rope_kernel<<<dim3(M, 4), 128, 0, stream>>>(
-            idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, past_len, d_past_len, M, pos_scale, pos_bias, d_span_starts, d_branch_b_idx);
+        const bool reuse_requested = (M == 1) && (idx_reuse_mode != 0) &&
+            (kv.idx_reuse_top_blks != nullptr) && (kv.idx_reuse_cnt != nullptr) &&
+            (d_past_len == nullptr) && (d_span_starts == nullptr) &&
+            !is_batch && !coarse_8x && !force_sparse_graph;
+        const bool reuse_from_snapshot = reuse_requested && (idx_reuse_mode == 2) &&
+            (kv.idx_reuse_base_pos >= 0);
+        if (reuse_from_snapshot) {
+            sel_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(M) * 512);
+            sel_cnts = sb.alloc_typed<int32_t>(M);
+            const bool ring_map = kv.ring_enabled();
+            const int block_limit = ring_map ? vram_blocks : (max_end_pos >> 2);
+            qsa_idx_reuse_patch_tail_blocks_kernel<<<1, 32, 0, stream>>>(
+                kv.idx_reuse_top_blks, kv.idx_reuse_cnt,
+                sel_blks, sel_cnts,
+                kv.idx_reuse_base_pos, past_len,
+                block_limit,
+                ring_map ? kv.max_tokens : 0,
+                ring_map ? kv.ring_sink : 0,
+                ring_map ? kv.ring_len : 0);
+        } else {
+            qsa_indexer_q_norm_rope_kernel<<<dim3(M, 4), 128, 0, stream>>>(
+                idx_qk_f32, qsa.idx_q_norm_p1, idx_q_f32, past_len, d_past_len, M, pos_scale, pos_bias, d_span_starts, d_branch_b_idx);
 
-        sel_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(M) * 512);
-        sel_cnts = sb.alloc_typed<int32_t>(M);
+            sel_blks = sb.alloc_typed<int32_t>(static_cast<size_t>(M) * 512);
+            sel_cnts = sb.alloc_typed<int32_t>(M);
 
         if (ring_mode) {
             auto* scores = sb.alloc_typed<float>(static_cast<size_t>(M) * score_stride);
@@ -6918,6 +7047,18 @@ void launch_qsa_forward(
                 }
                 std::fprintf(stderr, "[TOPK pos=%d qsa=%d] cnt=%d front=%d comp=%d tail_old=%d tail_cur=%d | min_sel=%.3f max_comp=%.3f max_cur=%.3f\n",
                              past_len, qsa_ord, h_cnt, n_front, n_comp, n_tail_old, n_tail_cur, min_sel, max_comp, max_cur);
+            }
+        }
+            if (reuse_requested && idx_reuse_mode == 1) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    kv.idx_reuse_top_blks, sel_blks,
+                    static_cast<size_t>(ModelConfig::QSA_IDX_TOPK_BLOCKS) * sizeof(int32_t),
+                    cudaMemcpyDeviceToDevice, stream));
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    kv.idx_reuse_cnt, sel_cnts, sizeof(int32_t),
+                    cudaMemcpyDeviceToDevice, stream));
+                kv.idx_reuse_base_pos = past_len;
+                kv.idx_reuse_num_blks = ModelConfig::QSA_IDX_TOPK_BLOCKS;
             }
         }
     }
