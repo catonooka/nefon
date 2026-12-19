@@ -645,6 +645,33 @@ void launch_mtp_single_step(
     cudaStream_t stream,
     int32_t* d_out_tok_i32 = nullptr
 );
+
+// Zero-copy GPU BF16 embedding gather for the fast MTP draft token chain.
+void launch_mtp_embed_gather_bf16(
+    const __nv_bfloat16* emb_table_dev,
+    const int32_t* d_token_id,
+    __nv_bfloat16* out_row_bf16,
+    int vocab_size,
+    cudaStream_t stream
+);
+
+// Zero-sync greedy MTP draft step (NEFON_MTP_FAST_DRAFT): reads the token id from
+// d_token_ids[step], gathers its embedding from a device-accessible table, runs the
+// MTP layer + shared lm_head, and writes the greedy argmax token to d_token_ids[step + 1].
+void launch_mtp_greedy_draft_step(
+    const float* d_in_streams,
+    const __nv_bfloat16* d_emb_table_dev,
+    int32_t* d_token_ids,
+    int step,
+    int mtp_pos,
+    const Qwen4ModelWeights& weights,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_streams,
+    float* d_out_logits,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+);
 void launch_mtp_prefill_chunk(
     const float* d_in_streams,   // [M, 8192] FP32 backbone streams for positions mtp_pos..mtp_pos+M-1
     const int64_t* tokens_next,  // [M] host token IDs for positions mtp_pos+1..mtp_pos+M

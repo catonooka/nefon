@@ -398,6 +398,7 @@ private:
     float*         d_mtp_streams_a_ = nullptr; // [1, 4, 2048] FP32 MTP chain buffer A
     float*         d_mtp_streams_b_ = nullptr; // [1, 4, 2048] FP32 MTP chain buffer B
     float*         d_mtp_logits_    = nullptr; // [1, 248320] FP32 MTP draft logits
+    int32_t*       d_mtp_draft_toks_ = nullptr; // [16] GPU MTP draft token chain (zero-sync fast draft)
     int64_t*       d_spec_draft_    = nullptr; // [8] draft token IDs on GPU
     int64_t*       d_spec_emitted_  = nullptr; // [8] emitted token IDs on GPU
     int32_t*       d_spec_acc_      = nullptr; // [1] accepted draft count on GPU

@@ -55,4 +55,14 @@ void launch_speculative_verify_248k(
     bool per_slot_sub_ids = false
 );
 
+// Greedy argmax over `M` rows of `[M, V]` FP32 logits -> lowest-index winning
+// vocab IDs `[M]` (int32). Single launch, zero scratch.
+void launch_argmax_i32_vocab(
+    const float* d_logits,
+    int32_t* d_out_ids,
+    int M,
+    int V,
+    cudaStream_t stream
+);
+
 } // namespace hf

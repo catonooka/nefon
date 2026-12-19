@@ -157,6 +157,15 @@ static void launch_fast_argmax_vocab(
     argmax_vocab_stage2_kernel<<<1, 128, 0, stream>>>(bvals, bids, out_id, NB);
 }
 
+// Quick Win 4: cached opt-out for the zero-sync GPU MTP draft loop (=0 -> exact per-step-sync baseline).
+static bool mtp_fast_draft_enabled() {
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_MTP_FAST_DRAFT");
+        return s == nullptr || *s == '\0' || std::atoi(s) != 0;
+    }();
+    return enabled;
+}
+
 // Offline PHOTON v3 trace helpers (mean collapse H^(2) -> h_bar, Stream-RMS-Preserving C=8 pool, pack 1152, f32->f16)
 __global__ __launch_bounds__(256)
 void trace_collapse_and_meanpool_c8_kernel(
@@ -999,6 +1008,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_last_mixed_    = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
     d_mtp_streams_a_ = sb.alloc_typed<float>(ModelConfig::HC_FLAT_DIM);
     d_mtp_streams_b_ = sb.alloc_typed<float>(ModelConfig::HC_FLAT_DIM);
+    d_mtp_draft_toks_ = sb.alloc_typed<int32_t>(DualSlotRecurrentState::MAX_VERIFY_TOK);
     d_mtp_logits_    = sb.alloc_typed<float>(ModelConfig::VOCAB_SIZE);
     d_spec_draft_    = sb.alloc_typed<int64_t>(MV);
     d_spec_emitted_  = sb.alloc_typed<int64_t>(MV);
@@ -1469,6 +1479,8 @@ void HyperFoldEngine::release() {
     host_dma_.release();
     arena_.release();
     d_photon_gdn_anchor_f16_ = nullptr;
+    d_mtp_draft_toks_ = nullptr;
+    d_embed_mapped_ = nullptr;
     has_photon_gdn_anchor_   = false;
     initialized_ = false;
 }
@@ -5719,8 +5731,6 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
     const float* cur_streams = d_prev_streams_;
     float* next_streams = d_mtp_streams_a_;
     float* alt_streams  = d_mtp_streams_b_;
-    int64_t cur_tok = pending_token;
-
     SamplingParams draft_greedy{};
     draft_greedy.temperature = 0.0f;
 
@@ -5736,33 +5746,59 @@ SpeculativeAcceptResult HyperFoldEngine::decode_step_speculative_mtp(
         HF_CUDA_CHECK(cudaMemcpyAsync(mtp_kv_.idx_raw_saved, mtp_kv_.idx_raw,
                                       4 * 128 * sizeof(half), cudaMemcpyDeviceToDevice, stream_compute_));
     }
-    for (int k = 0; k < draft_k; ++k) {
-        int64_t d_tok = 0;
-        if (use_nanospec) {
-            auto* d_tok_i32 = reinterpret_cast<int32_t*>(d_argmax_out_);
-            launch_mtp_single_step(
-                cur_streams, cur_tok, mtp_base_pos + k,
-                weights_, host_dma_, mtp_kv_,
-                next_streams, /*d_out_logits=*/nullptr, d_work_scratch_, cublas_, stream_compute_,
-                d_tok_i32);
-            int32_t tok32 = 0;
-            HF_CUDA_CHECK(cudaMemcpyAsync(&tok32, d_tok_i32, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
-            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
-            d_tok = static_cast<int64_t>(tok32);
-        } else {
-            launch_mtp_single_step(
-                cur_streams, cur_tok, mtp_base_pos + k,
-                weights_, host_dma_, mtp_kv_,
-                next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
-            launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
-                                      d_work_scratch_, d_argmax_out_, stream_compute_);
-            HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
-            HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+    const bool fast_draft = mtp_fast_draft_enabled() && d_embed_mapped_ != nullptr &&
+                            d_mtp_draft_toks_ != nullptr &&
+                            (mtp_kv_.ring_enabled() || mtp_base_pos + draft_k <= mtp_kv_.max_tokens);
+    if (fast_draft) {
+        int32_t h_first = static_cast<int32_t>(std::max<int64_t>(
+            0, std::min<int64_t>(pending_token, ModelConfig::VOCAB_SIZE - 1)));
+        int32_t h_toks[DualSlotRecurrentState::MAX_VERIFY_TOK] = {};
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_mtp_draft_toks_, &h_first, sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, stream_compute_));
+        for (int k = 0; k < draft_k; ++k) {
+            launch_mtp_greedy_draft_step(
+                cur_streams, d_embed_mapped_, d_mtp_draft_toks_, k, mtp_base_pos + k,
+                weights_, mtp_kv_, next_streams, use_nanospec ? nullptr : d_mtp_logits_,
+                d_work_scratch_, cublas_, stream_compute_);
+            cur_streams = next_streams;
+            std::swap(next_streams, alt_streams);
         }
-        verify_tokens[k + 1] = d_tok;
-        cur_tok = d_tok;
-        cur_streams = next_streams;
-        std::swap(next_streams, alt_streams);
+        // One D2H transfer + one sync for the whole draft chain (no per-step sync).
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_toks, d_mtp_draft_toks_,
+                                      static_cast<size_t>(draft_k + 1) * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost, stream_compute_));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+        for (int k = 0; k < draft_k; ++k) verify_tokens[k + 1] = static_cast<int64_t>(h_toks[k + 1]);
+    } else {
+        int64_t cur_tok = pending_token;
+        for (int k = 0; k < draft_k; ++k) {
+            int64_t d_tok = 0;
+            if (use_nanospec) {
+                auto* d_tok_i32 = reinterpret_cast<int32_t*>(d_argmax_out_);
+                launch_mtp_single_step(
+                    cur_streams, cur_tok, mtp_base_pos + k,
+                    weights_, host_dma_, mtp_kv_,
+                    next_streams, /*d_out_logits=*/nullptr, d_work_scratch_, cublas_, stream_compute_,
+                    d_tok_i32);
+                int32_t tok32 = 0;
+                HF_CUDA_CHECK(cudaMemcpyAsync(&tok32, d_tok_i32, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+                d_tok = static_cast<int64_t>(tok32);
+            } else {
+                launch_mtp_single_step(
+                    cur_streams, cur_tok, mtp_base_pos + k,
+                    weights_, host_dma_, mtp_kv_,
+                    next_streams, d_mtp_logits_, d_work_scratch_, cublas_, stream_compute_);
+                launch_sample_single_248k(d_mtp_logits_, draft_greedy, step_counter * 16 + k,
+                                          d_work_scratch_, d_argmax_out_, stream_compute_);
+                HF_CUDA_CHECK(cudaMemcpyAsync(&d_tok, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
+                HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
+            }
+            verify_tokens[k + 1] = d_tok;
+            cur_tok = d_tok;
+            cur_streams = next_streams;
+            std::swap(next_streams, alt_streams);
+        }
     }
 
     // 2. Parallel target verification on M = draft_k + 1 tokens!

@@ -188,7 +188,7 @@ if(BUILD_TESTING)
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
-            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu
+            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_mtp_fast_draft.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -287,6 +287,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_ple_decode_parity PRIVATE nefon_core)
     add_test(NAME ple_decode_parity COMMAND test_ple_decode_parity)
     set_tests_properties(ple_decode_parity PROPERTIES LABELS "gpu")
+
+    # Fast MTP draft: zero-sync GPU token chain and BF16 embed gather.
+    add_executable(test_mtp_fast_draft tests/test_mtp_fast_draft.cu)
+    target_link_libraries(test_mtp_fast_draft PRIVATE nefon_core)
+    add_test(NAME mtp_fast_draft COMMAND test_mtp_fast_draft)
+    set_tests_properties(mtp_fast_draft PROPERTIES LABELS "gpu")
 
     # DFlash2 fused Q8 K/V projection decode parity for M = 1..8 against baseline.
     add_executable(test_df2_fused_kv tests/test_df2_fused_kv.cu)

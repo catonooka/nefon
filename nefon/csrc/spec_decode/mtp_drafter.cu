@@ -203,6 +203,25 @@ void mtp_combine_streams_kernel(
     streams_out[idx] = h_f32[idx] + e_f32[m * D + d];
 }
 
+// Zero-copy GPU BF16 embedding gather for the MTP draft token chain: reads the token id
+// from device memory (clamped to [0, vocab_size-1]) and copies one HIDDEN_SIZE BF16 row.
+__global__ __launch_bounds__(256)
+void mtp_gather_embed_bf16_kernel(
+    const __nv_bfloat16* __restrict__ table, // [V, 2048] device buffer or device-mapped host table
+    const int32_t* __restrict__ d_token_id,  // [1]
+    __nv_bfloat16* __restrict__ out,         // [2048]
+    int vocab_size
+) {
+    constexpr int D = ModelConfig::HIDDEN_SIZE;
+    int32_t tok = *d_token_id;
+    if (tok < 0) tok = 0;
+    if (tok >= vocab_size) tok = vocab_size - 1;
+    for (int d = threadIdx.x * 8; d < D; d += 256 * 8) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(table + static_cast<size_t>(tok) * D + d));
+        *reinterpret_cast<uint4*>(out + d) = v;
+    }
+}
+
 } // namespace
 
 // Allocate a compact 1-layer QSA KV cache for the temporary M2 MTP drafter (16,384 tokens = ~18 MiB)
@@ -256,22 +275,35 @@ void init_mtp_kv_cache(QsaPagedKvCache& mtp_kv, StaticGpuArena& arena, int max_t
     }
 }
 
-// Run 1 autoregressive MTP draft step:
-//   Input: `d_in_streams` [4, 2048] FP32 + `token_id` (embedded via HugePage host table)
-//   Output: `d_out_streams` [4, 2048] FP32 (for chaining next draft step) + `d_out_logits` [248320] FP32
-void launch_mtp_single_step(
+void launch_mtp_embed_gather_bf16(
+    const __nv_bfloat16* emb_table_dev,
+    const int32_t* d_token_id,
+    __nv_bfloat16* out_row_bf16,
+    int vocab_size,
+    cudaStream_t stream
+) {
+    if (emb_table_dev == nullptr || d_token_id == nullptr || out_row_bf16 == nullptr) {
+        throw std::runtime_error("launch_mtp_embed_gather_bf16: null argument");
+    }
+    if (vocab_size <= 0) return;
+    mtp_gather_embed_bf16_kernel<<<1, 256, 0, stream>>>(emb_table_dev, d_token_id, out_row_bf16, vocab_size);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+static void launch_mtp_step_core(
     const float* d_in_streams,
-    int64_t token_id,
+    const __nv_bfloat16* host_emb_row,
+    const __nv_bfloat16* emb_table_dev,
+    const int32_t* d_tok_dev,
     int mtp_pos,
     const Qwen4ModelWeights& weights,
-    const HostHugePageDma& host_dma,
     QsaPagedKvCache& mtp_kv,
     float* d_out_streams,
     float* d_out_logits,
+    int32_t* d_out_tok_i32,
     void* scratch,
     cublasHandle_t cublas,
-    cudaStream_t stream,
-    int32_t* d_out_tok_i32
+    cudaStream_t stream
 ) {
     if (!weights.mtp.loaded || mtp_pos < 0) return;
     if (!mtp_kv.ring_enabled() && mtp_pos >= mtp_kv.max_tokens) return;
@@ -287,15 +319,16 @@ void launch_mtp_single_step(
     auto* d_post_b    = sb.alloc_typed<float>(ModelConfig::HC_MULT);
     void* work        = sb.alloc(32ULL << 20);
 
-    // 1. Copy 4 KB BF16 token embedding from 2MB HugePages host DRAM -> GPU
-    const int64_t tid_clamped = std::max<int64_t>(0, std::min<int64_t>(token_id, ModelConfig::VOCAB_SIZE - 1));
-    const __nv_bfloat16* emb_table = host_dma.embed_table_ptr();
-    if (emb_table != nullptr) {
-        const __nv_bfloat16* h_emb = emb_table + static_cast<size_t>(tid_clamped) * ModelConfig::HIDDEN_SIZE;
-        HF_CUDA_CHECK(cudaMemcpyAsync(d_emb_bf16, h_emb, ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16),
+    // 1. Fill 4 KB BF16 token embedding (GPU zero-copy gather, HugePage host->device copy, or zero-fill).
+    if (emb_table_dev != nullptr) {
+        launch_mtp_embed_gather_bf16(emb_table_dev, d_tok_dev, d_emb_bf16, ModelConfig::VOCAB_SIZE, stream);
+    } else if (host_emb_row != nullptr) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_emb_bf16, host_emb_row,
+                                      ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16),
                                       cudaMemcpyHostToDevice, stream));
     } else {
-        HF_CUDA_CHECK(cudaMemsetAsync(d_emb_bf16, 0, ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16), stream));
+        HF_CUDA_CHECK(cudaMemsetAsync(d_emb_bf16, 0,
+                                      ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16), stream));
     }
     // 2. Qwen4ExpMTPInputLayer: fc_hidden(rmsnorm_flat(streams)) + fc_embedding(rmsnorm(embed))
     const bool fused_nw = mtp_fused_norm_wht_enabled();
@@ -336,9 +369,66 @@ void launch_mtp_single_step(
             d_out_tok_i32, reinterpret_cast<float*>(work), stream);
     } else if (d_out_logits != nullptr) {
         launch_exl3_linear(d_mixed, work, weights.lm_head, d_out_logits, nullptr, 1, stream);
+        if (d_out_tok_i32 != nullptr) {
+            launch_argmax_i32_vocab(d_out_logits, d_out_tok_i32, 1, ModelConfig::VOCAB_SIZE, stream);
+        }
     }
 
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+// Run 1 autoregressive MTP draft step:
+//   Input: `d_in_streams` [4, 2048] FP32 + `token_id` (embedded via HugePage host table)
+//   Output: `d_out_streams` [4, 2048] FP32 (for chaining next draft step) + `d_out_logits` [248320] FP32
+void launch_mtp_single_step(
+    const float* d_in_streams,
+    int64_t token_id,
+    int mtp_pos,
+    const Qwen4ModelWeights& weights,
+    const HostHugePageDma& host_dma,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_streams,
+    float* d_out_logits,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream,
+    int32_t* d_out_tok_i32
+) {
+    if (!weights.mtp.loaded || mtp_pos < 0) return;
+    if (!mtp_kv.ring_enabled() && mtp_pos >= mtp_kv.max_tokens) return;
+    const __nv_bfloat16* emb_table = host_dma.embed_table_ptr();
+    const __nv_bfloat16* h_emb = nullptr;
+    if (emb_table != nullptr) {
+        const int64_t tid_clamped = std::max<int64_t>(0, std::min<int64_t>(token_id, ModelConfig::VOCAB_SIZE - 1));
+        h_emb = emb_table + static_cast<size_t>(tid_clamped) * ModelConfig::HIDDEN_SIZE;
+    }
+    launch_mtp_step_core(d_in_streams, h_emb, nullptr, nullptr, mtp_pos, weights, mtp_kv,
+                         d_out_streams, d_out_logits, d_out_tok_i32, scratch, cublas, stream);
+}
+
+// Zero-sync greedy MTP draft step (NEFON_MTP_FAST_DRAFT): reads token id from
+// d_token_ids[step], gathers its embedding from a device-accessible table, runs
+// the MTP layer + lm_head, and writes the greedy argmax to d_token_ids[step + 1].
+void launch_mtp_greedy_draft_step(
+    const float* d_in_streams,
+    const __nv_bfloat16* d_emb_table_dev,
+    int32_t* d_token_ids,
+    int step,
+    int mtp_pos,
+    const Qwen4ModelWeights& weights,
+    QsaPagedKvCache& mtp_kv,
+    float* d_out_streams,
+    float* d_out_logits,
+    void* scratch,
+    cublasHandle_t cublas,
+    cudaStream_t stream
+) {
+    if (!weights.mtp.loaded || mtp_pos < 0) return;
+    if (!mtp_kv.ring_enabled() && mtp_pos >= mtp_kv.max_tokens) return;
+    if (d_emb_table_dev == nullptr || d_token_ids == nullptr || step < 0) return;
+    launch_mtp_step_core(d_in_streams, nullptr, d_emb_table_dev, d_token_ids + step, mtp_pos,
+                         weights, mtp_kv, d_out_streams, d_out_logits,
+                         d_token_ids + step + 1, scratch, cublas, stream);
 }
 
 // Prefill / refresh MTP QSA KV cache for M positions [mtp_pos .. mtp_pos + M - 1]
