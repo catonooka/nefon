@@ -56,6 +56,7 @@ set(NEFON_GPU_SOURCES
     csrc/runtime/arena_allocator.cu
     csrc/runtime/host_hugepage_dma.cu
     csrc/runtime/mapped_host_store.cu
+    csrc/runtime/in_graph_moe_cache.cu
     csrc/runtime/model_weights.cu
     csrc/runtime/prefix_ring_cache.cu
     csrc/runtime/engine.cu
@@ -239,6 +240,12 @@ if(BUILD_TESTING)
     add_executable(test_moe_cache_policy tests/test_moe_cache_policy.cpp)
     target_link_libraries(test_moe_cache_policy PRIVATE nefon_core)
     add_test(NAME moe_cache_policy COMMAND test_moe_cache_policy)
+
+    # In-Graph MoE cache: streaming __ldcs fill kernels (GPU, < 16 MiB VRAM).
+    add_executable(test_moe_cache_fill_ldcs tests/test_moe_cache_fill_ldcs.cu)
+    target_link_libraries(test_moe_cache_fill_ldcs PRIVATE nefon_core)
+    add_test(NAME moe_cache_fill_ldcs COMMAND test_moe_cache_fill_ldcs)
+    set_tests_properties(moe_cache_fill_ldcs PROPERTIES LABELS "gpu")
 
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).

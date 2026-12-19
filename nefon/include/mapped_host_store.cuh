@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -84,6 +85,13 @@ public:
     // zero_copy_mapped() or out of range. Handy for building pointer tables.
     const uint8_t* device_layer_base(int layer, MoeTensorKind kind) const;
 
+    // Persistent device pointer table [num_layers] of device_layer_base(l, kind)
+    // for the given kind. Built lazily on first use and cached for the store's
+    // lifetime, so the fill launchers can hand the kernel a graph-capturable
+    // pointer table without allocating during stream capture. Caller must NOT
+    // free it; release() frees the cached tables.
+    const uint8_t* const* device_layer_bases(MoeTensorKind kind) const;
+
     static size_t slab_bytes_for(const MappedExpertLayout& layout);
 
 private:
@@ -96,6 +104,8 @@ private:
     const uint8_t* d_slab_ = nullptr;  // device-visible base (== host ptr under UVA)
     int device_id_ = 0;
     bool zero_copy_mapped_ = false;
+    // Cached device pointer tables, one per MoeTensorKind (Gate/Up/Down).
+    mutable std::array<const uint8_t* const*, 3> d_layer_base_tables_ = {nullptr, nullptr, nullptr};
 };
 
 }  // namespace hf

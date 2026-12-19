@@ -29,6 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include "mapped_host_store.cuh"  // MappedHostExpertStore / MoeTensorKind (Task 3 fill launchers)
+
 // ---------------------------------------------------------------------------
 // Execution-space qualifier shims.
 // nvcc/hipcc predefine __host__/__device__/__global__; plain host compilers do not.
@@ -404,5 +406,50 @@ private:
     int borrow_begin_ = -1;
     int borrow_end_ = -1;
 };
+
+// ---------------------------------------------------------------------------
+// Task 3: GPU streaming fill kernels.
+//
+// Copy routed-expert tensors from the zero-copy mapped host slab (MappedHostExpertStore)
+// into device-resident VRAM banks, 100% CUDA-Graph-capturable and zero-CPU-sync. Sized
+// to run alongside a live :8082 server in < 16 MiB of VRAM: the source slab is host RAM
+// and only small device banks + pointer tables live on the GPU.
+// ---------------------------------------------------------------------------
+
+// Copies one tensor `kind` for every entry in d_fills[0..*d_n_fills-1] from mapped host
+// memory into d_bank[dst_slot * bank_stride], using `fill_ctas` CTAs and a 4x-unrolled
+// __ldcs streaming load (plain loads under HIP). d_host_layer_bases must be a device
+// array of `num_layers` device pointers where entry `l` is the device-visible base of
+// layer `l`'s host block for the kind being filled (store.device_layer_base(l, kind));
+// expert `e` of that layer then lives at d_host_layer_bases[l] + e * host_stride.
+// copy_bytes is the logical tensor size copied per expert (the kernel handles a
+// non-multiple-of-16 byte tail safely). Enqueues on `stream`; returns immediately.
+void launch_moe_cache_fill_tensor(
+    const uint8_t* const* d_host_layer_bases,  // device array [num_layers] of device ptrs
+    uint8_t* d_bank,                           // device bank to fill into
+    const MoeCacheFill* d_fills,               // device array of fill instructions
+    const int32_t* d_n_fills,                  // device int32 count of active fills
+    size_t host_stride,                        // per-expert stride within the host slab
+    size_t bank_stride,                        // per-slot stride within the device bank
+    size_t copy_bytes,                         // bytes copied per expert tensor
+    int fill_ctas,                             // CTA count for the fill kernel
+    cudaStream_t stream);
+
+// Split-join launcher over all three tensor kinds of `store`. On `stream_fill` it
+// fills the gate and up banks, records `ev_gu_done`, then fills the down bank and
+// records `ev_down_done` — so downstream compute can join on gate+up while down is
+// still streaming. Per-kind strides/bytes are derived from store.layout(). Fully
+// capturable into a CUDA graph (event records are graph-legal).
+void launch_moe_cache_fill_split_join(
+    const MappedHostExpertStore& store,
+    uint8_t* d_bank_gate,
+    uint8_t* d_bank_up,
+    uint8_t* d_bank_down,
+    const MoeCacheFill* d_fills,
+    const int32_t* d_n_fills,
+    int fill_ctas,
+    cudaStream_t stream_fill,
+    cudaEvent_t ev_gu_done,
+    cudaEvent_t ev_down_done);
 
 }  // namespace hf

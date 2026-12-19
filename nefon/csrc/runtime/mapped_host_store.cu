@@ -148,6 +148,13 @@ void MappedHostExpertStore::release() {
         // free_hugepage calls cudaHostUnregister when cuda_registered is set.
         HostHugePageDma::free_hugepage(region_);
     }
+    // Free any cached device pointer tables built by device_layer_bases().
+    for (auto& t : d_layer_base_tables_) {
+        if (t != nullptr) {
+            cudaFree(const_cast<const uint8_t**>(t));
+            t = nullptr;
+        }
+    }
     d_slab_ = nullptr;
     zero_copy_mapped_ = false;
     layout_ = MappedExpertLayout{};
@@ -198,6 +205,31 @@ const uint8_t* MappedHostExpertStore::device_layer_base(int layer, MoeTensorKind
             break;
     }
     return d_slab_ + base + kind_off;
+}
+
+const uint8_t* const* MappedHostExpertStore::device_layer_bases(MoeTensorKind kind) const {
+    if (!zero_copy_mapped_ || d_slab_ == nullptr) return nullptr;
+    if (!valid_kind(kind)) return nullptr;
+
+    const int idx = static_cast<int>(kind);
+    if (idx < 0 || idx > 2) return nullptr;
+
+    // Build once, cache for the store's lifetime. Stream-ordered allocation keeps
+    // this capture-safe so the fill launchers can call it inside a CUDA graph.
+    if (d_layer_base_tables_[idx] == nullptr) {
+        const int L = layout_.num_layers;
+        const size_t bytes = sizeof(const uint8_t*) * static_cast<size_t>(L);
+        void* raw = nullptr;
+        HF_CUDA_CHECK(cudaMallocAsync(&raw, bytes, /*stream=*/nullptr));
+        std::vector<const uint8_t*> host_table(static_cast<size_t>(L), nullptr);
+        for (int l = 0; l < L; ++l)
+            host_table[l] = device_layer_base(l, kind);
+        HF_CUDA_CHECK(cudaMemcpyAsync(raw, host_table.data(), bytes,
+                                      cudaMemcpyHostToDevice, /*stream=*/nullptr));
+        HF_CUDA_CHECK(cudaStreamSynchronize(nullptr));  // make table readable before first kernel
+        d_layer_base_tables_[idx] = reinterpret_cast<const uint8_t* const*>(raw);
+    }
+    return d_layer_base_tables_[idx];
 }
 
 }  // namespace hf
