@@ -14,6 +14,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
 
 namespace hf {
 namespace dsv41 {
@@ -121,9 +126,41 @@ void Dsv41Engine::start_tp4_pool() {
     stop_tp4_pool();
     tp_stop_ = false;
     tp_epoch_.store(0, std::memory_order_relaxed);
+    int pin_cores[4] = {-1, -1, -1, -1};
+#if defined(__linux__)
+    {
+        const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        const char* env_c = std::getenv("NEFON_DSV41_TP4_CORES");
+        if (env_c && (std::strcmp(env_c, "off") == 0 || std::strcmp(env_c, "0") == 0)) {
+            // explicitly disabled
+        } else if (env_c && env_c[0] != '\0') {
+            int parsed[4] = {-1, -1, -1, -1};
+            if (std::sscanf(env_c, "%d,%d,%d,%d", &parsed[0], &parsed[1], &parsed[2], &parsed[3]) == 4) {
+                for (int r = 0; r < 4; ++r) {
+                    if (parsed[r] >= 0 && parsed[r] < ncpu) pin_cores[r] = parsed[r];
+                }
+            }
+        } else if (ncpu >= 16) {
+            // Spread 1 TP4 rank thread per CCX physical core (Threadripper 3955WX: 4 CCXs x 4C -> 0,4,8,12)
+            pin_cores[0] = 0; pin_cores[1] = 4; pin_cores[2] = 8; pin_cores[3] = 12;
+        } else if (ncpu >= 4) {
+            const int stride = static_cast<int>(ncpu / 4);
+            for (int r = 0; r < 4; ++r) pin_cores[r] = r * stride;
+        }
+    }
+#endif
     for (int r = 0; r < 4; ++r) {
         const int dev = weights_.gpus()[r];
-        tp_threads_[r] = std::thread([this, r, dev]() {
+        const int core_id = pin_cores[r];
+        tp_threads_[r] = std::thread([this, r, dev, core_id]() {
+#if defined(__linux__)
+            if (core_id >= 0) {
+                cpu_set_t cs;
+                CPU_ZERO(&cs);
+                CPU_SET(core_id, &cs);
+                (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+            }
+#endif
             HF_CUDA_CHECK(cudaSetDevice(dev));
             uint64_t seen = 0;
             while (true) {
@@ -230,7 +267,7 @@ void Dsv41Engine::init_tp4() {
     const size_t idx_work_elems = idx_q_elems + idx_w_elems + idx_qr_elems + idx_scores_elems;
 
     tap_cap_ = std::min(128, T_act);
-    head_logits_cap_ = 16;
+    head_logits_cap_ = 32;
 
     max_batch_slots_ = std::clamp(opts_.max_batch_slots, 1, 4);
     active_slot_ = 0;
@@ -340,30 +377,33 @@ void Dsv41Engine::init_tp4() {
         HF_CUDA_CHECK(cudaHostAlloc(&h_eg_scales_pin_[ei], static_cast<size_t>(kMaxEgPrefetch) * 24 * 8,   cudaHostAllocPortable));
     }
 
-    // Dynamic LRU per GPU sized by largest rank-sharded expert slice (~3.5 MiB for 5-tile 3bpw)
-    size_t max_slot_b = 0;
-    for (int r = 0; r < ng; ++r) {
-        for (int li = 0; li < cfg.num_hidden_layers; ++li) {
-            max_slot_b = std::max(max_slot_b, weights_.tp_layer(r, li).expert_layout.total_bytes);
-        }
-    }
+    // Dynamic LRU per GPU sized by each rank's own largest expert slice (handles asymmetric TP4 shards cleanly)
+    size_t rank_slot_b[4] = {};
+    int rank_cap[4] = {};
     int min_cap = 1 << 30;
     size_t free_arr[4] = {};
     for (int r = 0; r < ng; ++r) {
+        size_t rs = 0;
+        for (int li = 0; li < cfg.num_hidden_layers; ++li) {
+            rs = std::max(rs, weights_.tp_layer(r, li).expert_layout.total_bytes);
+        }
+        rank_slot_b[r] = rs;
         HF_CUDA_CHECK(cudaSetDevice(gpus[r]));
         size_t fb = 0, tb = 0;
         HF_CUDA_CHECK(cudaMemGetInfo(&fb, &tb));
         free_arr[r] = fb;
         size_t budget = (fb > opts_.lru_safety_margin_bytes) ? (fb - opts_.lru_safety_margin_bytes) : 0;
-        int cap = (max_slot_b > 0) ? static_cast<int>(budget / max_slot_b) : 0;
-        min_cap = std::min(min_cap, cap);
+        rank_cap[r] = (rs > 0) ? static_cast<int>(budget / rs) : 0;
+        min_cap = std::min(min_cap, rank_cap[r]);
     }
     const bool allow_ephem = !(std::getenv("NEFON_DSV41_NO_EPHEM_CACHE") && std::getenv("NEFON_DSV41_NO_EPHEM_CACHE")[0] == '1');
     for (int r = 0; r < ng; ++r) {
+        const size_t max_slot_b = rank_slot_b[r];
+        const int base_cap = rank_cap[r];
         HF_CUDA_CHECK(cudaSetDevice(gpus[r]));
-        ws_[r].init_lru(static_cast<size_t>(min_cap) * max_slot_b, max_slot_b);
+        ws_[r].init_lru(static_cast<size_t>(base_cap) * max_slot_b, max_slot_b);
         int ephem_added = 0;
-        if (allow_ephem && min_cap >= 16) {
+        if (allow_ephem && base_cap >= 16) {
             auto& b = gb_[r];
             auto add_tail = [&](void* base_p, size_t total_b, size_t keep_b) {
                 if (base_p && total_b > keep_b + max_slot_b) {
@@ -2462,7 +2502,7 @@ void Dsv41Engine::warm_cache_from_prefill_tp4(bool fresh_prompt) {
         return;
     }
     pf_hist_valid_ = false;
-    const int cap = ws_[0].lru.capacity;
+    const int cap = std::min({ws_[0].lru.capacity, ws_[1].lru.capacity, ws_[2].lru.capacity, ws_[3].lru.capacity});
     if (cap <= 4 || weights_.host_expert_count() == 0) return;
     int env_max_warm = -1;
     if (const char* pw = std::getenv("NEFON_DSV41_PREFILL_WARM"); pw && pw[0] != 0) {
