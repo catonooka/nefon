@@ -3,6 +3,7 @@
 #include "dsv41_engine.hpp"
 #include "dsv41_tokenizer.hpp"
 #include "dsv41_vision.cuh"
+#include "dsv41_dsml_drafter.hpp"
 #include "http_server.hpp"
 
 #include <atomic>
@@ -106,6 +107,10 @@ private:
     void batch_loop();
     void acquire_exclusive();
     void release_exclusive();
+    std::mutex dsml_cache_mtx_;
+    std::unordered_map<uint64_t, std::shared_ptr<const DsmlTrieDrafter>> dsml_trie_cache_;
+    std::shared_ptr<const DsmlTrieDrafter> get_or_compile_dsml_trie(const std::string& tools_json);
+
     Dsv41GenResult execute_generation(
         const std::vector<int32_t>& prompt_ids,
         Dsv41GenParams params,

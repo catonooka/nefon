@@ -101,6 +101,15 @@ Dsv41EncodedPrompt encode_openai_request(
     int effort = 75;
     bool drop_thinking = true;
 
+    const std::string req_model = body.value("model", "");
+    if (req_model.size() >= 8 && req_model.compare(req_model.size() - 8, 8, "-instant") == 0) {
+        enable_thinking = false;
+    } else if (req_model.size() >= 5 && req_model.compare(req_model.size() - 5, 5, "-fast") == 0) {
+        effort = 50;
+    } else if (req_model.size() >= 5 && req_model.compare(req_model.size() - 5, 5, "-deep") == 0) {
+        effort = 100;
+    }
+
     if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
         enable_thinking = body["enable_thinking"].get<bool>();
     }
@@ -186,8 +195,11 @@ ojson anthropic_to_openai_body(const ojson& ab) {
     if (ab.contains("thinking")) {
         ob["thinking"] = ab["thinking"];
     } else {
-        // Anthropic API defaults to thinking disabled unless explicitly requested
         ob["enable_thinking"] = false;
+    }
+    if (ab.contains("output_config") && ab["output_config"].is_object() &&
+        ab["output_config"].contains("effort") && !ab["output_config"]["effort"].is_null()) {
+        ob["reasoning_effort"] = ab["output_config"]["effort"];
     }
     if (ab.contains("tools") && ab["tools"].is_array() && !ab["tools"].empty()) {
         ojson otools = ojson::array();
@@ -301,7 +313,9 @@ json make_timings(const Dsv41GenResult& r) {
         {"spec_steps", r.spec_steps},
         {"spec_drafted", r.spec_drafted},
         {"spec_accepted", r.spec_accepted},
-        {"avg_accepted", r.spec_steps > 0 ? static_cast<double>(r.spec_accepted) / r.spec_steps : 0.0}
+        {"avg_accepted", r.spec_steps > 0 ? static_cast<double>(r.spec_accepted) / r.spec_steps : 0.0},
+        {"dsml_trie_steps", r.dsml_trie_steps},
+        {"dsml_trie_accepted", r.dsml_trie_accepted}
     };
 }
 
@@ -340,6 +354,25 @@ static uint64_t fnv1a_str(const std::string& s) noexcept {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+std::shared_ptr<const DsmlTrieDrafter> Dsv41HttpServer::get_or_compile_dsml_trie(const std::string& tools_json) {
+    if (tools_json.empty()) return nullptr;
+    const uint64_t h = fnv1a_str(tools_json);
+    {
+        std::lock_guard<std::mutex> lk(dsml_cache_mtx_);
+        auto it = dsml_trie_cache_.find(h);
+        if (it != dsml_trie_cache_.end()) return it->second;
+    }
+    auto dr = std::make_shared<DsmlTrieDrafter>();
+    dr->compile(tools_json, [this](const std::string& s) { return tok_.encode(s, false); }, tok_.dsml_token_id());
+    if (!dr->enabled()) return nullptr;
+    {
+        std::lock_guard<std::mutex> lk(dsml_cache_mtx_);
+        if (dsml_trie_cache_.size() >= 32) dsml_trie_cache_.clear();
+        dsml_trie_cache_[h] = dr;
+    }
+    return dr;
 }
 
 Dsv41HttpServer::PreparedVisuals Dsv41HttpServer::prepare_visuals(const Dsv41EncodedPrompt& ep) {
@@ -699,8 +732,9 @@ void Dsv41HttpServer::batch_loop() {
                     next_job->params.top_p, next_job->params.top_k, next_job->rng);
                 next_job->res.gen_ids.push_back(tok0);
                 if (next_job->params.on_token && !next_job->params.on_token(tok0)) {
-                    next_job->res.aborted = true;
-                    next_job->finish("abort");
+                    const bool clean = next_job->params.clean_stop && next_job->params.clean_stop->load(std::memory_order_acquire);
+                    if (!clean) next_job->res.aborted = true;
+                    next_job->finish(clean ? "stop" : "abort");
                     continue;
                 }
                 if (next_job->is_stop(tok0, eos_id)) { next_job->finish("stop"); continue; }
@@ -761,8 +795,9 @@ void Dsv41HttpServer::batch_loop() {
                                              job->params.temperature, job->params.top_p, job->params.top_k, job->rng);
             job->res.gen_ids.push_back(nxt);
             if (job->params.on_token && !job->params.on_token(nxt)) {
-                job->res.aborted = true;
-                finish_slot(s, "abort", "", false);
+                const bool clean = job->params.clean_stop && job->params.clean_stop->load(std::memory_order_acquire);
+                if (!clean) job->res.aborted = true;
+                finish_slot(s, clean ? "stop" : "abort", "", clean);
                 continue;
             }
             if (job->is_stop(nxt, eos_id)) { finish_slot(s, "stop"); continue; }
@@ -986,6 +1021,22 @@ void Dsv41HttpServer::run() {
             ? body["top_k"].get<int>() : 40;
         params.use_dspark = engine_.options().enable_dspark;
         params.harness_prefix_tokens = ep.system_prefix_tokens;
+        params.started_in_thinking = in_thinking;
+        if (body.contains("tools") && body["tools"].is_array() && !body["tools"].empty()) {
+            params.dsml_drafter = get_or_compile_dsml_trie(body["tools"].dump());
+        }
+        {
+            int tb = 0;
+            if (body.contains("think_budget_tokens") && body["think_budget_tokens"].is_number_integer()) tb = body["think_budget_tokens"].get<int>();
+            else if (body.contains("thinking") && body["thinking"].is_object() && body["thinking"].contains("budget_tokens") && body["thinking"]["budget_tokens"].is_number_integer()) tb = body["thinking"]["budget_tokens"].get<int>();
+            if (req.has_header("x-deepseek-harness-think-budget")) {
+                const int hb = std::atoi(req.get_header_value("x-deepseek-harness-think-budget").c_str());
+                if (hb > 0) tb = hb;
+            }
+            const std::string rm = body.value("model", cfg_.model_id);
+            if (tb <= 0 && rm.size() >= 5 && rm.compare(rm.size() - 5, 5, "-fast") == 0) tb = 1536;
+            params.think_budget_tokens = std::max(0, tb);
+        }
 
         std::vector<std::string> stops;
         if (body.contains("stop")) {
@@ -1009,6 +1060,9 @@ void Dsv41HttpServer::run() {
         if (!stream) {
             Dsv41GenResult r;
             std::string raw_out;
+            std::atomic<bool> dsml_clean_stop{false};
+            params.clean_stop = &dsml_clean_stop;
+            const bool fast_stop_dsml = !(std::getenv("NEFON_DSV41_FAST_STOP_DSML") && std::getenv("NEFON_DSV41_FAST_STOP_DSML")[0] == '0');
             params.on_token = [&](int32_t tid) -> bool {
                 if (stop_requested_.load(std::memory_order_acquire)) return false;
                 if (tid == tok_.eos_token_id()) return true;
@@ -1016,6 +1070,11 @@ void Dsv41HttpServer::run() {
                 size_t cut = std::string::npos;
                 if (!stops.empty() && match_stop_sequence(raw_out, stops, cut)) {
                     raw_out.resize(cut);
+                    dsml_clean_stop.store(true, std::memory_order_release);
+                    return false;
+                }
+                if (fast_stop_dsml && raw_out.find(detail::kDsmlCallsClose) != std::string::npos) {
+                    dsml_clean_stop.store(true, std::memory_order_release);
                     return false;
                 }
                 return true;
@@ -1103,17 +1162,29 @@ void Dsv41HttpServer::run() {
                         st->chunks.push_back("data: " + safe_dump(ev) + "\n\n");
                         st->cv.notify_one();
                     };
+                    auto dsml_clean_stop = std::make_shared<std::atomic<bool>>(false);
+                    params.clean_stop = dsml_clean_stop.get();
+                    const bool fast_stop_dsml = !(std::getenv("NEFON_DSV41_FAST_STOP_DSML") && std::getenv("NEFON_DSV41_FAST_STOP_DSML")[0] == '0');
                     auto emit_events = [&](const DsmlStreamEvents& ev) {
                         if (!ev.reasoning_delta.empty()) push_delta({{"reasoning_content", ev.reasoning_delta}}, nullptr);
                         if (!ev.content_delta.empty()) push_delta({{"content", ev.content_delta}}, nullptr);
-                        for (const auto& c : ev.tool_calls) {
-                            json tc = {{
-                                {"index", next_tc_idx++},
-                                {"id", c.id},
-                                {"type", "function"},
-                                {"function", {{"name", c.name}, {"arguments", c.arguments_json}}}
-                            }};
-                            push_delta({{"tool_calls", std::move(tc)}}, nullptr);
+                        for (const auto& d : ev.tool_deltas) {
+                            if (d.is_start) {
+                                next_tc_idx = std::max(next_tc_idx, d.index + 1);
+                                json tc = {{
+                                    {"index", d.index},
+                                    {"id", d.id},
+                                    {"type", "function"},
+                                    {"function", {{"name", d.name}, {"arguments", d.arguments_delta}}}
+                                }};
+                                push_delta({{"tool_calls", std::move(tc)}}, nullptr);
+                            } else if (!d.arguments_delta.empty()) {
+                                json tc = {{
+                                    {"index", d.index},
+                                    {"function", {{"arguments", d.arguments_delta}}}
+                                }};
+                                push_delta({{"tool_calls", std::move(tc)}}, nullptr);
+                            }
                         }
                     };
                     push_delta({{"role", "assistant"}}, nullptr);
@@ -1129,9 +1200,18 @@ void Dsv41HttpServer::run() {
                         if (!stops.empty() && match_stop_sequence(raw_acc, stops, cut)) {
                             const size_t prev_len = raw_acc.size() - piece.size();
                             if (cut > prev_len) emit_events(parser.feed(piece.substr(0, cut - prev_len)));
+                            dsml_clean_stop->store(true, std::memory_order_release);
                             return false;
                         }
-                        if (!piece.empty()) emit_events(parser.feed(piece));
+                        if (!piece.empty()) {
+                            auto ev = parser.feed(piece);
+                            const bool closed = ev.calls_closed;
+                            emit_events(ev);
+                            if (closed && fast_stop_dsml) {
+                                dsml_clean_stop->store(true, std::memory_order_release);
+                                return false;
+                            }
+                        }
                         return true;
                     };
                     Dsv41GenResult r;
@@ -1256,6 +1336,24 @@ void Dsv41HttpServer::run() {
             ? ab["top_k"].get<int>() : 40;
         params.use_dspark = engine_.options().enable_dspark;
         params.harness_prefix_tokens = ep.system_prefix_tokens;
+        params.started_in_thinking = in_thinking;
+        if (ob.contains("tools") && ob["tools"].is_array() && !ob["tools"].empty()) {
+            params.dsml_drafter = get_or_compile_dsml_trie(ob["tools"].dump());
+        }
+        {
+            int tb = 0;
+            if (ab.contains("thinking") && ab["thinking"].is_object() &&
+                ab["thinking"].contains("budget_tokens") && ab["thinking"]["budget_tokens"].is_number_integer()) {
+                tb = ab["thinking"]["budget_tokens"].get<int>();
+            }
+            if (req.has_header("x-deepseek-harness-think-budget")) {
+                const int hb = std::atoi(req.get_header_value("x-deepseek-harness-think-budget").c_str());
+                if (hb > 0) tb = hb;
+            }
+            const std::string rm = ab.value("model", cfg_.model_id);
+            if (tb <= 0 && rm.size() >= 5 && rm.compare(rm.size() - 5, 5, "-fast") == 0) tb = 1536;
+            params.think_budget_tokens = std::max(0, tb);
+        }
         std::vector<std::string> stops;
         if (ab.contains("stop_sequences") && ab["stop_sequences"].is_array()) {
             for (const auto& s : ab["stop_sequences"]) if (s.is_string()) stops.push_back(s.get<std::string>());
@@ -1273,6 +1371,9 @@ void Dsv41HttpServer::run() {
             Dsv41GenResult r;
             std::string raw_out;
             bool hit_stop_seq = false;
+            std::atomic<bool> dsml_clean_stop{false};
+            params.clean_stop = &dsml_clean_stop;
+            const bool fast_stop_dsml = !(std::getenv("NEFON_DSV41_FAST_STOP_DSML") && std::getenv("NEFON_DSV41_FAST_STOP_DSML")[0] == '0');
             params.on_token = [&](int32_t tid) -> bool {
                 if (stop_requested_.load(std::memory_order_acquire)) return false;
                 if (tid == tok_.eos_token_id()) return true;
@@ -1281,6 +1382,11 @@ void Dsv41HttpServer::run() {
                 if (!stops.empty() && match_stop_sequence(raw_out, stops, cut)) {
                     raw_out.resize(cut);
                     hit_stop_seq = true;
+                    dsml_clean_stop.store(true, std::memory_order_release);
+                    return false;
+                }
+                if (fast_stop_dsml && raw_out.find(detail::kDsmlCallsClose) != std::string::npos) {
+                    dsml_clean_stop.store(true, std::memory_order_release);
                     return false;
                 }
                 return true;
@@ -1366,14 +1472,29 @@ void Dsv41HttpServer::run() {
                             if (cur_kind != 2) { close_blk(); cur_idx = next_idx++; cur_kind = 2; qev("content_block_start", {{"type", "content_block_start"}, {"index", cur_idx}, {"content_block", {{"type", "text"}, {"text", ""}}}}); }
                             qev("content_block_delta", {{"type", "content_block_delta"}, {"index", cur_idx}, {"delta", {{"type", "text_delta"}, {"text", ev.content_delta}}}});
                         }
-                        for (const auto& c : ev.tool_calls) {
-                            close_blk();
-                            const int bi = next_idx++; ++tc_cnt;
-                            qev("content_block_start", {{"type", "content_block_start"}, {"index", bi}, {"content_block", {{"type", "tool_use"}, {"id", c.id}, {"name", c.name}, {"input", json::object()}}}});
-                            qev("content_block_delta", {{"type", "content_block_delta"}, {"index", bi}, {"delta", {{"type", "input_json_delta"}, {"partial_json", c.arguments_json}}}});
-                            qev("content_block_stop", {{"type", "content_block_stop"}, {"index", bi}});
+                        for (const auto& d : ev.tool_deltas) {
+                            if (d.is_start) {
+                                close_blk();
+                                cur_idx = next_idx++;
+                                cur_kind = 3;
+                                ++tc_cnt;
+                                qev("content_block_start", {{"type", "content_block_start"}, {"index", cur_idx}, {"content_block", {{"type", "tool_use"}, {"id", d.id}, {"name", d.name}, {"input", json::object()}}}});
+                                if (!d.arguments_delta.empty()) {
+                                    qev("content_block_delta", {{"type", "content_block_delta"}, {"index", cur_idx}, {"delta", {{"type", "input_json_delta"}, {"partial_json", d.arguments_delta}}}});
+                                }
+                            } else {
+                                if (!d.arguments_delta.empty() && cur_kind == 3) {
+                                    qev("content_block_delta", {{"type", "content_block_delta"}, {"index", cur_idx}, {"delta", {{"type", "input_json_delta"}, {"partial_json", d.arguments_delta}}}});
+                                }
+                            }
+                            if (d.is_end && cur_kind == 3) {
+                                close_blk();
+                            }
                         }
                     };
+                    auto dsml_clean_stop = std::make_shared<std::atomic<bool>>(false);
+                    params.clean_stop = dsml_clean_stop.get();
+                    const bool fast_stop_dsml = !(std::getenv("NEFON_DSV41_FAST_STOP_DSML") && std::getenv("NEFON_DSV41_FAST_STOP_DSML")[0] == '0');
                     DsmlStreamParser parser(in_thinking, call_prefix);
                     std::string raw_acc;
                     bool hit_stop_seq = false;
@@ -1390,9 +1511,18 @@ void Dsv41HttpServer::run() {
                             const size_t prev_len = raw_acc.size() - piece.size();
                             if (cut > prev_len) emit_ev(parser.feed(piece.substr(0, cut - prev_len)));
                             hit_stop_seq = true;
+                            dsml_clean_stop->store(true, std::memory_order_release);
                             return false;
                         }
-                        if (!piece.empty()) emit_ev(parser.feed(piece));
+                        if (!piece.empty()) {
+                            auto ev = parser.feed(piece);
+                            const bool closed = ev.calls_closed;
+                            emit_ev(ev);
+                            if (closed && fast_stop_dsml) {
+                                dsml_clean_stop->store(true, std::memory_order_release);
+                                return false;
+                            }
+                        }
                         return true;
                     };
                     Dsv41GenResult r;

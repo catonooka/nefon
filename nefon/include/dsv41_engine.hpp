@@ -12,6 +12,7 @@
 #include "dsv41_config.hpp"
 #include "dsv41_kernels.cuh"
 #include "dsv41_paged_kv.hpp"
+#include "dsv41_dsml_drafter.hpp"
 #include "dsv41_tokenizer.hpp"
 #include "dsv41_tp4_comm.cuh"
 #include "dsv41_weights.cuh"
@@ -55,6 +56,10 @@ struct Dsv41GenParams {
     std::vector<int32_t> stop_token_ids;
     std::function<bool(int32_t token_id)> on_token;
     const std::atomic<bool>* should_yield = nullptr; // optional: return finish_reason="yield" after current step (keeps KV intact)
+    const std::atomic<bool>* clean_stop = nullptr;   // optional: set by on_token on clean DSML fast-stop (preserves prefix cache)
+    int think_budget_tokens = 0;                     // opt-in soft think-budget governor (0 = unlimited, KL=0 untouched)
+    bool started_in_thinking = false;                // true if generation prompt ends inside <think>
+    std::shared_ptr<const DsmlTrieDrafter> dsml_drafter; // optional compiled per-request DSML Token-ID Trie drafter
 };
 
 struct Dsv41GenResult {
@@ -69,6 +74,8 @@ struct Dsv41GenResult {
     int spec_accepted = 0;
     int suffix_steps = 0;
     int suffix_accepted = 0;
+    int dsml_trie_steps = 0;
+    int dsml_trie_accepted = 0;
     int decode_steps = 0;
     bool used_photon = false;
     bool aborted = false;
