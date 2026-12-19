@@ -247,6 +247,13 @@ if(BUILD_TESTING)
     add_test(NAME moe_cache_fill_ldcs COMMAND test_moe_cache_fill_ldcs)
     set_tests_properties(moe_cache_fill_ldcs PROPERTIES LABELS "gpu")
 
+    # In-Graph MoE cache: GPU-resident assign/book kernels, bit-exact vs CPU golden
+    # model (GPU, < 8 MiB VRAM).
+    add_executable(test_moe_cache_gpu_lru tests/test_moe_cache_gpu_lru.cu)
+    target_link_libraries(test_moe_cache_gpu_lru PRIVATE nefon_core)
+    add_test(NAME moe_cache_gpu_lru COMMAND test_moe_cache_gpu_lru)
+    set_tests_properties(moe_cache_gpu_lru PROPERTIES LABELS "gpu")
+
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)

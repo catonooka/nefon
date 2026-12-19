@@ -58,6 +58,7 @@ static constexpr int kMoeCacheMaxBatchM = 32;  // max tokens per dispatch step
 static constexpr int kMoeCacheMaxTopK   = 8;   // max experts routed per token
 static constexpr int kMoeCacheMaxUnique = 64;  // max unique experts per step
 static constexpr int kMoeCacheMaxPairs  = 256; // max (token, expert) pairs per step
+static constexpr int kMoeCacheMaxSlots  = 256; // max slot pool size (book-kernel local arrays)
 
 // ---------------------------------------------------------------------------
 // Configuration.
@@ -294,6 +295,16 @@ public:
 
     const MoeCacheStats& stats() const { return stats_; }
 
+    // Debug: dump per-class LRU ordering (MRU front -> LRU back) for comparison
+    // against the GPU book kernel's committed LRU. Returns a flat vector of
+    // (class, slot) pairs in class-major, MRU->LRU order.
+    std::vector<std::pair<int,int>> debug_class_lru() const {
+        std::vector<std::pair<int,int>> out;
+        for (int c = 0; c < kMoeCacheClasses; ++c)
+            for (int s : lru_[c]) out.emplace_back(c, s);
+        return out;
+    }
+
     // Structural invariants: every mapped expert owns exactly one in-use slot, every
     // in-use slot has exactly one owner, and each slot appears in exactly one class LRU.
     bool check_invariants() const {
@@ -451,5 +462,132 @@ void launch_moe_cache_fill_split_join(
     cudaStream_t stream_fill,
     cudaEvent_t ev_gu_done,
     cudaEvent_t ev_down_done);
+
+// ---------------------------------------------------------------------------
+// Task 4: GPU-resident InGraphMoeCache — assign/book kernels.
+//
+// A device-resident cache that reproduces the MoeCachePolicyCpu golden model
+// bit-for-bit. The policy state (map, per-slot CRF/owner/in-use/pin, the 8-class
+// Decayed-CRF LRU, tick, stats) lives in small device arrays allocated once in
+// init(); assign and book kernels mutate it on the GPU with zero CPU sync, so the
+// whole dispatch is CUDA-Graph capturable. Sized for < 8 MiB VRAM: only policy
+// state + tiny banks live on the GPU, expert tensors stay in the host slab.
+//
+// Split across streams for overlap:
+//   * launch_assign    (compute_stream): dedup, hit/miss split, victim selection,
+//                      d_map / d_hit_list / d_miss_list / d_fills / stats update.
+//   * launch_fill_async(stream_fill, after ev_assign_done): zero-copy __ldcs fill
+//                      via launch_moe_cache_fill_split_join.
+//   * launch_book_async(stream_book, after ev_assign_done): 8-class CRF-LRU update.
+// The wait_* helpers are GPU-side cudaStreamWaitEvent only — no CPU sync.
+// ---------------------------------------------------------------------------
+class InGraphMoeCache {
+public:
+    InGraphMoeCache() = default;
+    ~InGraphMoeCache() { release(); }
+
+    InGraphMoeCache(const InGraphMoeCache&) = delete;
+    InGraphMoeCache& operator=(const InGraphMoeCache&) = delete;
+
+    // Allocates all device policy state + banks + events + side streams. `store`
+    // is retained for the fill path (launch_fill_async); `vram_bank_base`/`bytes`
+    // back the three per-kind VRAM banks (partitioned evenly). Idempotent: re-init
+    // releases any prior state first.
+    void init(const MoeCacheConfig& cfg,
+              const MappedHostExpertStore& store,
+              void* vram_bank_base, size_t vram_bank_bytes,
+              int device_id = 0);
+    void release();
+
+    // Resets the policy to a cold cache (tick, stats, map, LRU) on `stream`.
+    void reset(cudaStream_t stream);
+
+    // Step A (compute_stream): GPU-side dedup, hit/miss split, victim selection,
+    // d_map / dispatch-list / d_fills / stats update. Enqueues on `compute_stream`.
+    void launch_assign(int layer_id, const int32_t* d_topk_ids, const float* d_topk_w,
+                       int M, int K, cudaStream_t compute_stream);
+    // Step B (stream_fill, after ev_assign_done): zero-copy __ldcs fill with
+    // split-join events. Enqueues on the internal fill stream.
+    void launch_fill_async(cudaStream_t compute_stream);
+    // Step C (stream_book, after ev_assign_done): async 8-class CRF-LRU update.
+    void launch_book_async(cudaStream_t compute_stream);
+
+    // GPU-side sync helpers (cudaStreamWaitEvent only — ZERO CPU sync).
+    void wait_gu_ready(cudaStream_t compute_stream);
+    void wait_down_ready(cudaStream_t compute_stream);
+    void wait_book_ready(cudaStream_t compute_stream);
+
+    // Accessors for downstream kernels & tests.
+    const int32_t* d_map() const { return d_map_; }
+    const int32_t* d_in_use() const { return d_in_use_; }
+    const int32_t* d_owner_layer() const { return d_owner_layer_; }
+    const int32_t* d_owner_expert() const { return d_owner_expert_; }
+    const float* d_crf() const { return d_crf_; }
+    const int32_t* d_last_step() const { return d_last_step_; }
+    const int32_t* d_slot_class() const { return d_slot_class_; }
+    const MoeCacheDispatchList* d_hit_list() const { return d_hit_list_; }
+    const MoeCacheDispatchList* d_miss_list() const { return d_miss_list_; }
+    const MoeCacheFill* d_fills() const { return d_fills_; }
+    const int32_t* d_n_fills() const { return d_n_fills_; }
+    uint8_t* bank_ptr(MoeTensorKind k) const;
+    cudaEvent_t ev_assign_done() const { return ev_assign_done_; }
+    cudaEvent_t ev_gu_done() const { return ev_gu_done_; }
+    cudaEvent_t ev_down_done() const { return ev_down_done_; }
+    cudaStream_t fill_stream() const { return stream_fill_; }
+    cudaStream_t book_stream() const { return stream_book_; }
+
+    // Blocking stats read (D2H + sync). ONLY for /health or tests — never on the
+    // hot capture path.
+    MoeCacheStats read_stats_sync(cudaStream_t stream) const;
+
+    const MoeCacheConfig& config() const { return cfg_; }
+
+private:
+    // Device policy state (allocated in init, freed in release).
+    int32_t* d_map_       = nullptr;  // (layer, expert) -> slot, -1 uncached
+    float*   d_crf_       = nullptr;  // per-slot CRF
+    int32_t* d_last_step_ = nullptr;  // per-slot last-access tick
+    int32_t* d_owner_layer_  = nullptr;
+    int32_t* d_owner_expert_ = nullptr;
+    int32_t* d_in_use_    = nullptr;  // per-slot occupancy (0/1)
+    int32_t* d_pinned_    = nullptr;  // per-slot pin flag (0/1)
+    int32_t* d_tick_      = nullptr;  // current step counter
+    int32_t* d_borrow_begin_ = nullptr;
+    int32_t* d_borrow_end_   = nullptr;
+    // 8-class LRU as per-class doubly-linked lists over slots.
+    int32_t* d_lru_next_  = nullptr;
+    int32_t* d_lru_prev_  = nullptr;
+    int32_t* d_class_head_ = nullptr;  // [8] MRU head per class (-1 empty)
+    int32_t* d_class_tail_ = nullptr;  // [8] LRU tail per class (-1 empty)
+    int32_t* d_slot_class_ = nullptr;  // current class of each slot
+    // Dedup scratch (sized from cfg).
+    int32_t* d_row_idx_   = nullptr;  // [num_experts] expert -> unique index (-1 unseen)
+    int32_t* d_uniq_exp_  = nullptr;  // [kMoeCacheMaxUnique] unique experts, first-seen
+    int32_t* d_uniq_cnt_  = nullptr;  // [1] number of unique experts this step
+    int32_t* d_pair_tok_  = nullptr;  // [kMoeCacheMaxPairs] flat (token, expert, weight)
+    int32_t* d_pair_exp_  = nullptr;
+    float*   d_pair_wt_   = nullptr;
+    int32_t* d_pair_off_  = nullptr;  // [kMoeCacheMaxUnique] CSR offset per unique expert
+    int32_t* d_pair_cnt_  = nullptr;  // [kMoeCacheMaxUnique] CSR count per unique expert
+    // Dispatch outputs.
+    MoeCacheDispatchList* d_hit_list_  = nullptr;
+    MoeCacheDispatchList* d_miss_list_ = nullptr;
+    MoeCacheFill* d_fills_   = nullptr;  // [kMoeCacheMaxUnique] one fill per miss
+    int32_t*   d_n_fills_   = nullptr;   // [1] active fill count
+    MoeCacheStats* d_stats_ = nullptr;
+    // VRAM banks + fill wiring.
+    void*  d_bank_base_ = nullptr;
+    size_t bank_bytes_  = 0;
+    int    device_id_   = 0;
+    const MappedHostExpertStore* store_ = nullptr;
+    MoeCacheConfig cfg_;
+    // Streams + events.
+    cudaStream_t stream_fill_ = nullptr;
+    cudaStream_t stream_book_ = nullptr;
+    cudaEvent_t  ev_assign_done_ = nullptr;
+    cudaEvent_t  ev_gu_done_ = nullptr;
+    cudaEvent_t  ev_down_done_ = nullptr;
+    cudaEvent_t  ev_book_done_ = nullptr;
+};
 
 }  // namespace hf
