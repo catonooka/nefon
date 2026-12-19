@@ -194,6 +194,7 @@ if(BUILD_TESTING)
             tests/test_mapped_host_store.cu tests/test_moe_cache_fill_ldcs.cu tests/test_moe_cache_gpu_lru.cu
             tests/test_moe_cache_exl3_graph.cu tests/test_moe_cache_prefill_borrow.cu
             tests/test_hyperfold_moe_cache_fit.cu tests/bench_chonk_moe_cache.cu
+            tests/test_qwen4exp_moe_cache_parity.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -276,6 +277,13 @@ if(BUILD_TESTING)
     target_link_libraries(test_hyperfold_moe_cache_fit PRIVATE nefon_core)
     add_test(NAME hyperfold_moe_cache_fit COMMAND test_hyperfold_moe_cache_fit)
     set_tests_properties(hyperfold_moe_cache_fit PROPERTIES LABELS "gpu")
+
+    # In-Graph MoE cache: Qwen4ExpMoePool (GGUF heterogeneous quants, top-K=10)
+    # legacy vs InGraphMoeCache parity + single-CUDA-graph 2-layer replay (GPU, < 48 MiB VRAM).
+    add_executable(test_qwen4exp_moe_cache_parity tests/test_qwen4exp_moe_cache_parity.cu)
+    target_link_libraries(test_qwen4exp_moe_cache_parity PRIVATE nefon_core)
+    add_test(NAME qwen4exp_moe_cache_parity COMMAND test_qwen4exp_moe_cache_parity)
+    set_tests_properties(qwen4exp_moe_cache_parity PROPERTIES LABELS "gpu")
     # Standalone PCIe roofline & single-CUDA-Graph Zipf-85% micro-benchmark (not registered in CTest).
     add_executable(bench_chonk_moe_cache tests/bench_chonk_moe_cache.cu)
     target_link_libraries(bench_chonk_moe_cache PRIVATE nefon_core)
