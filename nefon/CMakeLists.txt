@@ -188,7 +188,7 @@ if(BUILD_TESTING)
             tests/test_tier2_hot_tier.cu tests/test_hip_fused_parity.cu tests/test_qsa_lora.cu
             tests/test_ple_decode_parity.cu tests/test_df2_fused_kv.cu tests/test_mtp_window_ring.cu
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
-            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu
+            tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu tests/test_think_gdn_decay.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -264,6 +264,12 @@ if(BUILD_TESTING)
     add_test(NAME hip_fused_parity COMMAND test_hip_fused_parity)
     set_tests_properties(hip_fused_parity PROPERTIES LABELS "gpu")
 
+    # Think-scoped GDN log-decay control (nullptr/0 bit-exact, CPU FP32 reference, prefill ignore).
+    add_executable(test_think_gdn_decay tests/test_think_gdn_decay.cu)
+    target_link_libraries(test_think_gdn_decay PRIVATE nefon_core)
+    add_test(NAME think_gdn_decay COMMAND test_think_gdn_decay)
+    set_tests_properties(think_gdn_decay PROPERTIES LABELS "gpu")
+
     # Windowed-MTP sliding sink+ring parity / wrap / rollback (synthetic weights, GPU).
     add_executable(test_mtp_window_ring tests/test_mtp_window_ring.cu)
     target_link_libraries(test_mtp_window_ring PRIVATE nefon_core)
@@ -329,6 +335,7 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_ggml_quants.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_qwen4exp_draft.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_hip_qsa_parity.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_think_gdn_decay.cu PROPERTIES LANGUAGE HIP)
     endif()
     add_executable(test_ggml_quants tests/test_ggml_quants.cu)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)

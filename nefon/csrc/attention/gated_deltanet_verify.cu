@@ -261,6 +261,7 @@ void gdn_proj_ab_gates_decode_kernel(
     const float* __restrict__ dt_bias, // [32]
     float* __restrict__ g_out,         // [M, 32]
     float* __restrict__ beta_out,      // [M, 32]
+    const float* __restrict__ d_gdn_log_decay_shift,
     int M
 ) {
     const int row = blockIdx.x; // 0..31 = a (g_out), 32..63 = b (beta_out)
@@ -303,7 +304,10 @@ void gdn_proj_ab_gates_decode_kernel(
         } else {
             float av = tot + dt_bias[h];
             float sp = (av > 20.0f) ? av : log1pf(__expf(av));
-            g_out[lane * 32 + h] = -__expf(a_log[h]) * sp;
+            const float log_decay_shift =
+                (d_gdn_log_decay_shift != nullptr) ? *d_gdn_log_decay_shift : 0.0f;
+            const float a_val_log = (log_decay_shift != 0.0f) ? (a_log[h] + log_decay_shift) : a_log[h];
+            g_out[lane * 32 + h] = -__expf(a_val_log) * sp;
         }
     }
 }
@@ -320,6 +324,7 @@ void gdn_compute_ab_gates_kernel(
     const float* __restrict__ c_eff,      // optional [32] PHOTON closed-form multi-step exponent
     float* __restrict__ g_out,            // [M, 32]
     float* __restrict__ beta_out,         // [M, 32]
+    const float* __restrict__ d_gdn_log_decay_shift,
     int M
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -335,7 +340,10 @@ void gdn_compute_ab_gates_kernel(
     }
     float av = a_val + dt_bias[h];
     float sp = (av > 20.0f) ? av : log1pf(expf(av));
-    float g = -expf(a_log[h]) * sp;
+    const float log_decay_shift =
+        (d_gdn_log_decay_shift != nullptr) ? *d_gdn_log_decay_shift : 0.0f;
+    const float a_val_log = (log_decay_shift != 0.0f) ? (a_log[h] + log_decay_shift) : a_log[h];
+    float g = -expf(a_val_log) * sp;
     if (decay_mult) g *= decay_mult[h];
     float bv = b_val;
     if (beta_bias) bv += beta_bias[h];
@@ -389,7 +397,8 @@ void gdn_register_sweep_kernel(
     const half* __restrict__ w_a = nullptr,
     const half* __restrict__ w_b = nullptr,
     const float* __restrict__ a_log = nullptr,
-    const float* __restrict__ dt_bias = nullptr
+    const float* __restrict__ dt_bias = nullptr,
+    const float* __restrict__ d_gdn_log_decay_shift = nullptr
 ) {
     constexpr int DK = ModelConfig::GDN_K_HEAD_DIM; // 128
     constexpr int DV = ModelConfig::GDN_V_HEAD_DIM; // 128
@@ -512,7 +521,11 @@ void gdn_register_sweep_kernel(
                          + (s_warp_red[4][3] + s_warp_red[5][3]) + (s_warp_red[6][3] + s_warp_red[7][3]);
                 float av = ta + dt_bias[vh];
                 float sp = (av > 20.0f) ? av : log1pf(__expf(av));
-                s_qk_norm[2] = -__expf(a_log[vh]) * sp;
+                const float log_decay_shift =
+                    (d_gdn_log_decay_shift != nullptr) ? *d_gdn_log_decay_shift : 0.0f;
+                const float a_val_log =
+                    (log_decay_shift != 0.0f) ? (a_log[vh] + log_decay_shift) : a_log[vh];
+                s_qk_norm[2] = -__expf(a_val_log) * sp;
                 s_qk_norm[3] = 1.0f / (1.0f + __expf(-tb));
             }
         }
@@ -611,7 +624,8 @@ void gdn_register_sweep_batch_kernel(
     const half* __restrict__ w_a = nullptr,
     const half* __restrict__ w_b = nullptr,
     const float* __restrict__ a_log = nullptr,
-    const float* __restrict__ dt_bias = nullptr
+    const float* __restrict__ dt_bias = nullptr,
+    const float* __restrict__ d_gdn_log_decay_shift = nullptr
 ) {
     constexpr int DK = ModelConfig::GDN_K_HEAD_DIM; // 128
     constexpr int DV = ModelConfig::GDN_V_HEAD_DIM; // 128
@@ -719,7 +733,11 @@ void gdn_register_sweep_batch_kernel(
                      + (s_warp_red[4][3] + s_warp_red[5][3]) + (s_warp_red[6][3] + s_warp_red[7][3]);
             float av = ta + dt_bias[vh];
             float sp = (av > 20.0f) ? av : log1pf(__expf(av));
-            s_qk_norm[2] = -__expf(a_log[vh]) * sp;
+            const float log_decay_shift =
+                (d_gdn_log_decay_shift != nullptr) ? *d_gdn_log_decay_shift : 0.0f;
+            const float a_val_log =
+                (log_decay_shift != 0.0f) ? (a_log[vh] + log_decay_shift) : a_log[vh];
+            s_qk_norm[2] = -__expf(a_val_log) * sp;
             s_qk_norm[3] = 1.0f / (1.0f + __expf(-tb));
         }
     }
@@ -2131,8 +2149,12 @@ static void launch_gdn_forward_impl(
     const int32_t* d_branch_b_idx,
     float* const* batch_gdn_state_ptrs,
     half* const*  batch_gdn_conv_ptrs,
+    const float* d_gdn_log_decay_shift,
     const GdnFusionFlags& flags
 ) {
+    // Think-scoped GDN log-decay acceleration is restricted to M <= 8 decode/verify.
+    // Prefill (M > 8) always receives nullptr so a_log stays bit-exact.
+    const float* d_decode_shift = (M <= 8) ? d_gdn_log_decay_shift : nullptr;
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
     auto* qkv_raw_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
     auto* qkv_conv_f32= sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
@@ -2156,7 +2178,8 @@ static void launch_gdn_forward_impl(
         HF_CUDA_CHECK(cudaEventRecord(ev_fork, stream));
         HF_CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
         gdn_proj_ab_gates_decode_kernel<<<64, 256, 0, stream_aux>>>(
-            x_f16, gdn.in_proj_a, gdn.in_proj_b, gdn.a_log, gdn.dt_bias, g_f32, beta_f32, M);
+            x_f16, gdn.in_proj_a, gdn.in_proj_b, gdn.a_log, gdn.dt_bias, g_f32, beta_f32,
+            d_decode_shift, M);
         HF_CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
     }
 
@@ -2212,7 +2235,8 @@ static void launch_gdn_forward_impl(
     if (!overlap_ab && !fuse_ab_in_sweep) {
         if (M <= 8) {
             gdn_proj_ab_gates_decode_kernel<<<64, 256, 0, stream>>>(
-                x_f16, gdn.in_proj_a, gdn.in_proj_b, gdn.a_log, gdn.dt_bias, g_f32, beta_f32, M);
+                x_f16, gdn.in_proj_a, gdn.in_proj_b, gdn.a_log, gdn.dt_bias, g_f32, beta_f32,
+                d_decode_shift, M);
         } else {
             cublasSetStream(cublas, stream);
             float alpha = 1.0f, beta = 0.0f;
@@ -2235,7 +2259,8 @@ static void launch_gdn_forward_impl(
                          &beta, b_f16, CUDA_R_16F, 32,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             gdn_compute_ab_gates_kernel<half><<<(M * 32 + 255) / 256, 256, 0, stream>>>(
-                a_f16, b_f16, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32, M);
+                a_f16, b_f16, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32,
+                d_decode_shift, M);
 #else
             cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                          32, M, ModelConfig::HIDDEN_SIZE,
@@ -2250,7 +2275,8 @@ static void launch_gdn_forward_impl(
                          &beta, b_f32, CUDA_R_32F, 32,
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             gdn_compute_ab_gates_kernel<float><<<(M * 32 + 255) / 256, 256, 0, stream>>>(
-                a_f32, b_f32, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32, M);
+                a_f32, b_f32, gdn.a_log, gdn.dt_bias, d_mult, b_bias, c_eff, g_f32, beta_f32,
+                d_decode_shift, M);
 #endif
         }
     }
@@ -2325,7 +2351,8 @@ static void launch_gdn_forward_impl(
             fuse_ab_in_sweep ? gdn.in_proj_a : nullptr,
             fuse_ab_in_sweep ? gdn.in_proj_b : nullptr,
             fuse_ab_in_sweep ? gdn.a_log : nullptr,
-            fuse_ab_in_sweep ? gdn.dt_bias : nullptr);
+            fuse_ab_in_sweep ? gdn.dt_bias : nullptr,
+            fuse_ab_in_sweep ? d_decode_shift : nullptr);
     } else if (M >= 32 && !speculative_verify) {
         launch_gdn_wy_prefill(
             qkv_conv_f32, g_f32, beta_f32, s_in, s_out, core_f32,
@@ -2344,7 +2371,8 @@ static void launch_gdn_forward_impl(
             fuse_ab_in_sweep ? gdn.in_proj_a : nullptr,
             fuse_ab_in_sweep ? gdn.in_proj_b : nullptr,
             fuse_ab_in_sweep ? gdn.a_log : nullptr,
-            fuse_ab_in_sweep ? gdn.dt_bias : nullptr);
+            fuse_ab_in_sweep ? gdn.dt_bias : nullptr,
+            fuse_ab_in_sweep ? d_decode_shift : nullptr);
     }
 
     // 5. Fused Sigmoid GatedRMSNorm + WHT128(out_proj.suh) -> out_proj (6-bpw, 4096 -> 2048, FP32 output)
@@ -2391,13 +2419,14 @@ void launch_gdn_forward(
     const half* s_anchor_layer_f16,
     const int32_t* d_branch_b_idx,
     float* const* batch_gdn_state_ptrs,
-    half* const*  batch_gdn_conv_ptrs
+    half* const*  batch_gdn_conv_ptrs,
+    const float* d_gdn_log_decay_shift
 ) {
     launch_gdn_forward_impl(
         x_f16, gdn, gdn_ord, state, speculative_verify, out_f32, scratch, cublas,
         M, stream, stream_aux, ev_fork, ev_join, photon_gate, reset_per_64,
         span_reset_mask, s_anchor_layer_f16, d_branch_b_idx,
-        batch_gdn_state_ptrs, batch_gdn_conv_ptrs, gdn_default_fusion_flags());
+        batch_gdn_state_ptrs, batch_gdn_conv_ptrs, d_gdn_log_decay_shift, gdn_default_fusion_flags());
 }
 
 // Test-only entry point: runs one GDN layer with explicit fusion flags so parity
@@ -2421,7 +2450,7 @@ void launch_gdn_forward_for_test(
     launch_gdn_forward_impl(
         x_f16, gdn, gdn_ord, state, false, out_f32, scratch, cublas,
         M, stream, nullptr, nullptr, nullptr, nullptr, false, 0xFFFFFFFFu,
-        nullptr, nullptr, nullptr, nullptr, flags);
+        nullptr, nullptr, nullptr, nullptr, nullptr, flags);
 }
 
 // ============================================================================

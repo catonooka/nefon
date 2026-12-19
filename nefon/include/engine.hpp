@@ -46,6 +46,11 @@ public:
     // Reset KV cache + recurrent GDN/PLE states for a fresh conversation
     void reset_state(bool skip_state_reset = false);
 
+    // Think-scoped GDN log-decay acceleration: shift = ln(kappa) >= 0 is added to a_log
+    // only in M<=8 decode/verify kernels (0 = baseline bit-exact; prefill never shifted).
+    // Clamped to [0.0f, 1.1f] (~ln(3.0)); NaN/negative reset to 0.
+    void set_gdn_log_decay_shift(float shift);
+
     // --- Multimodal (visual) support ----------------------------------------
     // Inject precomputed visual embeddings (FP32 rows, [N, HIDDEN_SIZE], e.g.
     // from VisionTower::embed) for the <|image_pad|>/<|video_pad|> tokens of a
@@ -414,7 +419,8 @@ private:
         __nv_bfloat16 embed[ModelConfig::HIDDEN_SIZE];
         int16_t       ngram_rows[ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
         int32_t       past_len;
-        int32_t       _pad[15];
+        float         gdn_log_decay_shift = 0.0f;
+        int32_t       _pad[14];
     };
     static constexpr int M1_PKT_RING = 16;
     M1InputPacket* h_m1_packet_ = nullptr;      // pinned host staging ring [16]
@@ -430,8 +436,11 @@ private:
         int16_t       ngram_rows[DualSlotRecurrentState::MAX_VERIFY_TOK * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
         int32_t       past_len;
         int32_t       branch_b_idx; // 0 = linear; >0 = branch_b_start | (fork_depth << 8)
-        int32_t       _pad[14];
+        float         gdn_log_decay_shift = 0.0f;
+        int32_t       _pad[13];
     };
+    static_assert(sizeof(M1InputPacket) % 256 == 0, "M1InputPacket must stay 256-byte aligned");
+    static_assert(sizeof(VerifyInputPacket) % 256 == 0, "VerifyInputPacket must stay 256-byte aligned");
     VerifyInputPacket* h_ver_pkt_   = nullptr;
     VerifyInputPacket* d_ver_pkt_   = nullptr;
     int32_t*           d_ver_inv_   = nullptr; // static [0..MAX_VERIFY_TOK*16-1]
@@ -467,6 +476,9 @@ private:
 
     bool last_fwd_computed_argmax_ = false;
     bool use_m1_cuda_graph_ = true;
+    float gdn_log_decay_shift_ = 0.0f;
+    float gdn_ver_shift_in_device_ = 0.0f;
+    bool  gdn_ver_shift_synced_ = false;
 
     void capture_m1_graph(int slot, int is_sparse);
     void capture_verify_graph(int slot, int M, int is_sparse);

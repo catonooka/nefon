@@ -1311,7 +1311,9 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
                 d_sublayer_y_, d_work_scratch_, cublas_, M, stream_compute_,
                 stream_aux_, ev_fork_, ev_join_,
                 /*photon_gate=*/nullptr, /*reset_per_64=*/false, 0xFFFFFFFFu,
-                /*s_anchor_layer_f16=*/nullptr, &d_ver_pkt_->branch_b_idx);
+                /*s_anchor_layer_f16=*/nullptr, &d_ver_pkt_->branch_b_idx,
+                /*batch_gdn_state_ptrs=*/nullptr, /*batch_gdn_conv_ptrs=*/nullptr,
+                &d_ver_pkt_->gdn_log_decay_shift);
         }
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
@@ -1401,7 +1403,11 @@ void HyperFoldEngine::capture_m1_graph(int slot, int is_sparse) {
                 d_mixed_, lw.gdn, ModelConfig::gdn_layer_ordinal(l),
                 state_, /*speculative_verify=*/false,
                 d_sublayer_y_, d_work_scratch_, cublas_, 1, stream_compute_,
-                stream_aux_, ev_fork_, ev_join_);
+                stream_aux_, ev_fork_, ev_join_,
+                /*photon_gate=*/nullptr, /*reset_per_64=*/false, 0xFFFFFFFFu,
+                /*s_anchor_layer_f16=*/nullptr, /*d_branch_b_idx=*/nullptr,
+                /*batch_gdn_state_ptrs=*/nullptr, /*batch_gdn_conv_ptrs=*/nullptr,
+                &d_m1_packet_->gdn_log_decay_shift);
         }
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
@@ -1751,6 +1757,8 @@ void HyperFoldEngine::resolve_photon_anchor(const int64_t* tokens, int comp_star
 void HyperFoldEngine::reset_state(bool skip_state_reset) {
     disarm_lazy_photon();
     has_photon_gdn_anchor_ = false;
+    gdn_log_decay_shift_ = 0.0f;
+    gdn_ver_shift_synced_ = false;
     recent_tokens_.clear();
     session_prompt_.clear();
     session_tenant_salt_ = Hash128{};
@@ -1772,6 +1780,12 @@ void HyperFoldEngine::reset_state(bool skip_state_reset) {
         HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     }
     ple_dma_in_flight_ = false;
+}
+
+void HyperFoldEngine::set_gdn_log_decay_shift(float shift) {
+    if (!(shift > 0.0f)) shift = 0.0f; // negative or NaN -> disabled
+    if (shift > 1.1f) shift = 1.1f;    // ~ln(3.0)
+    gdn_log_decay_shift_ = shift;
 }
 
 void HyperFoldEngine::invalidate_live_cursor() {
@@ -1956,6 +1970,7 @@ const float* HyperFoldEngine::forward_tokens(
         int64_t hist3[3] = { state_.ple_last_ids[0], state_.ple_last_ids[1], tokens[0] };
         host_dma_.pack_m1_token_host(hist3, h_pkt->embed, h_pkt->ngram_rows);
         h_pkt->past_len = kv_.seq_len;
+        h_pkt->gdn_log_decay_shift = gdn_log_decay_shift_;
 
         const int slot = state_.committed;
         const int is_sparse = (kv_.seq_len >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
@@ -5495,6 +5510,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         }
         h_ver_pkt_->past_len = past_len;
         h_ver_pkt_->branch_b_idx = branch_b_idx;
+        h_ver_pkt_->gdn_log_decay_shift = gdn_log_decay_shift_;
 
         const int slot = state_.committed;
         const int is_sparse = ((past_len + M - 1) >= ModelConfig::QSA_SPARSE_THRESHOLD) ? 1 : 0;
@@ -5510,6 +5526,8 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         if (graph_ok && graph_ver_exec_[slot][M][is_sparse] != nullptr) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
                 d_ver_pkt_, h_ver_pkt_, sizeof(VerifyInputPacket), cudaMemcpyHostToDevice, stream_compute_));
+            gdn_ver_shift_in_device_ = gdn_log_decay_shift_;
+            gdn_ver_shift_synced_ = true;
             cudaError_t lrc = cudaGraphLaunch(graph_ver_exec_[slot][M][is_sparse], stream_compute_);
             if (lrc == cudaSuccess) {
                 return d_logits_;
@@ -5524,6 +5542,17 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
         }
     }
 
+
+    // Sync the think-scoped decay scalar into the persistent verify packet only when it
+    // changed (graph path above already copies the whole packet including this field).
+    if (!gdn_ver_shift_synced_ || gdn_log_decay_shift_ != gdn_ver_shift_in_device_) {
+        h_ver_pkt_->gdn_log_decay_shift = gdn_log_decay_shift_;
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            &d_ver_pkt_->gdn_log_decay_shift, &h_ver_pkt_->gdn_log_decay_shift,
+            sizeof(float), cudaMemcpyHostToDevice, stream_compute_));
+        gdn_ver_shift_in_device_ = gdn_log_decay_shift_;
+        gdn_ver_shift_synced_ = true;
+    }
     if (ple_dma_in_flight_) {
         HF_CUDA_CHECK(cudaEventSynchronize(ev_ple_done_));
         ple_dma_in_flight_ = false;
@@ -5591,7 +5620,11 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
                 d_mixed_, lw.gdn, ModelConfig::gdn_layer_ordinal(l),
                 state_, /*speculative_verify=*/true,
                 d_sublayer_y_, d_work_scratch_, cublas_, M, stream_compute_,
-                stream_aux_, ev_fork_, ev_join_);
+                stream_aux_, ev_fork_, ev_join_,
+                /*photon_gate=*/nullptr, /*reset_per_64=*/false, 0xFFFFFFFFu,
+                /*s_anchor_layer_f16=*/nullptr, /*d_branch_b_idx=*/nullptr,
+                /*batch_gdn_state_ptrs=*/nullptr, /*batch_gdn_conv_ptrs=*/nullptr,
+                &d_ver_pkt_->gdn_log_decay_shift);
             pe(t_gdn);
         }
         pend_y = d_sublayer_y_;

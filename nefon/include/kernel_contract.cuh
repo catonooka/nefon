@@ -483,7 +483,8 @@ void launch_gdn_forward(
     const half* s_anchor_layer_f16 = nullptr,        // optional [32, 128, 128] FP16 stationary GDN seed for span refresh!
     const int32_t* d_branch_b_idx = nullptr,         // optional 2-branch tree verify fork index (0 = linear; >0 = slot forks from 0)
     float* const* batch_gdn_state_ptrs = nullptr,    // optional [M] per-request base ptrs to [30][32][128][128] FP32 states
-    half* const*  batch_gdn_conv_ptrs = nullptr      // optional [M] per-request base ptrs to [30][8192][3] FP16 conv states
+    half* const*  batch_gdn_conv_ptrs = nullptr,     // optional [M] per-request base ptrs to [30][8192][3] FP16 conv states
+    const float* d_gdn_log_decay_shift = nullptr     // optional [1] device scalar ln(kappa)>=0 for M<=8 decode/verify (0/nullptr = bit-exact)
 );
 
 // Compact winning Branch B slots `[branch_b_idx .. branch_b_idx + count - 1]` ->
