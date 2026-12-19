@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "hyperfold_config.hpp"
+#include "evict_planner.hpp"
 #include "arena_allocator.cuh"
 #include "host_hugepage_dma.cuh"
 #include "model_weights.cuh"
@@ -612,6 +613,14 @@ private:
     std::function<bool()> cancel_;
     void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
+
+    // EVICT-lite startup cost-model planner for adaptive MTP verification depth
+    // (arXiv:2605.00342). Opt-in via NEFON_MTP_EVICT=1; disabled by default so
+    // upstream draft-length selection is bit-identical.
+    bool         mtp_evict_enabled_ = false;
+    EvictPlanner evict_planner_;
+    void init_evict_planner();
+    void profile_evict_costs();
 
     bool initialized_ = false;
 };
