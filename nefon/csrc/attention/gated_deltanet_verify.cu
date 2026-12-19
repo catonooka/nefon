@@ -41,6 +41,12 @@ static inline const GdnFusionFlags& gdn_default_fusion_flags() {
     return flags;
 }
 
+static inline bool gdn_fuse_conv_sweep_enabled(int fuse_override = -1) {
+    if (fuse_override >= 0) return fuse_override != 0;
+    static const bool enabled = gdn_env_enabled("NEFON_GDN_FUSE_CONV_SWEEP", true);
+    return enabled;
+}
+
 
 void DualSlotRecurrentState::alloc(StaticGpuArena& arena) {
     for (int s = 0; s < 2; ++s) {
@@ -590,6 +596,263 @@ void gdn_register_sweep_kernel(
         for (int r = 0; r < K_PER; ++r) {
             s_out_vh[r * DV] = s_reg[r];
         }
+    }
+}
+
+// Self-resetting per-K-head CTA completion counter for race-free in-place Q/K
+// conv_state updates when conv_in == conv_out (speculative_verify == false).
+__device__ unsigned int g_gdn_conv_qk_done[ModelConfig::GDN_NUM_K_HEADS] = {};
+
+// ============================================================================
+// 3a-Fuse. M=1 Non-Batch Fused Causal Conv1d + SiLU + Register Sweep (CUDA + HIP)
+//    Reads qkv_raw_f16 [8192] + committed conv_in [8192, 3] + conv_w [8192, 4]
+//    directly in registers, updates conv_out [8192, 3], optionally writes
+//    speculative replay buffers, and executes the exact FP32 DeltaNet sweep.
+//    Eliminates the 8192 * 4B qkv_f32 HBM write+read roundtrip and (when conv1d
+//    was separate) saves 30 kernel launches/step.
+//    Grid: (32 V-heads, 4 V-slices) = 128 CTAs x 256 threads (Wave32 clean).
+// ============================================================================
+__global__ __launch_bounds__(256)
+void gdn_conv1d_silu_register_sweep_kernel(
+    const half* __restrict__ qkv_raw,      // [8192] FP16 raw in_proj_qkv output
+    const half* __restrict__ conv_w,       // [8192, 4] FP16
+    const half* __restrict__ conv_in,      // [8192, 3] FP16 committed history
+    half* __restrict__ conv_out,           // [8192, 3] FP16 output history (may alias conv_in)
+    const float* __restrict__ g_buf,       // [32] FP32 (unused if x_f16 != nullptr)
+    const float* __restrict__ beta_buf,    // [32] FP32 (unused if x_f16 != nullptr)
+    const float* __restrict__ state_in,    // [32, 128, 128] FP32
+    float* __restrict__ state_out,         // [32, 128, 128] FP32 (may alias state_in)
+    float* __restrict__ core_out,          // [32, 128] FP32
+    half* __restrict__ replay_raw,         // [8192] or nullptr
+    float* __restrict__ replay_k,          // [16, 128] or nullptr
+    float* __restrict__ replay_v,          // [32, 128] or nullptr
+    float* __restrict__ replay_g,          // [32] or nullptr
+    float* __restrict__ replay_beta,       // [32] or nullptr
+    const half* __restrict__ x_f16 = nullptr,
+    const half* __restrict__ w_a = nullptr,
+    const half* __restrict__ w_b = nullptr,
+    const float* __restrict__ a_log = nullptr,
+    const float* __restrict__ dt_bias = nullptr
+) {
+    constexpr int DK = ModelConfig::GDN_K_HEAD_DIM;     // 128
+    constexpr int DV = ModelConfig::GDN_V_HEAD_DIM;     // 128
+    constexpr int S  = ModelConfig::GDN_CONV_STATE_LEN; // 3
+    constexpr int V_SLICE = 32;                         // 4 CTAs cover DV=128
+    constexpr int K_PER = 16;                           // 8 warps x 16 = 128
+
+    const int vh = blockIdx.x;        // 0..31
+    const int vs = blockIdx.y;        // 0..3
+    const int kh = vh >> 1;           // 0..15
+    const int v_base = vs * V_SLICE;  // 0, 32, 64, 96
+
+    const int tid  = threadIdx.x;     // 0..255
+    const int warp = tid >> 5;        // 0..7
+    const int lane = tid & 31;        // 0..31
+    const int k_base = warp * K_PER;
+
+    const float* s_in_vh = state_in + (static_cast<size_t>(vh) * DK + k_base) * DV + v_base + lane;
+    float s_reg[K_PER];
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) {
+        s_reg[r] = __ldg(s_in_vh + r * DV);
+    }
+
+    __shared__ float s_q[DK];
+    __shared__ float s_k[DK];
+    __shared__ float s_qk_norm[4];          // [0]=q_norm, [1]=k_norm, [2]=fused g_val, [3]=fused beta
+    __shared__ float s_warp_red[8][V_SLICE]; // 1 KiB
+    __shared__ float s_delta[V_SLICE];       // 128 B
+    __shared__ int   s_write_qk;
+
+    // Warps 0..3 (tid 0..127) compute Q[kh, 0..127]; warps 4..7 (tid 128..255) compute K[kh, 0..127].
+    const int is_k = (tid >= DK) ? 1 : 0;
+    const int qk_d = tid & (DK - 1);
+    const int qk_c = is_k * ModelConfig::GDN_K_DIM + kh * DK + qk_d;
+
+    const uint2 cw_qk   = __ldg(reinterpret_cast<const uint2*>(conv_w + static_cast<size_t>(qk_c) * 4));
+    const half2 cw_qk01 = *reinterpret_cast<const half2*>(&cw_qk.x);
+    const half2 cw_qk23 = *reinterpret_cast<const half2*>(&cw_qk.y);
+
+    const half qk_h0 = conv_in[static_cast<size_t>(qk_c) * S + 0];
+    const half qk_h1 = conv_in[static_cast<size_t>(qk_c) * S + 1];
+    const half qk_h2 = conv_in[static_cast<size_t>(qk_c) * S + 2];
+    const half qk_x  = __ldg(qkv_raw + qk_c);
+
+    const float qk_y = __low2float(cw_qk01)  * __half2float(qk_h0)
+                     + __high2float(cw_qk01) * __half2float(qk_h1)
+                     + __low2float(cw_qk23)  * __half2float(qk_h2)
+                     + __high2float(cw_qk23) * __half2float(qk_x);
+    const float qk_silu = qk_y / (1.0f + __expf(-qk_y));
+    float qk_sq = qk_silu * qk_silu;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qk_sq += __shfl_down_sync(0xFFFFFFFFu, qk_sq, off);
+    }
+    if (lane == 0) {
+        s_warp_red[warp & 3][is_k] = qk_sq;
+    }
+
+    if (x_f16 != nullptr) {
+        const size_t w_off = static_cast<size_t>(vh) * ModelConfig::HIDDEN_SIZE + tid * 8;
+        const uint4 wa_v = __ldg(reinterpret_cast<const uint4*>(w_a + w_off));
+        const uint4 wb_v = __ldg(reinterpret_cast<const uint4*>(w_b + w_off));
+        const uint4 xv   = __ldg(reinterpret_cast<const uint4*>(x_f16 + tid * 8));
+#if defined(__HIP_PLATFORM_AMD__)
+        float a_acc = dot2_f16_acc(wa_v.x, xv.x,
+                      dot2_f16_acc(wa_v.y, xv.y,
+                      dot2_f16_acc(wa_v.z, xv.z,
+                      dot2_f16_acc(wa_v.w, xv.w, 0.0f))));
+        float b_acc = dot2_f16_acc(wb_v.x, xv.x,
+                      dot2_f16_acc(wb_v.y, xv.y,
+                      dot2_f16_acc(wb_v.z, xv.z,
+                      dot2_f16_acc(wb_v.w, xv.w, 0.0f))));
+#else
+        const float2 x0 = __half22float2(*reinterpret_cast<const half2*>(&xv.x));
+        const float2 x1 = __half22float2(*reinterpret_cast<const half2*>(&xv.y));
+        const float2 x2 = __half22float2(*reinterpret_cast<const half2*>(&xv.z));
+        const float2 x3 = __half22float2(*reinterpret_cast<const half2*>(&xv.w));
+        const float2 a0 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.x));
+        const float2 a1 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.y));
+        const float2 a2 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.z));
+        const float2 a3 = __half22float2(*reinterpret_cast<const half2*>(&wa_v.w));
+        const float2 b0 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.x));
+        const float2 b1 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.y));
+        const float2 b2 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.z));
+        const float2 b3 = __half22float2(*reinterpret_cast<const half2*>(&wb_v.w));
+        float a_acc = x0.x*a0.x + x0.y*a0.y + x1.x*a1.x + x1.y*a1.y
+                    + x2.x*a2.x + x2.y*a2.y + x3.x*a3.x + x3.y*a3.y;
+        float b_acc = x0.x*b0.x + x0.y*b0.y + x1.x*b1.x + x1.y*b1.y
+                    + x2.x*b2.x + x2.y*b2.y + x3.x*b3.x + x3.y*b3.y;
+#endif
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a_acc += __shfl_down_sync(0xFFFFFFFFu, a_acc, off);
+            b_acc += __shfl_down_sync(0xFFFFFFFFu, b_acc, off);
+        }
+        if (lane == 0) {
+            s_warp_red[warp][2] = a_acc;
+            s_warp_red[warp][3] = b_acc;
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        const float q_scale = 1.0f / sqrtf(float(DK));
+        float qt = s_warp_red[0][0] + s_warp_red[1][0] + s_warp_red[2][0] + s_warp_red[3][0];
+        float kt = s_warp_red[0][1] + s_warp_red[1][1] + s_warp_red[2][1] + s_warp_red[3][1];
+        s_qk_norm[0] = rsqrtf(qt + 1e-6f) * q_scale;
+        s_qk_norm[1] = rsqrtf(kt + 1e-6f);
+        if (x_f16 != nullptr) {
+            float ta = (s_warp_red[0][2] + s_warp_red[1][2]) + (s_warp_red[2][2] + s_warp_red[3][2])
+                     + (s_warp_red[4][2] + s_warp_red[5][2]) + (s_warp_red[6][2] + s_warp_red[7][2]);
+            float tb = (s_warp_red[0][3] + s_warp_red[1][3]) + (s_warp_red[2][3] + s_warp_red[3][3])
+                     + (s_warp_red[4][3] + s_warp_red[5][3]) + (s_warp_red[6][3] + s_warp_red[7][3]);
+            float av = ta + dt_bias[vh];
+            float sp = (av > 20.0f) ? av : log1pf(__expf(av));
+            s_qk_norm[2] = -__expf(a_log[vh]) * sp;
+            s_qk_norm[3] = 1.0f / (1.0f + __expf(-tb));
+        }
+        // Only one CTA per K-head writes Q/K conv_out; when updating in-place,
+        // wait until all 8 CTAs sharing kh have finished reading conv_in above.
+        if (conv_in == conv_out) {
+            __threadfence();
+            const unsigned old = atomicAdd(&g_gdn_conv_qk_done[kh], 1u);
+            const int is_last = (old == 7u) ? 1 : 0;
+            if (is_last) atomicExch(&g_gdn_conv_qk_done[kh], 0u);
+            s_write_qk = is_last;
+        } else {
+            s_write_qk = (vs == 0 && (vh & 1) == 0) ? 1 : 0;
+        }
+    }
+    __syncthreads();
+
+    const float g_val = (x_f16 != nullptr) ? s_qk_norm[2] : g_buf[vh];
+    const float g_exp = __expf(g_val);
+    const float beta  = (x_f16 != nullptr) ? s_qk_norm[3] : beta_buf[vh];
+
+    const float qk_normed = qk_silu * s_qk_norm[is_k];
+    if (is_k == 0) {
+        s_q[qk_d] = qk_normed;
+    } else {
+        s_k[qk_d] = qk_normed;
+        if (replay_k != nullptr && vs == 0 && (vh & 1) == 0) {
+            replay_k[kh * DK + qk_d] = qk_normed;
+        }
+    }
+    if (s_write_qk) {
+        conv_out[static_cast<size_t>(qk_c) * S + 0] = qk_h1;
+        conv_out[static_cast<size_t>(qk_c) * S + 1] = qk_h2;
+        conv_out[static_cast<size_t>(qk_c) * S + 2] = qk_x;
+        if (replay_raw != nullptr) replay_raw[qk_c] = qk_x;
+    }
+    if (replay_g != nullptr && vs == 0 && tid == 0) {
+        replay_g[vh] = g_val;
+        replay_beta[vh] = beta;
+    }
+    __syncthreads();
+
+    // 1. Decay S and accumulate partial kv_mem[lane] across local 16 k rows
+    float kv_part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) {
+        s_reg[r] *= g_exp;
+        kv_part = fmaf(s_reg[r], s_k[k_base + r], kv_part);
+    }
+    s_warp_red[warp][lane] = kv_part;
+    __syncthreads();
+
+    // 2. Compute V conv1d + SiLU for this CTA's disjoint 32-channel slice,
+    //    update conv_out (and replay buffers), and compute delta[v] = (v_t[v] - kv_mem[v]) * beta.
+    if (tid < V_SLICE) {
+        const int vc = 2 * ModelConfig::GDN_K_DIM + vh * DV + v_base + tid;
+        const uint2 cw_v   = __ldg(reinterpret_cast<const uint2*>(conv_w + static_cast<size_t>(vc) * 4));
+        const half2 cw_v01 = *reinterpret_cast<const half2*>(&cw_v.x);
+        const half2 cw_v23 = *reinterpret_cast<const half2*>(&cw_v.y);
+
+        const half v_h0 = conv_in[static_cast<size_t>(vc) * S + 0];
+        const half v_h1 = conv_in[static_cast<size_t>(vc) * S + 1];
+        const half v_h2 = conv_in[static_cast<size_t>(vc) * S + 2];
+        const half v_x  = __ldg(qkv_raw + vc);
+
+        const float v_y = __low2float(cw_v01)  * __half2float(v_h0)
+                        + __high2float(cw_v01) * __half2float(v_h1)
+                        + __low2float(cw_v23)  * __half2float(v_h2)
+                        + __high2float(cw_v23) * __half2float(v_x);
+        const float v_val = v_y / (1.0f + __expf(-v_y));
+
+        conv_out[static_cast<size_t>(vc) * S + 0] = v_h1;
+        conv_out[static_cast<size_t>(vc) * S + 1] = v_h2;
+        conv_out[static_cast<size_t>(vc) * S + 2] = v_x;
+        if (replay_raw != nullptr) replay_raw[vc] = v_x;
+        if (replay_v   != nullptr) replay_v[vh * DV + v_base + tid] = v_val;
+
+        float kv_mem = (s_warp_red[0][tid] + s_warp_red[1][tid]) + (s_warp_red[2][tid] + s_warp_red[3][tid])
+                     + (s_warp_red[4][tid] + s_warp_red[5][tid]) + (s_warp_red[6][tid] + s_warp_red[7][tid]);
+        s_delta[tid] = (v_val - kv_mem) * beta;
+    }
+    __syncthreads();
+
+    // 3. Rank-1 update S[k, v] += k_k * delta[v] and accumulate out[lane] = sum_k S[k, v] * q_k
+    const float dv = s_delta[lane];
+    float out_part = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) {
+        s_reg[r] = fmaf(s_k[k_base + r], dv, s_reg[r]);
+        out_part = fmaf(s_reg[r], s_q[k_base + r], out_part);
+    }
+    s_warp_red[warp][lane] = out_part;
+    __syncthreads();
+
+    if (tid < V_SLICE) {
+        float out_v = (s_warp_red[0][tid] + s_warp_red[1][tid]) + (s_warp_red[2][tid] + s_warp_red[3][tid])
+                    + (s_warp_red[4][tid] + s_warp_red[5][tid]) + (s_warp_red[6][tid] + s_warp_red[7][tid]);
+        core_out[vh * DV + v_base + tid] = out_v;
+    }
+
+    float* s_out_vh = state_out + (static_cast<size_t>(vh) * DK + k_base) * DV + v_base + lane;
+    #pragma unroll
+    for (int r = 0; r < K_PER; ++r) {
+        s_out_vh[r * DV] = s_reg[r];
     }
 }
 
@@ -2131,7 +2394,8 @@ static void launch_gdn_forward_impl(
     const int32_t* d_branch_b_idx,
     float* const* batch_gdn_state_ptrs,
     half* const*  batch_gdn_conv_ptrs,
-    const GdnFusionFlags& flags
+    const GdnFusionFlags& flags,
+    int fuse_override = -1
 ) {
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
     auto* qkv_raw_f16 = sb.alloc_typed<half>(static_cast<size_t>(M) * ModelConfig::GDN_QKV_DIM);
@@ -2149,6 +2413,11 @@ static void launch_gdn_forward_impl(
     // Single-stream on HIP avoids 60 cross-stream MES event syncs per decode step for a 3.7 us kernel!
     const bool overlap_ab = false;
 #else
+    // Stream_aux overlap analysis: when stream_aux != nullptr (and ev_fork/ev_join are provided),
+    // gdn_proj_ab_gates_decode_kernel (64 x 256) overlaps launch_exl3_multi_linear_6bit (in_proj_qkv/z)
+    // on stream_aux, hiding in_proj_a/b behind qkv/z. Focusing M=1 fusion cleanly on
+    // conv1d_silu + register_sweep preserves this overlap on CUDA while eliminating -30 launches/step
+    // (on separate-conv paths) and the 8192*4B qkv_f32 HBM write+read roundtrip across all paths.
     const bool overlap_ab = (M <= 8 && stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr);
 #endif
     if (overlap_ab) {
@@ -2164,7 +2433,12 @@ static void launch_gdn_forward_impl(
     const half* conv_in  = is_batch_mode ? nullptr : (state.gdn_conv[state.committed] + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS);
     half*       conv_out = is_batch_mode ? nullptr : (state.gdn_conv[speculative_verify ? state.working : state.committed]
                          + static_cast<size_t>(gdn_ord) * DualSlotRecurrentState::GDN_LAYER_CONV_HALFS);
-    const bool fuse_m1_conv = (M == 1 && !speculative_verify && !is_batch_mode);
+    const bool fuse_conv_sweep =
+        (M == 1) && !is_batch_mode &&
+        (batch_gdn_state_ptrs == nullptr) && (batch_gdn_conv_ptrs == nullptr) &&
+        (d_branch_b_idx == nullptr) && (photon_gate == nullptr) &&
+        gdn_fuse_conv_sweep_enabled(fuse_override);
+    const bool fuse_m1_conv = (!fuse_conv_sweep && M == 1 && !speculative_verify && !is_batch_mode);
     const bool use_fused_conv_norm =
         flags.fused_conv_norm &&
         !is_batch_mode && M >= 32 && !speculative_verify &&
@@ -2267,8 +2541,8 @@ static void launch_gdn_forward_impl(
         }
     }
 
-    // 3. Causal Conv1d + SiLU (skipped when fused into qkv+z reduce epilogue!)
-    if (!fuse_m1_conv) {
+    // 3. Causal Conv1d + SiLU (skipped when fused into qkv+z reduce epilogue or into M=1 sweep!)
+    if (!fuse_m1_conv && !fuse_conv_sweep) {
         if (is_batch_mode) {
             gdn_causal_conv1d_silu_batch_kernel<<<dim3(ModelConfig::GDN_QKV_DIM / 128, M), 128, 0, stream>>>(
                 qkv_raw_f16, gdn.conv1d, batch_gdn_conv_ptrs, gdn_ord, qkv_conv_f32, M);
@@ -2336,6 +2610,16 @@ static void launch_gdn_forward_impl(
             gdn_conv1d_update_tail_kernel<<<ModelConfig::GDN_QKV_DIM / 256, 256, 0, stream>>>(
                 qkv_raw_f16, conv_in, conv_out, M);
         }
+    } else if (fuse_conv_sweep) {
+        dim3 grid_sweep(ModelConfig::GDN_NUM_V_HEADS, ModelConfig::GDN_V_HEAD_DIM / 32);
+        gdn_conv1d_silu_register_sweep_kernel<<<grid_sweep, 256, 0, stream>>>(
+            qkv_raw_f16, gdn.conv1d, conv_in, conv_out, g_f32, beta_f32, s_in, s_out, core_f32,
+            rep_raw, rep_k, rep_v, rep_g, rep_b,
+            fuse_ab_in_sweep ? x_f16 : nullptr,
+            fuse_ab_in_sweep ? gdn.in_proj_a : nullptr,
+            fuse_ab_in_sweep ? gdn.in_proj_b : nullptr,
+            fuse_ab_in_sweep ? gdn.a_log : nullptr,
+            fuse_ab_in_sweep ? gdn.dt_bias : nullptr);
     } else {
         dim3 grid_sweep(ModelConfig::GDN_NUM_V_HEADS, ModelConfig::GDN_V_HEAD_DIM / 32);
         gdn_register_sweep_kernel<<<grid_sweep, 256, 0, stream>>>(
@@ -2391,13 +2675,14 @@ void launch_gdn_forward(
     const half* s_anchor_layer_f16,
     const int32_t* d_branch_b_idx,
     float* const* batch_gdn_state_ptrs,
-    half* const*  batch_gdn_conv_ptrs
+    half* const*  batch_gdn_conv_ptrs,
+    int fuse_override
 ) {
     launch_gdn_forward_impl(
         x_f16, gdn, gdn_ord, state, speculative_verify, out_f32, scratch, cublas,
         M, stream, stream_aux, ev_fork, ev_join, photon_gate, reset_per_64,
         span_reset_mask, s_anchor_layer_f16, d_branch_b_idx,
-        batch_gdn_state_ptrs, batch_gdn_conv_ptrs, gdn_default_fusion_flags());
+        batch_gdn_state_ptrs, batch_gdn_conv_ptrs, gdn_default_fusion_flags(), fuse_override);
 }
 
 // Test-only entry point: runs one GDN layer with explicit fusion flags so parity
