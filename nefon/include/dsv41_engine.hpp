@@ -60,6 +60,12 @@ struct Dsv41GenParams {
     int think_budget_tokens = 0;                     // opt-in soft think-budget governor (0 = unlimited, KL=0 untouched)
     bool started_in_thinking = false;                // true if generation prompt ends inside <think>
     std::shared_ptr<const DsmlTrieDrafter> dsml_drafter; // optional compiled per-request DSML Token-ID Trie drafter
+    // DeepSeek Harness (/v1/messages) scheduling & session metadata
+    std::string session_id;
+    std::string parent_session_id;
+    std::string user_id;
+    bool is_compact = false;
+    int priority_lane = -1; // -1=auto, 0=micro/urgent, 1=interactive, 2=bulk
 };
 
 struct Dsv41GenResult {

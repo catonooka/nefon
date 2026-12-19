@@ -70,6 +70,8 @@ private:
         std::shared_ptr<const Dsv41EncodedImage> img;
         size_t bytes = 0;
     };
+    std::mutex vision_init_mtx_;
+    std::mutex vision_gpu_mtx_[4];
     std::mutex vision_cache_mtx_;
     std::list<VisionCacheEntry> vision_lru_;
     std::unordered_map<VisionCacheKey, std::list<VisionCacheEntry>::iterator, VisionCacheKeyHash> vision_index_;
