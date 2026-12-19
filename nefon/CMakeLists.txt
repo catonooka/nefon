@@ -55,6 +55,7 @@ set(NEFON_INCLUDE_DIRS
 set(NEFON_GPU_SOURCES
     csrc/runtime/arena_allocator.cu
     csrc/runtime/host_hugepage_dma.cu
+    csrc/runtime/mapped_host_store.cu
     csrc/runtime/model_weights.cu
     csrc/runtime/prefix_ring_cache.cu
     csrc/runtime/engine.cu
@@ -429,6 +430,12 @@ if(BUILD_TESTING)
         add_test(NAME dsv41_engine COMMAND test_dsv41_engine)
         set_tests_properties(dsv41_engine PROPERTIES LABELS "gpu;model")
     endif()
+
+    # MappedHostExpertStore: zero-copy HugePage host RAM for oversized MoE experts (Task 1).
+    add_executable(test_mapped_host_store tests/test_mapped_host_store.cu)
+    target_link_libraries(test_mapped_host_store PRIVATE nefon_core)
+    add_test(NAME mapped_host_store COMMAND test_mapped_host_store)
+    set_tests_properties(mapped_host_store PROPERTIES LABELS "gpu")
 
     add_executable(test_inkling2_chat tests/test_inkling2_chat.cpp)
     target_link_libraries(test_inkling2_chat PRIVATE nefon_core)
