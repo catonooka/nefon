@@ -4257,11 +4257,18 @@ void moe_top8_build_worklist_fused_kernel(
     float* __restrict__ shared_scale,          // [M]
     MoEExpertWorkItem* __restrict__ items,     // [M * 8]
     int32_t* __restrict__ num_items,           // [1]
-    int M_act = M_CAP
+    int M_act = M_CAP,
+    int coprune_en = 0,       // CoPrune+ Safe: 0 = baseline dense Top-8 (bit-identical)
+    int cp_kmin = 3,          // draft slot 1 core floor (anchor slot 0 always keeps k = 8)
+    int cp_ktail = 2,         // draft slots t >= 2 core floor
+    int cp_qsa_boost = 0,     // +1 core floor on draft slots for QSA-adjacent layers
+    float cp_wmin_eff = 0.18f,// window-normalized utility threshold
+    float cp_lambda = 0.75f   // survival discount lambda^t
 ) {
     const int tid  = threadIdx.x; // 0..255
     const int warp = tid >> 5;    // 0..7
     const int lane = tid & 31;    // 0..31
+    const int total_slots = M_act * 8;
 
     __shared__ int32_t  s_topk_id[128];
     __shared__ float    s_topk_logits[128];
@@ -4269,6 +4276,12 @@ void moe_top8_build_worklist_fused_kernel(
     __shared__ uint64_t s_mask_lo[256];
     __shared__ uint64_t s_mask_hi[256];
     __shared__ uint32_t s_warp_cnt[8];
+    // CoPrune+ Safe Phase 1.5 state (only touched when coprune_en != 0):
+    //   s_core[e] = expert e belongs to some token's core set, s_util[e] = lambda-discounted utility,
+    //   s_lam[t]  = lambda^t survival discount.
+    __shared__ uint8_t s_core[256];
+    __shared__ float   s_util[256];
+    __shared__ float   s_lam[16];
 
     s_mask_lo[tid] = 0ULL;
     s_mask_hi[tid] = 0ULL;
@@ -4349,14 +4362,71 @@ void moe_top8_build_worklist_fused_kernel(
     }
     __syncthreads();
 
+    // Phase 1.5: CoPrune+ Safe single-CTA survivor selection (LuckySpec Module A, §3.1/§3.2).
+    //   Anchor t=0 keeps all 8 slots; draft t>=1 keeps its core top-k, every expert that is core
+    //   for some token, and slots whose lambda-discounted normalized utility clears the threshold.
+    //   Fully skipped when coprune_en == 0 -> 100% bit-identical to the dense baseline.
+    if (coprune_en != 0 && M_act >= 2) {
+        s_core[tid] = 0;
+        s_util[tid] = 0.0f;
+        if (tid < 16) {
+            float lam_t = 1.0f;
+            for (int t = 0; t < tid; ++t) lam_t *= cp_lambda;
+            s_lam[tid] = lam_t;
+        }
+        __syncthreads();
+
+        const int m = tid >> 3;
+        const int r = tid & 7;
+        // Anchor (m=0) is exact k=8; draft slot 1 uses k_min; deeper drafts use k_tail (+QSA boost).
+        const int k_floor = (m == 0) ? 8 : min(8, ((m == 1) ? cp_kmin : cp_ktail) + cp_qsa_boost);
+
+        // Pass 1: core-slot flags + lambda-discounted utility per expert. s_topk_w is already
+        // normalized (sum_r w = 1) from Phase 1, so s_util is a normalized survival mass.
+        if (tid < total_slots) {
+            const int eid = s_topk_id[tid];
+            if (r < k_floor) s_core[eid] = 1;
+            atomicAdd(&s_util[eid], s_lam[m] * s_topk_w[tid]);
+        }
+        __syncthreads();
+
+        // Pass 2: drop non-core slots below the window-normalized utility threshold.
+        if (tid < total_slots) {
+            const int eid = s_topk_id[tid];
+            const bool keep = (r < k_floor) || (s_core[eid] != 0) || (s_util[eid] >= cp_wmin_eff);
+            if (!keep) {
+                s_topk_id[tid] = -1;
+                s_topk_w[tid]  = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // Pass 3: weight-sum-preserving renormalization per token (8-lane butterfly).
+        for (int mt = warp; mt < M_act; mt += 8) {
+            if (lane < 8) {
+                const int slot = mt * 8 + lane;
+                float w_sum = s_topk_w[slot];
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) w_sum += __shfl_xor_sync(0xFFu, w_sum, off, 8);
+                const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
+                const float rw = (s_topk_id[slot] >= 0) ? (s_topk_w[slot] * inv_w) : 0.0f;
+                topk_ids[slot]     = s_topk_id[slot];
+                topk_weights[slot] = rw;
+                s_topk_w[slot]     = rw;
+            }
+        }
+        __syncthreads();
+    }
+
     // Phase 2: 100% Parallel 256-thread Smem-Ballot Worklist (handles up to 128 slots = M=16!)
-    const int total_slots = M_act * 8;
     if (tid < total_slots) {
         const int eid = s_topk_id[tid];
-        if (tid < 64) {
-            atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_lo[eid]), 1ULL << tid);
-        } else {
-            atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_hi[eid]), 1ULL << (tid - 64));
+        if (eid >= 0) { // CoPrune+ pruned slots (-1) never enter the worklist!
+            if (tid < 64) {
+                atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_lo[eid]), 1ULL << tid);
+            } else {
+                atomicOr(reinterpret_cast<unsigned long long*>(&s_mask_hi[eid]), 1ULL << (tid - 64));
+            }
         }
     }
     __syncthreads();
@@ -4463,6 +4533,7 @@ void moe_rotate_routed_verify_kernel(
 
     const bool is_shared = (slot >= max_slots);
     const int tok = is_shared ? (slot - max_slots) : (slot >> 3);
+    if (!is_shared && topk_ids[slot] < 0) return; // CoPrune+ pruned slot: never touch gate_suh/up_suh
     const half* su = is_shared
         ? (is_up ? sh_up_suh : sh_gate_suh)
         : ((is_up ? up_suh : gate_suh) + static_cast<size_t>(topk_ids[slot]) * K);
@@ -4814,6 +4885,7 @@ void moe_reduce_swiglu_verify_routed_kernel(
     const int col  = (nb << 7) + (lane << 2);
 
     const bool is_shared = (slot >= max_slots);
+    if (!is_shared && topk_ids[slot] < 0) return; // CoPrune+ pruned slot: never index gate_svh/up_svh/down_suh
     const float* pg;
     const float* pu;
     if (is_shared) {
@@ -5186,8 +5258,11 @@ void moe_down_verify_routed_plus_shared_sum_kernel(
 
     __shared__ float s_exp[9][128];
 
-    if (e < 8) {
-        const int slot = m * 8 + e;
+    const int slot = m * 8 + e; // routed slot index (only used when e < 8)
+    if (e < 8 && (topk_ids[slot] < 0 || topk_weights[slot] == 0.0f)) {
+        // CoPrune+ pruned slot: contribute an exact zero, never index down_svh or down_partials!
+        *reinterpret_cast<float4*>(&s_exp[e][col4]) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else if (e < 8) {
         float4 f0 = *reinterpret_cast<const float4*>(down_partials + (static_cast<size_t>(slot) * K_GRID + 0) * N + out_col);
         float v0 = f0.x, v1 = f0.y, v2 = f0.z, v3 = f0.w;
         if constexpr (K_GRID == 2) {
@@ -5371,6 +5446,70 @@ static inline bool prefer_single_stream_moe_hip() {
 #else
     return false;
 #endif
+}
+
+// ============================================================================
+// CoPrune+ Safe (LuckySpec Module A, arXiv:2612.19204 §3.1/§3.2): sparse verify-slot
+// pruning. Default OFF (NEFON_COPRUNE=0) so M=1, prefill and independent multi-request
+// batch decode stay 100% bit-identical. No DriftGuard.
+// ============================================================================
+struct CopruneCfg {
+    int   en        = 0;     // 0 = dense baseline Top-8
+    int   kmin      = 3;     // draft slot 1 core floor
+    int   ktail     = 2;     // draft slots t >= 2 core floor
+    int   qsa_boost = 0;     // +1 core floor on draft slots for QSA-adjacent layers
+    float wmin_eff  = 0.18f; // window-normalized utility threshold
+    float lambda    = 0.75f; // survival discount
+};
+
+static inline int coprune_env_int(const char* name, int def) {
+    if (const char* s = std::getenv(name)) return std::atoi(s);
+    return def;
+}
+
+static inline float coprune_env_float(const char* name, float def) {
+    if (const char* s = std::getenv(name)) return static_cast<float>(std::atof(s));
+    return def;
+}
+
+// Resolve the CoPrune+ config for one verify step (M tokens of one speculative chain, layer idx).
+// force_enable bypasses NEFON_COPRUNE for unit tests; head/tail protection always applies.
+static CopruneCfg coprune_make_cfg(
+    int M, int layer_idx, bool enable,
+    int k_min, float w_min, float lambda, int protect_head, int protect_tail
+) {
+    CopruneCfg cfg;
+    if (!enable || layer_idx < 0 || M < 2) return cfg; // disabled -> dense, bit-identical
+    protect_head = std::max(0, std::min(ModelConfig::NUM_LAYERS, protect_head));
+    protect_tail = std::max(0, std::min(ModelConfig::NUM_LAYERS, protect_tail));
+    if (layer_idx < protect_head || layer_idx >= ModelConfig::NUM_LAYERS - protect_tail) return cfg;
+
+    cfg.kmin      = std::max(1, std::min(8, k_min));
+    cfg.ktail     = std::max(1, cfg.kmin - 1);
+    cfg.lambda    = std::min(1.0f, std::max(1e-3f, lambda)); // clamped to (0, 1]
+    cfg.qsa_boost = ModelConfig::is_qsa_layer(layer_idx) ? 1 : 0;
+
+    // Corollary 1: normalize the threshold from T_ref = 4 to the actual verify window M.
+    float sum_lam_T = 0.0f, lam_t = 1.0f;
+    for (int t = 0; t < M; ++t) { sum_lam_T += lam_t; lam_t *= cfg.lambda; }
+    const float l = cfg.lambda;
+    const float sum_lam_ref = 1.0f + l + l * l + l * l * l;
+    cfg.wmin_eff = std::min(4.0f, std::max(0.0f, w_min)) * (sum_lam_T / sum_lam_ref);
+    cfg.en = 1;
+    return cfg;
+}
+
+// Production path: reads the NEFON_COPRUNE* env once per verify step (a single getenv while OFF).
+static CopruneCfg coprune_resolve_env(int M, int layer_idx) {
+    if (layer_idx < 0 || M < 2) return CopruneCfg{};
+    if (coprune_env_int("NEFON_COPRUNE", 0) == 0) return CopruneCfg{}; // default OFF
+    return coprune_make_cfg(
+        M, layer_idx, true,
+        coprune_env_int("NEFON_COPRUNE_KMIN", 3),
+        coprune_env_float("NEFON_COPRUNE_WMIN", 0.18f),
+        coprune_env_float("NEFON_COPRUNE_LAMBDA", 0.75f),
+        coprune_env_int("NEFON_COPRUNE_PROTECT_HEAD", 2),
+        coprune_env_int("NEFON_COPRUNE_PROTECT_TAIL", 2));
 }
 
 static inline bool hip_fuse_epilogue_enabled(int fuse_override = -1) {
@@ -5934,7 +6073,8 @@ void launch_moe_decode_verify(
     cudaEvent_t ev_fork,
     cudaEvent_t ev_join,
     int fuse_override,
-    cublasHandle_t cublas
+    cublasHandle_t cublas,
+    int coprune_layer_idx
 ) {
     const bool has_shared_lora = moe.shared_lora.active();
 
@@ -6075,6 +6215,8 @@ void launch_moe_decode_verify(
         return;
     }
 
+    // CoPrune+ Safe: sparse verify-slot pruning, default OFF (100% bit-identical baseline).
+    const CopruneCfg coprune = coprune_resolve_env(M, coprune_layer_idx);
     const int max_slots = M * 8;
     const bool has_aux  = (stream_aux != nullptr && ev_fork != nullptr && ev_join != nullptr) && !prefer_single_stream_moe_hip();
     cudaStream_t sh_stream = has_aux ? stream_aux : stream;
@@ -6125,7 +6267,8 @@ void launch_moe_decode_verify(
         moe_router_gemv_batch_splitk_kernel<MCAP><<<dim3(2, 257), 128, 0, stream>>>(
             x, moe.router_gate, moe.shared_expert_gate, router_partials, M);
         moe_top8_build_worklist_fused_kernel<MCAP><<<1, 256, 0, stream>>>(
-            router_partials, topk_ids, topk_weights, shared_scale, items, num_items, M);
+            router_partials, topk_ids, topk_weights, shared_scale, items, num_items, M,
+            coprune.en, coprune.kmin, coprune.ktail, coprune.qsa_boost, coprune.wmin_eff, coprune.lambda);
     };
     switch (M) {
         case 2: dispatch_router_worklist.template operator()<2>(); break;
@@ -6228,13 +6371,64 @@ void launch_moe_forward(
     cudaEvent_t ev_fork,
     cudaEvent_t ev_join,
     int fuse_override,
-    cublasHandle_t cublas
+    cublasHandle_t cublas,
+    int coprune_layer_idx
 ) {
     if (M > EXL3_MAX_DECODE_M) {
         launch_moe_prefill(x, moe, out_f32, scratch, M, stream, cublas);
         return;
     }
-    launch_moe_decode_verify(x, moe, out_f32, scratch, M, stream, stream_aux, ev_fork, ev_join, fuse_override, cublas);
+    launch_moe_decode_verify(
+        x, moe, out_f32, scratch, M, stream, stream_aux, ev_fork, ev_join, fuse_override, cublas, coprune_layer_idx);
+}
+
+// ----------------------------------------------------------------------------
+// CoPrune+ Safe unit-test hook (tests/test_coprune_verify.cu): one single-CTA worklist build
+// at M_CAP=8 with an explicit config (no env reads). Head/tail protection still applies.
+// ----------------------------------------------------------------------------
+__global__ void coprune_test_dump_items_kernel(
+    const MoEExpertWorkItem* __restrict__ items,
+    const int32_t* __restrict__ num_items,
+    int32_t* __restrict__ out_expert_ids,
+    int32_t* __restrict__ out_counts
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= *num_items) return;
+    out_expert_ids[i] = items[i].expert_id;
+    out_counts[i]     = items[i].count;
+}
+
+void test_launch_coprune_worklist(
+    const float* d_router_partials,
+    int32_t* d_topk_ids,
+    float* d_topk_weights,
+    float* d_shared_scale,
+    int32_t* d_item_expert_ids,
+    int32_t* d_item_counts,
+    int32_t* d_num_items,
+    int M,
+    int coprune_layer_idx,
+    int force_enable,
+    int k_min,
+    float w_min,
+    float lambda,
+    int protect_head,
+    int protect_tail,
+    cudaStream_t stream
+) {
+    const CopruneCfg cfg = coprune_make_cfg(
+        M, coprune_layer_idx, force_enable != 0, k_min, w_min, lambda, protect_head, protect_tail);
+
+    // Test-only worklist scratch (the engine passes its arena buffer instead).
+    MoEExpertWorkItem* d_items = nullptr;
+    HF_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_items), sizeof(MoEExpertWorkItem) * 8 * 8));
+    moe_top8_build_worklist_fused_kernel<8><<<1, 256, 0, stream>>>(
+        d_router_partials, d_topk_ids, d_topk_weights, d_shared_scale, d_items, d_num_items, M,
+        cfg.en, cfg.kmin, cfg.ktail, cfg.qsa_boost, cfg.wmin_eff, cfg.lambda);
+    coprune_test_dump_items_kernel<<<1, 128, 0, stream>>>(
+        d_items, d_num_items, d_item_expert_ids, d_item_counts);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    HF_CUDA_CHECK(cudaFree(d_items)); // implicit sync: this hook is not on a hot path
 }
 
 void test_launch_moe_router_top8_m1(

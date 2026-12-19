@@ -355,7 +355,8 @@ void launch_moe_decode_verify(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int fuse_override = -1,
-    cublasHandle_t cublas = nullptr
+    cublasHandle_t cublas = nullptr,
+    int coprune_layer_idx = -1
 );
 
 // General MoE forward (handles any M >= 1; chunks M > 8 into verified micro-batches until M2 Regime B)
@@ -370,7 +371,29 @@ void launch_moe_forward(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int fuse_override = -1,
-    cublasHandle_t cublas = nullptr
+    cublasHandle_t cublas = nullptr,
+    int coprune_layer_idx = -1
+);
+
+// Unit-test hook for the CoPrune+ Safe single-CTA worklist phase (tests/test_coprune_verify.cu).
+// coprune_layer_idx < 0 or protect_head/tail protection keeps the baseline dense Top-8.
+void test_launch_coprune_worklist(
+    const float* d_router_partials, // [2, M, 257] FP32
+    int32_t* d_topk_ids,            // [M * 8]
+    float* d_topk_weights,          // [M * 8]
+    float* d_shared_scale,          // [M]
+    int32_t* d_item_expert_ids,     // [M * 8] output: items[i].expert_id for i < *d_num_items
+    int32_t* d_item_counts,         // [M * 8] output: items[i].count for i < *d_num_items
+    int32_t* d_num_items,           // [1]
+    int M,                         // 2..8
+    int coprune_layer_idx,         // -1 = disabled, 0..39 = layer index
+    int force_enable,              // 0 = disabled, 1 = enabled (bypasses env for unit tests)
+    int k_min,                     // draft slot 1 core floor (default 3)
+    float w_min,                   // utility threshold at T_ref=4 (default 0.18f)
+    float lambda,                  // survival discount (default 0.75f)
+    int protect_head,              // leading protected layers (default 2)
+    int protect_tail,              // trailing protected layers (default 2)
+    cudaStream_t stream
 );
 
 // Test-only: runs M=1 Router GEMV + Top-8 epilogue (fuse_override: -1=env, 0=baseline, 1=fused).

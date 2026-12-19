@@ -1321,7 +1321,7 @@ void HyperFoldEngine::capture_verify_graph(int slot, int M, int is_sparse) {
             d_streams_, lw.mlp_hc, pend_y, pend_post,
             d_mixed_, cur_post, d_work_scratch_, cublas_, M, stream_compute_);
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_);
+                           stream_aux_, ev_fork_, ev_join_, /*fuse_override=*/-1, /*cublas=*/nullptr, l);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
         std::swap(cur_post, alt_post);
@@ -5606,7 +5606,7 @@ const float* HyperFoldEngine::forward_verify_speculative(const int64_t* tokens, 
 
         pb();
         launch_moe_forward(d_mixed_, lw.moe, d_sublayer_y_, d_work_scratch_, M, stream_compute_,
-                           stream_aux_, ev_fork_, ev_join_, -1, cublas_);
+                           stream_aux_, ev_fork_, ev_join_, /*fuse_override=*/-1, cublas_, l);
         pe(t_moe);
         pend_y = d_sublayer_y_;
         pend_post = cur_post;
