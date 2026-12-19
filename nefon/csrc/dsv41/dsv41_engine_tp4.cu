@@ -269,7 +269,19 @@ void Dsv41Engine::init_tp4() {
     tap_cap_ = std::min(128, T_act);
     head_logits_cap_ = 32;
 
-    max_batch_slots_ = std::clamp(opts_.max_batch_slots, 1, 4);
+    const bool fp32_kv = (std::getenv("NEFON_DSV41_FP32_KV") && std::getenv("NEFON_DSV41_FP32_KV")[0] == '1');
+    paged_kv_enabled_ = !fp32_kv && !(std::getenv("NEFON_DSV41_PAGED_KV") && std::getenv("NEFON_DSV41_PAGED_KV")[0] == '0');
+    paged_kv_num_pages_ = 0;
+    if (paged_kv_enabled_) {
+        paged_kv_num_pages_ = (max_seq >= 131072) ? 4096 : 2048;
+        if (const char* ep = std::getenv("NEFON_DSV41_KV_POOL_PAGES"); ep && ep[0] >= '1' && ep[0] <= '9') {
+            paged_kv_num_pages_ = std::clamp(std::atoi(ep), 256, 16384);
+        }
+        kv_page_mgr_.init(paged_kv_num_pages_, 16); // up to 16 VRAM-pinned preset roots
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) slot_comp_pages_[ks].clear();
+    }
+
+    max_batch_slots_ = std::clamp(opts_.max_batch_slots, 1, paged_kv_enabled_ ? kMaxBatchSlots : 4);
     active_slot_ = 0;
     batch_slots_.clear();
     if (max_batch_slots_ > 1) {
@@ -279,10 +291,19 @@ void Dsv41Engine::init_tp4() {
     for (int r = 0; r < ng; ++r) {
         HF_CUDA_CHECK(cudaSetDevice(gpus[r]));
         ws_[r].init_engine(gpus[r], T_act, opts_.moe_slice_t);
-        tp_kv_[r].init_for_rank(weights_, max_seq, r);
-        for (int s_idx = 1; s_idx < max_batch_slots_; ++s_idx) {
-            batch_slots_[s_idx].tp_kv[r].init_for_rank(weights_, max_seq, r);
-            batch_slots_[s_idx].token_history.reserve(max_seq);
+        if (paged_kv_enabled_) {
+            tp_kv_pool_[r].init(gpus[r], paged_kv_num_pages_);
+            tp_kv_[r].init_for_rank_paged(weights_, max_seq, r, tp_kv_pool_[r]);
+            for (int s_idx = 1; s_idx < max_batch_slots_; ++s_idx) {
+                batch_slots_[s_idx].tp_kv[r].init_for_rank_paged(weights_, max_seq, r, tp_kv_pool_[r]);
+                batch_slots_[s_idx].token_history.reserve(max_seq);
+            }
+        } else {
+            tp_kv_[r].init_for_rank(weights_, max_seq, r);
+            for (int s_idx = 1; s_idx < max_batch_slots_; ++s_idx) {
+                batch_slots_[s_idx].tp_kv[r].init_for_rank(weights_, max_seq, r);
+                batch_slots_[s_idx].token_history.reserve(max_seq);
+            }
         }
 
         auto& b = gb_[r];
@@ -449,7 +470,11 @@ void Dsv41Engine::init_tp4() {
             HF_CUDA_CHECK(cudaMemcpy(bs.d_bak_ptrs[r],  bs.tp_kv[r].bak_layer_rings.data(), static_cast<size_t>(nl) * sizeof(float*), cudaMemcpyHostToDevice));
         }
     }
-    if (opts_.verbose && max_batch_slots_ > 1) {
+    if (opts_.verbose && paged_kv_enabled_) {
+        std::printf("[Dsv41Engine TP=4] Paged FP4 KV Pool enabled: %d pages x 256 comp-pos (%.1f MiB/GPU), max_batch_slots=%d, max_pinned_roots=%d\n",
+                    paged_kv_num_pages_, tp_kv_pool_[0].total_vram_bytes() / (1024.0 * 1024.0),
+                    max_batch_slots_, kv_page_mgr_.max_pinned_roots());
+    } else if (opts_.verbose && max_batch_slots_ > 1) {
         std::printf("[Dsv41Engine TP=4] Continuous batching enabled: max_batch_slots=%d (max_seq=%d/slot)\n",
                     max_batch_slots_, max_seq);
     }
@@ -588,6 +613,171 @@ void Dsv41Engine::capture_mid_ckpt_tp4(int pos) {
     active_mid_ckpts_.push_back(std::move(ck));
 }
 
+
+namespace {
+template <typename SpanVec>
+std::vector<PagedImgSpan> to_paged_img_spans(const SpanVec& in) {
+    std::vector<PagedImgSpan> out;
+    out.reserve(in.size());
+    for (const auto& s : in) out.push_back({s.start, s.len, s.hash_lo, s.hash_hi});
+    return out;
+}
+} // namespace
+
+void Dsv41Engine::sync_slot_page_table_tp4(int slot, int ks) {
+    if (!paged_kv_enabled_) return;
+    const auto& pages = slot_pages_cref(slot, ks);
+    if (pages.empty()) return;
+    for (int r = 0; r < 4; ++r) {
+        auto& kv = (slot == active_slot_) ? tp_kv_[r] : batch_slots_[slot].tp_kv[r];
+        auto& cb = kv.comp[ks];
+        if (!cb.d_page_table) continue;
+        const int n = std::min(static_cast<int>(pages.size()), cb.page_table_cap);
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
+        HF_CUDA_CHECK(cudaMemcpyAsync(cb.d_page_table, pages.data(),
+                                      static_cast<size_t>(n) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, ws_[r].compute_stream));
+    }
+}
+
+void Dsv41Engine::clear_slot_pages_tp4(int slot) {
+    if (!paged_kv_enabled_) return;
+    for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+        kv_page_mgr_.release_pages(slot_pages_ref(slot, ks));
+    }
+}
+
+void Dsv41Engine::prepare_slot_pages_for_write_tp4(int slot, int ks, int old_clen, int new_clen) {
+    if (!paged_kv_enabled_ || new_clen <= old_clen) return;
+    auto& pages = slot_pages_ref(slot, ks);
+    const size_t prev_sz = pages.size();
+    std::vector<PagedCowCopy> cows;
+    if (!kv_page_mgr_.ensure_writable(pages, old_clen, new_clen, cows)) {
+        for (int s = 0; s < max_batch_slots_; ++s) {
+            if (s == slot || s == active_slot_) continue;
+            bool has_pages = false;
+            for (int k = 0; k < Dsv41KvState::kNumKvSrc; ++k) {
+                if (!slot_pages_cref(s, k).empty()) has_pages = true;
+            }
+            if (has_pages) {
+                clear_slot_pages_tp4(s);
+                batch_slots_[s].pos = 0;
+                batch_slots_[s].dspark_pos = 0;
+                batch_slots_[s].token_history.clear();
+                for (int r = 0; r < 4; ++r) {
+                    batch_slots_[s].tp_kv[r].pos = 0;
+                    batch_slots_[s].tp_kv[r].dspark_pos = 0;
+                    for (int k = 0; k < Dsv41KvState::kNumKvSrc; ++k) {
+                        batch_slots_[s].tp_kv[r].comp[k].clen = 0;
+                        batch_slots_[s].tp_kv[r].comp[k].has_half = false;
+                    }
+                }
+                cows.clear();
+                if (kv_page_mgr_.ensure_writable(pages, old_clen, new_clen, cows)) break;
+            }
+        }
+        if (static_cast<int>(pages.size()) * Dsv41PagedKvPool::kPageSize < new_clen) {
+            throw std::runtime_error("Dsv41Engine: Paged FP4 KV pool exhausted (increase NEFON_DSV41_KV_POOL_PAGES)");
+        }
+    }
+    if (!cows.empty()) {
+        run_tp4_parallel([&](int r) {
+            auto s = ws_[r].compute_stream;
+            for (const auto& c : cows) {
+                tp_kv_pool_[r].copy_page_partial_d2d(c.dst_page, c.src_page, c.n_entries, s);
+            }
+        });
+    }
+    if (!cows.empty() || pages.size() != prev_sz) {
+        sync_slot_page_table_tp4(slot, ks);
+    }
+}
+
+void Dsv41Engine::publish_slot_radix_tp4(int slot, bool pin_root) {
+    if (!paged_kv_enabled_) return;
+    const auto& hist = (slot == active_slot_) ? token_history_ : batch_slots_[slot].token_history;
+    const int pos = (slot == active_slot_) ? kv_.pos : batch_slots_[slot].pos;
+    if (pos < Dsv41PagedKvPool::kPageSize || static_cast<int>(hist.size()) < pos) return;
+    const auto& spans_in = (slot == active_slot_) ? live_img_spans_ : batch_slots_[slot].live_img_spans;
+    auto pspans = to_paged_img_spans(spans_in);
+    const auto& kv0 = (slot == active_slot_) ? tp_kv_[0] : batch_slots_[slot].tp_kv[0];
+    for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+        const auto& cb = kv0.comp[ks];
+        if (cb.causal_offset != 0 || cb.clen < Dsv41PagedKvPool::kPageSize) continue;
+        bool mut = kv_page_mgr_.publish_full_pages(
+            ks, slot_pages_ref(slot, ks), cb.clen, hist.data(), pos, cb.ratio, pspans, pin_root);
+        if (mut) sync_slot_page_table_tp4(slot, ks);
+    }
+}
+
+bool Dsv41Engine::fork_slot_cow_tp4(int src_slot, int dst_slot) {
+    if (!paged_kv_enabled_ || src_slot == dst_slot || src_slot < 0 || dst_slot < 0 ||
+        src_slot >= max_batch_slots_ || dst_slot >= max_batch_slots_) return false;
+    const auto& cfg = weights_.config();
+    const int nl = cfg.num_hidden_layers;
+    const size_t ring_bytes = static_cast<size_t>(cfg.sliding_window) * cfg.head_dim * sizeof(float);
+
+    for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+        kv_page_mgr_.fork_pages(slot_pages_cref(src_slot, ks), slot_pages_ref(dst_slot, ks));
+        sync_slot_page_table_tp4(dst_slot, ks);
+    }
+
+    run_tp4_parallel([&](int r) {
+        auto& skv = (src_slot == active_slot_) ? tp_kv_[r] : batch_slots_[src_slot].tp_kv[r];
+        auto& dkv = (dst_slot == active_slot_) ? tp_kv_[r] : batch_slots_[dst_slot].tp_kv[r];
+        auto s = ws_[r].compute_stream;
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+            dkv.comp[ks].clen = skv.comp[ks].clen;
+            dkv.comp[ks].mirror_clen = 0;
+            dkv.comp[ks].causal_offset = skv.comp[ks].causal_offset;
+            dkv.comp[ks].has_half = skv.comp[ks].has_half;
+            if (dkv.comp[ks].ratio > 1 && dkv.comp[ks].has_half && dkv.comp[ks].half_kvc && skv.comp[ks].half_kvc) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(dkv.comp[ks].half_kvc, skv.comp[ks].half_kvc, static_cast<size_t>(cfg.head_dim) * sizeof(float), cudaMemcpyDeviceToDevice, s));
+                HF_CUDA_CHECK(cudaMemcpyAsync(dkv.comp[ks].half_sc,  skv.comp[ks].half_sc,  static_cast<size_t>(cfg.head_dim) * sizeof(float), cudaMemcpyDeviceToDevice, s));
+            }
+        }
+        for (int li = 0; li < nl; ++li) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(dkv.layer_ring_kv[li], skv.layer_ring_kv[li], ring_bytes, cudaMemcpyDeviceToDevice, s));
+        }
+        if (opts_.enable_dspark && weights_.num_mtp_layers() == 3) {
+            for (int b = 0; b < 3; ++b) {
+                if (dkv.dspark_ring_kv[b] && skv.dspark_ring_kv[b]) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(dkv.dspark_ring_kv[b], skv.dspark_ring_kv[b], ring_bytes, cudaMemcpyDeviceToDevice, s));
+                }
+            }
+        }
+        dkv.pos = skv.pos;
+        dkv.dspark_pos = skv.dspark_pos;
+        HF_CUDA_CHECK(cudaStreamSynchronize(s));
+    });
+
+    auto& shist = (src_slot == active_slot_) ? token_history_ : batch_slots_[src_slot].token_history;
+    auto& dhist = (dst_slot == active_slot_) ? token_history_ : batch_slots_[dst_slot].token_history;
+    const int spos = (src_slot == active_slot_) ? kv_.pos : batch_slots_[src_slot].pos;
+    const int sdp  = (src_slot == active_slot_) ? kv_.dspark_pos : batch_slots_[src_slot].dspark_pos;
+    const auto& sspan = (src_slot == active_slot_) ? live_img_spans_ : batch_slots_[src_slot].live_img_spans;
+    const int sfimg = (src_slot == active_slot_) ? live_first_img_pos_ : batch_slots_[src_slot].live_first_img_pos;
+
+    dhist.assign(shist.begin(), shist.begin() + std::min(static_cast<size_t>(spos), shist.size()));
+    if (dst_slot == active_slot_) {
+        kv_.pos = spos;
+        kv_.dspark_pos = sdp;
+        live_img_spans_ = sspan;
+        live_first_img_pos_ = sfimg;
+        live_last_logits_.clear();
+        live_last_logits_pos_ = -1;
+        active_mid_ckpts_.clear();
+    } else {
+        batch_slots_[dst_slot].pos = spos;
+        batch_slots_[dst_slot].dspark_pos = sdp;
+        batch_slots_[dst_slot].live_img_spans = sspan;
+        batch_slots_[dst_slot].live_first_img_pos = sfimg;
+        batch_slots_[dst_slot].live_last_logits.clear();
+        batch_slots_[dst_slot].live_last_logits_pos = -1;
+    }
+    return true;
+}
+
 bool Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::vector<float>* exact_logits, bool pinned) {
     if (!weights_.is_tp() || kv_.pos <= 0 || !tp_kv_[0].comp[0].use_fp4) return false;
     const size_t limit = prefix_cache_limit_bytes();
@@ -660,10 +850,25 @@ bool Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::ve
             snap.ckv_scales[ks].resize(static_cast<size_t>(cb.clen) * kDsv41CkvScaleBytes);
             snap.ik_codes[ks].resize(static_cast<size_t>(cb.clen) * kDsv41IkCodeBytes);
             snap.ik_scales[ks].resize(static_cast<size_t>(cb.clen) * kDsv41IkScaleBytes);
-            HF_CUDA_CHECK(cudaMemcpyAsync(snap.ckv_codes[ks].data(),  cb.ckv_codes,  snap.ckv_codes[ks].size(),  cudaMemcpyDeviceToHost, s));
-            HF_CUDA_CHECK(cudaMemcpyAsync(snap.ckv_scales[ks].data(), cb.ckv_scales, snap.ckv_scales[ks].size(), cudaMemcpyDeviceToHost, s));
-            HF_CUDA_CHECK(cudaMemcpyAsync(snap.ik_codes[ks].data(),   cb.ik_codes,   snap.ik_codes[ks].size(),   cudaMemcpyDeviceToHost, s));
-            HF_CUDA_CHECK(cudaMemcpyAsync(snap.ik_scales[ks].data(),  cb.ik_scales,  snap.ik_scales[ks].size(),  cudaMemcpyDeviceToHost, s));
+            if (cb.paged) {
+                const auto& pages = slot_pages_cref(active_slot_, ks);
+                constexpr int kPS = Dsv41PagedKvPool::kPageSize;
+                for (int off = 0, pi = 0; off < cb.clen && pi < static_cast<int>(pages.size()); off += kPS, ++pi) {
+                    const int n = std::min(kPS, cb.clen - off);
+                    tp_kv_pool_[0].copy_page_to_host(
+                        pages[pi], n,
+                        snap.ckv_codes[ks].data()  + static_cast<size_t>(off) * kDsv41CkvCodeBytes,
+                        snap.ckv_scales[ks].data() + static_cast<size_t>(off) * kDsv41CkvScaleBytes,
+                        snap.ik_codes[ks].data()   + static_cast<size_t>(off) * kDsv41IkCodeBytes,
+                        snap.ik_scales[ks].data()  + static_cast<size_t>(off) * kDsv41IkScaleBytes,
+                        s);
+                }
+            } else {
+                HF_CUDA_CHECK(cudaMemcpyAsync(snap.ckv_codes[ks].data(),  cb.ckv_codes,  snap.ckv_codes[ks].size(),  cudaMemcpyDeviceToHost, s));
+                HF_CUDA_CHECK(cudaMemcpyAsync(snap.ckv_scales[ks].data(), cb.ckv_scales, snap.ckv_scales[ks].size(), cudaMemcpyDeviceToHost, s));
+                HF_CUDA_CHECK(cudaMemcpyAsync(snap.ik_codes[ks].data(),   cb.ik_codes,   snap.ik_codes[ks].size(),   cudaMemcpyDeviceToHost, s));
+                HF_CUDA_CHECK(cudaMemcpyAsync(snap.ik_scales[ks].data(),  cb.ik_scales,  snap.ik_scales[ks].size(),  cudaMemcpyDeviceToHost, s));
+            }
         }
         if (cb.ratio > 1 && cb.has_half && cb.half_kvc && cb.half_sc) {
             snap.half_kvc[ks].resize(cfg.head_dim);
@@ -727,6 +932,9 @@ bool Dsv41Engine::save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::ve
             std::fflush(stdout);
         }
     }
+    if (paged_kv_enabled_) {
+        publish_slot_radix_tp4(active_slot_, is_pin);
+    }
     return is_pin;
 }
 
@@ -786,6 +994,39 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
             }
         }
     }
+    int cow_slot = -1;
+    int cow_pos = 0;
+    if (paged_kv_enabled_ && max_batch_slots_ > 1) {
+        for (int sl = 0; sl < max_batch_slots_; ++sl) {
+            if (sl == active_slot_) continue;
+            const auto& bs = batch_slots_[sl];
+            if (bs.pos < 64 || bs.pos > cap_n || bs.pos > static_cast<int>(bs.token_history.size())) continue;
+            if (bs.pos < cow_pos) continue;
+            if (bs.pos == N && !(out_exact_logits && bs.live_last_logits_pos == N && !bs.live_last_logits.empty())) continue;
+            const bool sclean = bs.live_img_spans.empty() || bs.live_img_spans.front().start >= bs.pos;
+            const bool simgs_ok = sclean
+                ? (pending_img_spans_.empty() || pending_img_spans_.front().start >= bs.pos)
+                : (allow_mm && dsv41_img_spans_match_limit(bs.live_img_spans, pending_img_spans_, bs.pos) == bs.pos);
+            if (!simgs_ok) continue;
+            if (std::memcmp(bs.token_history.data(), tokens, static_cast<size_t>(bs.pos) * sizeof(int32_t)) == 0) {
+                cow_slot = sl;
+                cow_pos = bs.pos;
+            }
+        }
+    }
+    if (cow_slot >= 0 && cow_pos >= best_pos && cow_pos > 0) {
+        flush_engram_prefetch();
+        if (fork_slot_cow_tp4(cow_slot, active_slot_)) {
+            if (cow_pos == N && out_exact_logits && batch_slots_[cow_slot].live_last_logits_pos == N &&
+                !batch_slots_[cow_slot].live_last_logits.empty()) {
+                *out_exact_logits = batch_slots_[cow_slot].live_last_logits;
+                live_last_logits_ = batch_slots_[cow_slot].live_last_logits;
+                live_last_logits_pos_ = N;
+            }
+            return cow_pos;
+        }
+    }
+
     if (best_idx < 0 || best_pos <= 0) return 0;
 
     auto& sn = prefix_cache_[best_idx];
@@ -796,6 +1037,54 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
     const bool is_full = (best_ckpt < 0);
 
     flush_engram_prefetch();
+
+    struct PageUpload { int logical_idx; int phys_page; int n_entries; };
+    std::vector<PageUpload> uploads[Dsv41KvState::kNumKvSrc];
+    if (paged_kv_enabled_) {
+        clear_slot_pages_tp4(active_slot_);
+        auto sn_spans = to_paged_img_spans(sn.img_spans);
+        constexpr int kPS = Dsv41PagedKvPool::kPageSize;
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+            const auto& cb0 = tp_kv_[0].comp[ks];
+            const int target_clen = is_full ? sn.clen[ks] : (best_pos / cb0.ratio);
+            const int target_coff = is_full ? sn.causal_offset[ks] : 0;
+            auto& pages = slot_pages_ref(active_slot_, ks);
+            const int n_pages = (target_clen + kPS - 1) / kPS;
+            const int full_pages = target_clen / kPS;
+            pages.reserve(static_cast<size_t>(n_pages));
+            int32_t parent = -1;
+            bool chain_ok = (target_coff == 0);
+            for (int pi = 0; pi < n_pages; ++pi) {
+                const int n_ent = std::min(kPS, target_clen - pi * kPS);
+                int32_t hit = -1;
+                if (chain_ok && pi < full_pages) {
+                    const int tok_start = pi * kPS * cb0.ratio;
+                    const int tok_end   = tok_start + kPS * cb0.ratio;
+                    if (tok_end <= static_cast<int>(sn.tokens.size())) {
+                        uint64_t lo = 0, hi = 0;
+                        Dsv41RadixPageManager::compute_block_hash(ks, parent, sn.tokens.data(), tok_start, tok_end, sn_spans, lo, hi);
+                        hit = kv_page_mgr_.lookup_radix_page(ks, parent, lo, hi);
+                    }
+                }
+                if (hit >= 0) {
+                    kv_page_mgr_.retain_page(hit);
+                    pages.push_back(hit);
+                    parent = hit;
+                } else {
+                    chain_ok = false;
+                    int32_t p = kv_page_mgr_.alloc_page();
+                    if (p < 0) {
+                        clear_slot_pages_tp4(active_slot_);
+                        return 0;
+                    }
+                    pages.push_back(p);
+                    uploads[ks].push_back({pi, p, n_ent});
+                }
+            }
+            sync_slot_page_table_tp4(active_slot_, ks);
+        }
+    }
+
     run_tp4_parallel([&](int r) {
         auto& kv = tp_kv_[r];
         auto s = ws_[r].compute_stream;
@@ -807,13 +1096,32 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
             cb.causal_offset = is_full ? sn.causal_offset[ks] : 0;
             cb.has_half = is_full ? sn.has_half[ks] : false;
             if (target_clen > 0) {
-                HF_CUDA_CHECK(cudaMemcpyAsync(cb.ckv_codes,  sn.ckv_codes[ks].data(),  static_cast<size_t>(target_clen) * kDsv41CkvCodeBytes,  cudaMemcpyHostToDevice, s));
-                HF_CUDA_CHECK(cudaMemcpyAsync(cb.ckv_scales, sn.ckv_scales[ks].data(), static_cast<size_t>(target_clen) * kDsv41CkvScaleBytes, cudaMemcpyHostToDevice, s));
-                HF_CUDA_CHECK(cudaMemcpyAsync(cb.ik_codes,   sn.ik_codes[ks].data(),   static_cast<size_t>(target_clen) * kDsv41IkCodeBytes,   cudaMemcpyHostToDevice, s));
-                HF_CUDA_CHECK(cudaMemcpyAsync(cb.ik_scales,  sn.ik_scales[ks].data(),  static_cast<size_t>(target_clen) * kDsv41IkScaleBytes,  cudaMemcpyHostToDevice, s));
-                if (cb.ik_bmin && cb.ik_bmax) {
-                    launch_dsv41_update_quest_minmax(cb.ik_codes, cb.ik_scales, 0, target_clen,
-                                                     cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max, s);
+                if (cb.paged) {
+                    constexpr int kPS = Dsv41PagedKvPool::kPageSize;
+                    for (const auto& up : uploads[ks]) {
+                        const int off = up.logical_idx * kPS;
+                        tp_kv_pool_[r].copy_page_from_host(
+                            up.phys_page, up.n_entries,
+                            sn.ckv_codes[ks].data()  + static_cast<size_t>(off) * kDsv41CkvCodeBytes,
+                            sn.ckv_scales[ks].data() + static_cast<size_t>(off) * kDsv41CkvScaleBytes,
+                            sn.ik_codes[ks].data()   + static_cast<size_t>(off) * kDsv41IkCodeBytes,
+                            sn.ik_scales[ks].data()  + static_cast<size_t>(off) * kDsv41IkScaleBytes,
+                            s);
+                        if (cb.ik_bmin && cb.ik_bmax) {
+                            launch_dsv41_update_quest_minmax(
+                                cb.ik_codes, cb.ik_scales, off, off + up.n_entries,
+                                cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max, s, cb.d_page_table);
+                        }
+                    }
+                } else {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.ckv_codes,  sn.ckv_codes[ks].data(),  static_cast<size_t>(target_clen) * kDsv41CkvCodeBytes,  cudaMemcpyHostToDevice, s));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.ckv_scales, sn.ckv_scales[ks].data(), static_cast<size_t>(target_clen) * kDsv41CkvScaleBytes, cudaMemcpyHostToDevice, s));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.ik_codes,   sn.ik_codes[ks].data(),   static_cast<size_t>(target_clen) * kDsv41IkCodeBytes,   cudaMemcpyHostToDevice, s));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(cb.ik_scales,  sn.ik_scales[ks].data(),  static_cast<size_t>(target_clen) * kDsv41IkScaleBytes,  cudaMemcpyHostToDevice, s));
+                    if (cb.ik_bmin && cb.ik_bmax) {
+                        launch_dsv41_update_quest_minmax(cb.ik_codes, cb.ik_scales, 0, target_clen,
+                                                         cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max, s);
+                    }
                 }
             }
             if (is_full && cb.ratio > 1 && cb.has_half && cb.half_kvc && cb.half_sc) {
@@ -872,6 +1180,9 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
     live_first_img_pos_ = live_img_spans_.empty() ? -1 : live_img_spans_.front().start;
     if (is_full && best_pos == N && out_exact_logits && !sn.last_logits.empty()) {
         *out_exact_logits = sn.last_logits;
+    }
+    if (paged_kv_enabled_) {
+        publish_slot_radix_tp4(active_slot_, sn.pinned);
     }
     return best_pos;
 }
@@ -1188,6 +1499,11 @@ void Dsv41Engine::release_tp4() {
             if (r < static_cast<int>(gpus.size())) bs.tp_kv[r].release(weights_);
         }
     }
+    for (int r = 0; r < 4; ++r) tp_kv_pool_[r].release();
+    kv_page_mgr_.reset();
+    for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) slot_comp_pages_[ks].clear();
+    paged_kv_enabled_ = false;
+    paged_kv_num_pages_ = 0;
     batch_slots_.clear();
     max_batch_slots_ = 1;
     active_slot_ = 0;
@@ -1499,6 +1815,11 @@ void Dsv41Engine::rollback_spec_checkpoint_tp4(int keep_pos) {
         kv.pos = keep_pos;
     });
     kv_.pos = keep_pos;
+    if (paged_kv_enabled_) {
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+            kv_page_mgr_.truncate_pages(slot_pages_ref(active_slot_, ks), tp_kv_[0].comp[ks].clen);
+        }
+    }
 }
 
 void Dsv41Engine::run_layer_range_tp4(
@@ -1585,6 +1906,18 @@ void Dsv41Engine::run_layer_range_tp4(
     float pg_min_w = 0.22f;
     if (const char* pw = std::getenv("NEFON_DSV41_PREGATE_MIN_W"); pw && pw[0] != '\0') {
         pg_min_w = std::clamp(static_cast<float>(std::atof(pw)), 0.0f, 1.0f);
+    }
+
+    if (paged_kv_enabled_) {
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+            const int lid = Dsv41KvState::kKvSrcLayers[ks];
+            if (lid >= l_begin && lid < l_end_excl) {
+                const auto& cb0 = tp_kv_[0].comp[ks];
+                const int ratio = cfg.ratio_for_layer(lid);
+                const int delta = (ratio == 1) ? T : ((T + (cb0.has_half ? 1 : 0)) / 2);
+                if (delta > 0) prepare_slot_pages_for_write_tp4(active_slot_, ks, cb0.clen, cb0.clen + delta);
+            }
+        }
     }
 
     run_tp4_parallel([&](int r) {
@@ -1767,22 +2100,26 @@ void Dsv41Engine::run_layer_range_tp4(
                                 b.comp_scr16, CUDA_R_16F, cfg.head_dim,
                                 &beta, b.ik_tmp, CUDA_R_32F, cfg.index_head_dim,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                            const int32_t* d_pt_w = cb.paged ? cb.d_page_table : nullptr;
                             launch_dsv41_finish_pos(b.ik_tmp, lw.indexer.k_norm, cfg.rms_norm_eps,
                                                     new_clen, cfg.index_head_dim, cfg.qk_rope_head_dim,
                                                     fc, nullptr, rope_pos0, 1, ratio, false, Dsv41QuantMode::FP4_E8M0, nullptr, s,
-                                                    cb.ik_codes + static_cast<size_t>(old_clen) * kDsv41IkCodeBytes,
-                                                    cb.ik_scales + static_cast<size_t>(old_clen) * kDsv41IkScaleBytes);
+                                                    cb.paged ? cb.ik_codes  : (cb.ik_codes  + static_cast<size_t>(old_clen) * kDsv41IkCodeBytes),
+                                                    cb.paged ? cb.ik_scales : (cb.ik_scales + static_cast<size_t>(old_clen) * kDsv41IkScaleBytes),
+                                                    d_pt_w, cb.paged ? old_clen : 0);
                             if (cb.ik_bmin && cb.ik_bmax) {
                                 launch_dsv41_update_quest_minmax(
                                     cb.ik_codes, cb.ik_scales, old_clen, old_clen + new_clen,
-                                    cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max, s);
+                                    cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max, s, d_pt_w);
                             }
                         }
+                        const int32_t* d_pt_c = cb.paged ? cb.d_page_table : nullptr;
                         launch_dsv41_finish_pos(b.ckv_tmp, nullptr, 0.0f, new_clen, cfg.head_dim,
                                                 cfg.qk_rope_head_dim, fc, nullptr, rope_pos0, 1, ratio, false,
                                                 Dsv41QuantMode::FP4_E4M3, nullptr, s,
-                                                cb.ckv_codes + static_cast<size_t>(old_clen) * kDsv41CkvCodeBytes,
-                                                cb.ckv_scales + static_cast<size_t>(old_clen) * kDsv41CkvScaleBytes);
+                                                cb.paged ? cb.ckv_codes  : (cb.ckv_codes  + static_cast<size_t>(old_clen) * kDsv41CkvCodeBytes),
+                                                cb.paged ? cb.ckv_scales : (cb.ckv_scales + static_cast<size_t>(old_clen) * kDsv41CkvScaleBytes),
+                                                d_pt_c, cb.paged ? old_clen : 0);
                         cb.clen += new_clen;
                     }
                 }
@@ -1845,7 +2182,9 @@ void Dsv41Engine::run_layer_range_tp4(
                         b.cand_mask + static_cast<size_t>(q0) * b.cand_stride,
                         b.cand_stride, b.topk_idx + static_cast<size_t>(q0) * cfg.index_topk,
                         b.idx_work, b.idx_work_elems, nullptr, s,
-                        d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max);
+                        d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max,
+                        nullptr, nullptr, 0, nullptr,
+                        (active_kv_src >= 0 && kv.comp[active_kv_src].paged) ? kv.comp[active_kv_src].d_page_table : nullptr);
                 }
                 size_t toffs[4], tbytes[4];
                 for (int rr = 0; rr < 4; ++rr) {
@@ -1896,10 +2235,11 @@ void Dsv41Engine::run_layer_range_tp4(
                         float* d_gath_cd = comp_cand_layer ? reinterpret_cast<float*>(sc_base + (6ULL << 20)) : nullptr;
                         int32_t* d_tmp_ci = comp_cand_layer ? reinterpret_cast<int32_t*>(sc_base + (10ULL << 20)) : nullptr;
                         uint8_t* cand_sub = b.cand_mask + static_cast<size_t>(t0) * b.cand_stride + (use_cand_layer ? (k0 / 64) : 0);
-                        const half* sh_bmin  = d_qbmin  ? (d_qbmin  + static_cast<size_t>(k0 / 64)  * cfg.index_head_dim) : nullptr;
-                        const half* sh_bmax  = d_qbmax  ? (d_qbmax  + static_cast<size_t>(k0 / 64)  * cfg.index_head_dim) : nullptr;
-                        const half* sh_b2min = d_qb2min ? (d_qb2min + static_cast<size_t>(k0 / 256) * cfg.index_head_dim) : nullptr;
-                        const half* sh_b2max = d_qb2max ? (d_qb2max + static_cast<size_t>(k0 / 256) * cfg.index_head_dim) : nullptr;
+                        const int32_t* d_pt_i = (active_kv_src >= 0 && kv.comp[active_kv_src].paged) ? kv.comp[active_kv_src].d_page_table : nullptr;
+                        const half* sh_bmin  = d_pt_i ? d_qbmin  : (d_qbmin  ? (d_qbmin  + static_cast<size_t>(k0 / 64)  * cfg.index_head_dim) : nullptr);
+                        const half* sh_bmax  = d_pt_i ? d_qbmax  : (d_qbmax  ? (d_qbmax  + static_cast<size_t>(k0 / 64)  * cfg.index_head_dim) : nullptr);
+                        const half* sh_b2min = d_pt_i ? d_qb2min : (d_qb2min ? (d_qb2min + static_cast<size_t>(k0 / 256) * cfg.index_head_dim) : nullptr);
+                        const half* sh_b2max = d_pt_i ? d_qb2max : (d_qb2max ? (d_qb2max + static_cast<size_t>(k0 / 256) * cfg.index_head_dim) : nullptr);
                         launch_dsv41_indexer_topk_pos(
                             ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
                             x16_sub, qr_sub, nullptr, b.rope_comp,
@@ -1908,10 +2248,10 @@ void Dsv41Engine::run_layer_range_tp4(
                             cfg.candidate_topk_blocks, cfg.candidate_block_size,
                             use_cand_layer ? cand_sub : nullptr,
                             b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, nullptr, s,
-                            d_ik_c + static_cast<size_t>(k0) * kDsv41IkCodeBytes,
-                            d_ik_s + static_cast<size_t>(k0) * kDsv41IkScaleBytes,
+                            d_pt_i ? d_ik_c : (d_ik_c + static_cast<size_t>(k0) * kDsv41IkCodeBytes),
+                            d_pt_i ? d_ik_s : (d_ik_s + static_cast<size_t>(k0) * kDsv41IkScaleBytes),
                             sh_bmin, sh_bmax, sh_b2min, sh_b2max,
-                            d_loc_tk, d_loc_cd, k0, d_tmp_ci);
+                            d_loc_tk, d_loc_cd, k0, d_tmp_ci, d_pt_i);
                         tp4_comm_.allgather_fast_f32(r, d_loc_tk, d_gath_tk, tb * cur_topk_cnt * 2, s);
                         launch_dsv41_merge_tp4_topk(d_gath_tk, tb, cur_topk_cnt, topk_sub, nullptr, 0, 0, s);
                         if (comp_cand_layer) {
@@ -1930,7 +2270,9 @@ void Dsv41Engine::run_layer_range_tp4(
                             cfg.candidate_topk_blocks, cfg.candidate_block_size,
                             b.cand_mask + static_cast<size_t>(t0) * b.cand_stride,
                             b.cand_stride, topk_sub, b.idx_work, b.idx_work_elems, nullptr, s,
-                            d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max);
+                            d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max,
+                            nullptr, nullptr, 0, nullptr,
+                            (active_kv_src >= 0 && kv.comp[active_kv_src].paged) ? kv.comp[active_kv_src].d_page_table : nullptr);
                     }
                 }
 
@@ -1944,7 +2286,8 @@ void Dsv41Engine::run_layer_range_tp4(
                     1.0f / std::sqrt(static_cast<float>(cfg.head_dim)),
                     b.o_attn, /*ring_mode=*/true, /*bidir_end=*/-1,
                     split_scr, nullptr, pos0 + t0, s, b.kv, pos0,
-                    d_ckv_c, d_ckv_s);
+                    d_ckv_c, d_ckv_s,
+                    (active_kv_src >= 0 && kv.comp[active_kv_src].paged) ? kv.comp[active_kv_src].d_page_table : nullptr);
 
                 if (do_pg && t0 == 0 && pg_n > 0) {
                     launch_dsv41_moe_pregate_issue(ws_[r], lw, pg_n, max_pg, s, pg_min_w);
@@ -2871,6 +3214,9 @@ void Dsv41Engine::set_active_slot(int slot) {
         std::swap(live_last_logits_pos_, bs.live_last_logits_pos);
         std::swap(live_first_img_pos_, bs.live_first_img_pos);
         std::swap(live_img_spans_, bs.live_img_spans);
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+            std::swap(slot_comp_pages_[ks], bs.comp_pages[ks]);
+        }
     };
     swap_with(batch_slots_[active_slot_]);
     swap_with(batch_slots_[slot]);
@@ -2888,17 +3234,29 @@ void Dsv41Engine::invalidate_slot_live_logits() {
 }
 
 size_t Dsv41Engine::prefix_match_len(const std::vector<int32_t>& prompt_tokens) const {
-    const size_t n = std::min(prompt_tokens.size(), token_history_.size());
-    size_t i = 0;
-    while (i < n && prompt_tokens[i] == token_history_[i]) ++i;
-    return i;
+    auto lcp_vec = [&](const std::vector<int32_t>& h, size_t max_pos) -> size_t {
+        const size_t n = std::min({prompt_tokens.size(), h.size(), max_pos});
+        size_t i = 0;
+        while (i < n && prompt_tokens[i] == h[i]) ++i;
+        return i;
+    };
+    size_t best = lcp_vec(token_history_, static_cast<size_t>(std::max(0, kv_.pos)));
+    for (int sl = 0; sl < max_batch_slots_; ++sl) {
+        if (sl == active_slot_ || sl >= static_cast<int>(batch_slots_.size())) continue;
+        best = std::max(best, lcp_vec(batch_slots_[sl].token_history, static_cast<size_t>(std::max(0, batch_slots_[sl].pos))));
+    }
+    for (const auto& sn : prefix_cache_) {
+        if (static_cast<size_t>(sn.pos) <= best) continue;
+        best = std::max(best, lcp_vec(sn.tokens, static_cast<size_t>(sn.pos)));
+    }
+    return best;
 }
 
 void Dsv41Engine::decode_batch_tp4(
     const int* slots, const int32_t* tokens, int B, bool all_greedy,
     int32_t* out_argmax, std::vector<float>* out_logits
 ) {
-    if (B <= 0 || B > 4 || !weights_.is_tp()) return;
+    if (B <= 0 || B > kMaxBatchSlots || !weights_.is_tp()) return;
     ensure_ephemeral_tp4(true);
     flush_engram_prefetch();
     const auto& cfg = weights_.config();
@@ -2915,7 +3273,7 @@ void Dsv41Engine::decode_batch_tp4(
     };
 
     // 1. Append tokens[idx] to each slot's token_history & compute per-slot Engram row IDs
-    int pos_arr[4] = {};
+    int pos_arr[kMaxBatchSlots] = {};
     eg_row_ids_host_.resize(static_cast<size_t>(B) * 2 * 24);
     for (int idx = 0; idx < B; ++idx) {
         const int sl = slots[idx];
@@ -2962,6 +3320,18 @@ void Dsv41Engine::decode_batch_tp4(
     const bool cur_flat_moe = !(fm_env && fm_env[0] == '0');
     if (cur_flat_moe != last_flat_moe_) { invalidate_tp4_graphs(); last_flat_moe_ = cur_flat_moe; }
 
+    if (paged_kv_enabled_) {
+        for (int idx = 0; idx < B; ++idx) {
+            const int sl = slots[idx];
+            const auto& kv0 = get_kv(sl, 0);
+            for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+                const auto& cb0 = kv0.comp[ks];
+                const int delta = (cb0.ratio == 1) ? 1 : (cb0.has_half ? 1 : 0);
+                if (delta > 0) prepare_slot_pages_for_write_tp4(sl, ks, cb0.clen, cb0.clen + delta);
+            }
+        }
+    }
+
     // 3. Run all 40 layers across 4 GPUs in lockstep (sharing attn_pre, attn_post, moe, AllReduce!)
     run_tp4_parallel([&](int r) {
         auto& b = gb_[r];
@@ -2976,7 +3346,7 @@ void Dsv41Engine::decode_batch_tp4(
         launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.h, b.pre, B, H, hc, s);
 
         int active_kv_src = -1;
-        int cur_topk_cnt[4] = {};
+        int cur_topk_cnt[kMaxBatchSlots] = {};
 
         for (int li = 0; li < cfg.num_hidden_layers; ++li) {
             const auto& lw = weights_.tp_layer(r, li);
@@ -3074,22 +3444,26 @@ void Dsv41Engine::decode_batch_tp4(
                                     b.comp_scr16, CUDA_R_16F, cfg.head_dim,
                                     &beta, b.ik_tmp, CUDA_R_32F, cfg.index_head_dim,
                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                const int32_t* d_pt_w = cb.paged ? cb.d_page_table : nullptr;
                                 launch_dsv41_finish_pos(b.ik_tmp, lw.indexer.k_norm, cfg.rms_norm_eps,
                                                         new_clen, cfg.index_head_dim, cfg.qk_rope_head_dim,
                                                         fc, nullptr, rope_pos0, 1, ratio, false, Dsv41QuantMode::FP4_E8M0, nullptr, s,
-                                                        cb.ik_codes + static_cast<size_t>(old_clen) * kDsv41IkCodeBytes,
-                                                        cb.ik_scales + static_cast<size_t>(old_clen) * kDsv41IkScaleBytes);
+                                                        cb.paged ? cb.ik_codes  : (cb.ik_codes  + static_cast<size_t>(old_clen) * kDsv41IkCodeBytes),
+                                                        cb.paged ? cb.ik_scales : (cb.ik_scales + static_cast<size_t>(old_clen) * kDsv41IkScaleBytes),
+                                                        d_pt_w, cb.paged ? old_clen : 0);
                                 if (cb.ik_bmin && cb.ik_bmax) {
                                     launch_dsv41_update_quest_minmax(
                                         cb.ik_codes, cb.ik_scales, old_clen, old_clen + new_clen,
-                                        cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max, s);
+                                        cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max, s, d_pt_w);
                                 }
                             }
+                            const int32_t* d_pt_c = cb.paged ? cb.d_page_table : nullptr;
                             launch_dsv41_finish_pos(b.ckv_tmp, nullptr, 0.0f, new_clen, cfg.head_dim,
                                                     cfg.qk_rope_head_dim, fc, nullptr, rope_pos0, 1, ratio, false,
                                                     Dsv41QuantMode::FP4_E4M3, nullptr, s,
-                                                    cb.ckv_codes + static_cast<size_t>(old_clen) * kDsv41CkvCodeBytes,
-                                                    cb.ckv_scales + static_cast<size_t>(old_clen) * kDsv41CkvScaleBytes);
+                                                    cb.paged ? cb.ckv_codes  : (cb.ckv_codes  + static_cast<size_t>(old_clen) * kDsv41CkvCodeBytes),
+                                                    cb.paged ? cb.ckv_scales : (cb.ckv_scales + static_cast<size_t>(old_clen) * kDsv41CkvScaleBytes),
+                                                    d_pt_c, cb.paged ? old_clen : 0);
                             cb.clen += new_clen;
                         }
                     }
@@ -3120,7 +3494,9 @@ void Dsv41Engine::decode_batch_tp4(
                         comp_cand_layer, use_cand_layer,
                         cfg.candidate_topk_blocks, cfg.candidate_block_size,
                         cm_i, b.cand_stride, tk_i, b.idx_work, b.idx_work_elems, nullptr, s,
-                        d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max);
+                        d_ik_c, d_ik_s, d_qbmin, d_qbmax, d_qb2min, d_qb2max,
+                        nullptr, nullptr, 0, nullptr,
+                        (active_kv_src >= 0 && kv.comp[active_kv_src].paged) ? kv.comp[active_kv_src].d_page_table : nullptr);
                 }
 
                 launch_dsv41_sparse_attn_fast(
@@ -3131,7 +3507,8 @@ void Dsv41Engine::decode_batch_tp4(
                     1.0f / std::sqrt(static_cast<float>(cfg.head_dim)),
                     o_i, /*ring_mode=*/true, /*bidir_end=*/-1,
                     reinterpret_cast<float*>(ws_[r].exl3_scratch), nullptr, pb, s, kv_i, pb,
-                    d_ckv_c, d_ckv_s);
+                    d_ckv_c, d_ckv_s,
+                    (active_kv_src >= 0 && kv.comp[active_kv_src].paged) ? kv.comp[active_kv_src].d_page_table : nullptr);
                 launch_dsv41_finish_pos(o_i, nullptr, 0.0f, nh_r, cfg.head_dim,
                                         cfg.qk_rope_head_dim, fc, nullptr, pb, nh_r, 1, true,
                                         Dsv41QuantMode::FP8_E4M3, of_i, s);

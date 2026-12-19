@@ -483,7 +483,8 @@ void launch_dsv41_sparse_attn_fast(
     const float* d_kv_batch = nullptr,
     int batch_pos0 = 0,
     const uint8_t* d_ckv_codes = nullptr,
-    const uint8_t* d_ckv_scales = nullptr
+    const uint8_t* d_ckv_scales = nullptr,
+    const int32_t* d_page_table = nullptr
 );
 
 void launch_dsv41_finish_pos(
@@ -498,7 +499,9 @@ void launch_dsv41_finish_pos(
     half* d_out_f16,
     cudaStream_t stream,
     uint8_t* d_out_fp4_codes = nullptr,
-    uint8_t* d_out_fp4_scales = nullptr
+    uint8_t* d_out_fp4_scales = nullptr,
+    const int32_t* d_page_table = nullptr,
+    int page_row0 = 0
 );
 
 void launch_dsv41_indexer_topk_pos(
@@ -529,7 +532,8 @@ void launch_dsv41_indexer_topk_pos(
     float* d_out_topk_pairs = nullptr, // optional [T, 2 * index_topk] packed (score, global_idx) for TP4 merge
     float* d_out_cand_pairs = nullptr, // optional [T, 2 * cand_topk_blocks] packed (bmax, global_blk) for TP4 merge
     int k_global_offset = 0,
-    int32_t* d_tmp_cand_idx = nullptr  // optional [T * cand_topk_blocks] scratch when d_out_cand_pairs != nullptr
+    int32_t* d_tmp_cand_idx = nullptr, // optional [T * cand_topk_blocks] scratch when d_out_cand_pairs != nullptr
+    const int32_t* d_page_table = nullptr
 );
 
 // Merge 4 TP-sharded local top-K (score, global_idx) streams [4, T, 2*K] into exact global top-K.
@@ -546,7 +550,8 @@ void launch_dsv41_update_quest_minmax(
     int old_clen, int new_total_clen,
     half* d_bmin, half* d_bmax,
     half* d_b256_min, half* d_b256_max,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_page_table = nullptr
 );
 
 // Direct packed FP4_E8M0 indexer scorer (dp4a exact 2*q . 2*k) for parity testing & reuse.
@@ -561,7 +566,9 @@ void launch_dsv41_indexer_score_fp4_raw(
     int t_base, int tb, int clen, int pos0, int ratio,
     int nh, int hd, float w_scale,
     float* d_scores_out,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_page_table = nullptr,
+    int page_k0 = 0
 );
 
 // Multi-CTA exact radix-histogram Top-K selector (and optional 1-bit-per-block candidate mask).

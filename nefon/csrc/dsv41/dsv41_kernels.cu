@@ -1497,7 +1497,9 @@ __global__ void k_dsv41_finish(
     int qmode,
     half* __restrict__ out_f16,
     uint8_t* __restrict__ out_fp4_codes,
-    uint8_t* __restrict__ out_fp4_scales
+    uint8_t* __restrict__ out_fp4_scales,
+    const int32_t* __restrict__ page_table,
+    int page_row0
 ) {
     const int v = blockIdx.x;
     if (v >= n_vecs) return;
@@ -1569,8 +1571,11 @@ __global__ void k_dsv41_finish(
         __syncthreads();
     } else if (qmode == static_cast<int>(Dsv41QuantMode::FP4_E4M3)) {
         // block=16 -> 2 blocks per warp
-        uint8_t* cv = out_fp4_codes ? (out_fp4_codes + static_cast<size_t>(v) * (len >> 1)) : nullptr;
-        uint8_t* sv = out_fp4_scales ? (out_fp4_scales + static_cast<size_t>(v) * (len >> 4)) : nullptr;
+        const size_t dst_v = page_table
+            ? ((static_cast<size_t>(page_table[(page_row0 + v) >> 8]) << 8) | static_cast<size_t>((page_row0 + v) & 255))
+            : static_cast<size_t>(v);
+        uint8_t* cv = out_fp4_codes ? (out_fp4_codes + dst_v * (len >> 1)) : nullptr;
+        uint8_t* sv = out_fp4_scales ? (out_fp4_scales + dst_v * (len >> 4)) : nullptr;
         for (int blk_pair = warp; blk_pair < (len >> 5); blk_pair += n_warps) {
             const int idx = (blk_pair << 5) + lane;
             const float val = xv[idx];
@@ -1594,8 +1599,11 @@ __global__ void k_dsv41_finish(
         __syncthreads();
     } else if (qmode == static_cast<int>(Dsv41QuantMode::FP4_E8M0)) {
         // block=32 -> 1 warp per 32-element block
-        uint8_t* cv = out_fp4_codes ? (out_fp4_codes + static_cast<size_t>(v) * (len >> 1)) : nullptr;
-        uint8_t* sv = out_fp4_scales ? (out_fp4_scales + static_cast<size_t>(v) * (len >> 5)) : nullptr;
+        const size_t dst_v = page_table
+            ? ((static_cast<size_t>(page_table[(page_row0 + v) >> 8]) << 8) | static_cast<size_t>((page_row0 + v) & 255))
+            : static_cast<size_t>(v);
+        uint8_t* cv = out_fp4_codes ? (out_fp4_codes + dst_v * (len >> 1)) : nullptr;
+        uint8_t* sv = out_fp4_scales ? (out_fp4_scales + dst_v * (len >> 5)) : nullptr;
         for (int blk = warp; blk < (len >> 5); blk += n_warps) {
             const int idx = (blk << 5) + lane;
             const float val = xv[idx];
@@ -1627,13 +1635,15 @@ void launch_dsv41_finish_pos(
     int rd, const float* d_cos_sin, const int32_t* d_pos_ids,
     int pos0, int vpp, int pos_step, bool inverse_rope,
     Dsv41QuantMode qmode, half* d_out_f16, cudaStream_t stream,
-    uint8_t* d_out_fp4_codes, uint8_t* d_out_fp4_scales
+    uint8_t* d_out_fp4_codes, uint8_t* d_out_fp4_scales,
+    const int32_t* d_page_table, int page_row0
 ) {
     if (n_vecs <= 0) return;
     k_dsv41_finish<<<n_vecs, 256, 0, stream>>>(
         d_x_f32, d_norm_w, eps, n_vecs, len, rd,
         reinterpret_cast<const float2*>(d_cos_sin), d_pos_ids, pos0, vpp, pos_step, inverse_rope,
-        static_cast<int>(qmode), d_out_f16, d_out_fp4_codes, d_out_fp4_scales);
+        static_cast<int>(qmode), d_out_f16, d_out_fp4_codes, d_out_fp4_scales,
+        d_page_table, page_row0);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
@@ -1775,7 +1785,9 @@ __global__ void k_dsv41_indexer_score_fp4(
     int cand_stride, int cand_block_size,
     int t_base, int t_blk, int clen, int pos0, int ratio,
     float w_scale,
-    float* __restrict__ score_out          // [t_blk, clen]
+    float* __restrict__ score_out,         // [t_blk, clen]
+    const int32_t* __restrict__ page_table,
+    int page_k0
 ) {
     const int tb = blockIdx.y;
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1819,8 +1831,12 @@ __global__ void k_dsv41_indexer_score_fp4(
         }
     }
 
-    const uint32_t* kc_u32 = reinterpret_cast<const uint32_t*>(ik_codes + static_cast<size_t>(k) * 64);
-    const uint32_t ks_u32 = *reinterpret_cast<const uint32_t*>(ik_scales + static_cast<size_t>(k) * 4);
+    const int gk = page_k0 + k;
+    const size_t pk = page_table
+        ? ((static_cast<size_t>(page_table[gk >> 8]) << 8) | static_cast<size_t>(gk & 255))
+        : static_cast<size_t>(k);
+    const uint32_t* kc_u32 = reinterpret_cast<const uint32_t*>(ik_codes + pk * 64);
+    const uint32_t ks_u32 = *reinterpret_cast<const uint32_t*>(ik_scales + pk * 4);
     float k_sc[4];
     int32_t kv[4][8];
     #pragma unroll
@@ -1864,7 +1880,9 @@ __global__ void k_dsv41_indexer_score_fp4_tiled(
     int cand_stride, int cand_block_size,
     int t_base, int t_blk, int clen, int pos0, int ratio,
     float w_scale,
-    float* __restrict__ score_out          // [t_blk, clen]
+    float* __restrict__ score_out,         // [t_blk, clen]
+    const int32_t* __restrict__ page_table,
+    int page_k0
 ) {
     const int t0 = blockIdx.y * T_TILE;
     const int nt = min(T_TILE, t_blk - t0);
@@ -1922,8 +1940,12 @@ __global__ void k_dsv41_indexer_score_fp4_tiled(
     }
     if (active_mask == 0u) return;
 
-    const uint32_t* kc_u32 = reinterpret_cast<const uint32_t*>(ik_codes + static_cast<size_t>(k) * 64);
-    const uint32_t ks_u32 = *reinterpret_cast<const uint32_t*>(ik_scales + static_cast<size_t>(k) * 4);
+    const int gk = page_k0 + k;
+    const size_t pk = page_table
+        ? ((static_cast<size_t>(page_table[gk >> 8]) << 8) | static_cast<size_t>(gk & 255))
+        : static_cast<size_t>(k);
+    const uint32_t* kc_u32 = reinterpret_cast<const uint32_t*>(ik_codes + pk * 64);
+    const uint32_t ks_u32 = *reinterpret_cast<const uint32_t*>(ik_scales + pk * 4);
     float k_sc[4];
     int32_t kv[4][8];
     #pragma unroll
@@ -1965,7 +1987,8 @@ void launch_dsv41_indexer_score_fp4_raw(
     const uint8_t* d_cand_mask, int cand_stride, int cand_block_size,
     int t_base, int tb, int clen, int pos0, int ratio,
     int /*nh*/, int /*hd*/, float w_scale,
-    float* d_scores_out, cudaStream_t stream
+    float* d_scores_out, cudaStream_t stream,
+    const int32_t* d_page_table, int page_k0
 ) {
     if (tb <= 0 || clen <= 0) return;
     const char* nt_env = std::getenv("NEFON_DSV41_INDEXER_NO_TILE");
@@ -1977,23 +2000,23 @@ void launch_dsv41_indexer_score_fp4_raw(
             k_dsv41_indexer_score_fp4_tiled<4><<<dim3(gx, (tb + 3) / 4), 256, 0, stream>>>(
                 d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
                 d_cand_mask, cand_stride, cand_block_size,
-                t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+                t_base, tb, clen, pos0, ratio, w_scale, d_scores_out, d_page_table, page_k0);
         } else {
             k_dsv41_indexer_score_fp4_tiled<8><<<dim3(gx, (tb + 7) / 8), 256, 0, stream>>>(
                 d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
                 d_cand_mask, cand_stride, cand_block_size,
-                t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+                t_base, tb, clen, pos0, ratio, w_scale, d_scores_out, d_page_table, page_k0);
         }
     } else if (allow_tile && tb >= 2) {
         k_dsv41_indexer_score_fp4_tiled<4><<<dim3(gx, (tb + 3) / 4), 256, 0, stream>>>(
             d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
             d_cand_mask, cand_stride, cand_block_size,
-            t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+            t_base, tb, clen, pos0, ratio, w_scale, d_scores_out, d_page_table, page_k0);
     } else {
         k_dsv41_indexer_score_fp4<<<dim3(gx, tb), 256, 0, stream>>>(
             d_q_codes, d_q_scales, d_w, d_ik_codes, d_ik_scales,
             d_cand_mask, cand_stride, cand_block_size,
-            t_base, tb, clen, pos0, ratio, w_scale, d_scores_out);
+            t_base, tb, clen, pos0, ratio, w_scale, d_scores_out, d_page_table, page_k0);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -2435,11 +2458,12 @@ void launch_dsv41_cand_and_topk_radix(
 // ============================================================================
 template <int BLK>
 __global__ void k_dsv41_update_quest_minmax_fp4(
-    const uint8_t* __restrict__ ik_codes,  // [new_total_clen, 64]
-    const uint8_t* __restrict__ ik_scales, // [new_total_clen, 4]
+    const uint8_t* __restrict__ ik_codes,  // [new_total_clen, 64] or paged pool
+    const uint8_t* __restrict__ ik_scales, // [new_total_clen, 4]  or paged pool
     int b0, int new_total_clen,
-    half* __restrict__ bmin,               // [nb, 128]
-    half* __restrict__ bmax                // [nb, 128]
+    half* __restrict__ bmin,               // [nb, 128] or paged pool
+    half* __restrict__ bmax,               // [nb, 128] or paged pool
+    const int32_t* __restrict__ page_table
 ) {
     const int b = b0 + blockIdx.x;
     const int d = threadIdx.x; // 0..127
@@ -2449,17 +2473,24 @@ __global__ void k_dsv41_update_quest_minmax_fp4(
     const int byte_idx = d >> 1;
     const int shift = (d & 1) << 2;
     const int sc_blk = d >> 5;
+    const int p = page_table ? page_table[k0 >> 8] : -1;
+    const size_t pk0 = page_table ? ((static_cast<size_t>(p) << 8) | static_cast<size_t>(k0 & 255)) : static_cast<size_t>(k0);
+    const int cnt = k1 - k0;
     float mn = 1e30f;
     float mx = -1e30f;
-    for (int k = k0; k < k1; ++k) {
-        const uint8_t nib = (ik_codes[static_cast<size_t>(k) * 64 + byte_idx] >> shift) & 0x0Fu;
-        const float s = e8m0_to_f32(ik_scales[static_cast<size_t>(k) * 4 + sc_blk]);
+    for (int i = 0; i < cnt; ++i) {
+        const size_t pk = pk0 + static_cast<size_t>(i);
+        const uint8_t nib = (ik_codes[pk * 64 + byte_idx] >> shift) & 0x0Fu;
+        const float s = e8m0_to_f32(ik_scales[pk * 4 + sc_blk]);
         const float v = fp4_e2m1_decode(nib) * s;
         mn = fminf(mn, v);
         mx = fmaxf(mx, v);
     }
-    bmin[static_cast<size_t>(b) * 128 + d] = __float2half_rd(mn);
-    bmax[static_cast<size_t>(b) * 128 + d] = __float2half_ru(mx);
+    const size_t pb = page_table
+        ? ((BLK == 64) ? ((static_cast<size_t>(p) << 2) | static_cast<size_t>(b & 3)) : static_cast<size_t>(p))
+        : static_cast<size_t>(b);
+    bmin[pb * 128 + d] = __float2half_rd(mn);
+    bmax[pb * 128 + d] = __float2half_ru(mx);
 }
 
 void launch_dsv41_update_quest_minmax(
@@ -2467,18 +2498,19 @@ void launch_dsv41_update_quest_minmax(
     int old_clen, int new_total_clen,
     half* d_bmin, half* d_bmax,
     half* d_b256_min, half* d_b256_max,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_page_table
 ) {
     if (!d_ik_codes || !d_ik_scales || !d_bmin || !d_bmax || new_total_clen <= old_clen) return;
     const int b0 = old_clen / 64;
     const int b1 = (new_total_clen - 1) / 64;
     k_dsv41_update_quest_minmax_fp4<64><<<b1 - b0 + 1, 128, 0, stream>>>(
-        d_ik_codes, d_ik_scales, b0, new_total_clen, d_bmin, d_bmax);
+        d_ik_codes, d_ik_scales, b0, new_total_clen, d_bmin, d_bmax, d_page_table);
     if (d_b256_min && d_b256_max) {
         const int s0 = old_clen / 256;
         const int s1 = (new_total_clen - 1) / 256;
         k_dsv41_update_quest_minmax_fp4<256><<<s1 - s0 + 1, 128, 0, stream>>>(
-            d_ik_codes, d_ik_scales, s0, new_total_clen, d_b256_min, d_b256_max);
+            d_ik_codes, d_ik_scales, s0, new_total_clen, d_b256_min, d_b256_max, d_page_table);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -2492,7 +2524,9 @@ __global__ void k_dsv41_quest_upper_bound(
     int parent_stride,
     int t_base, int tb, int nb, int blk_size, int pos0, int ratio,
     float w_scale,
-    float* __restrict__ ub_out            // [tb, nb]
+    float* __restrict__ ub_out,           // [tb, nb]
+    const int32_t* __restrict__ page_table,
+    int page_k0
 ) {
     const int ti = blockIdx.y;
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2525,8 +2559,18 @@ __global__ void k_dsv41_quest_upper_bound(
             return;
         }
     }
-    const half* mn_p = bmin + static_cast<size_t>(b) * 128;
-    const half* mx_p = bmax + static_cast<size_t>(b) * 128;
+    size_t pb = static_cast<size_t>(b);
+    if (page_table != nullptr) {
+        if (blk_size == 64) {
+            const int gb = (page_k0 >> 6) + b;
+            pb = (static_cast<size_t>(page_table[gb >> 2]) << 2) | static_cast<size_t>(gb & 3);
+        } else {
+            const int gb = (page_k0 >> 8) + b;
+            pb = static_cast<size_t>(page_table[gb]);
+        }
+    }
+    const half* mn_p = bmin + pb * 128;
+    const half* mx_p = bmax + pb * 128;
     float sum = 0.0f;
     for (int h = 0; h < 32; ++h) {
         const float wh = s_w[h];
@@ -2733,7 +2777,8 @@ void launch_dsv41_indexer_topk_pos(
     const half* d_ik_bmin, const half* d_ik_bmax,
     const half* d_ik_b256_min, const half* d_ik_b256_max,
     float* d_out_topk_pairs, float* d_out_cand_pairs,
-    int k_global_offset, int32_t* d_tmp_cand_idx
+    int k_global_offset, int32_t* d_tmp_cand_idx,
+    const int32_t* d_page_table
 ) {
     if (T <= 0 || !iw.present) return;
     if (total_clen == 0) {
@@ -2831,7 +2876,7 @@ void launch_dsv41_indexer_topk_pos(
                     k_dsv41_quest_upper_bound<<<dim3((nb256 + 255) / 256, tb), 256, 0, stream>>>(
                         d_q + static_cast<size_t>(t0) * nh * hd, d_w + static_cast<size_t>(t0) * nh,
                         d_ik_b256_min, d_ik_b256_max, nullptr, 0,
-                        t0, tb, nb256, 256, causal_pos0, ratio, w_scale, d_scores);
+                        t0, tb, nb256, 256, causal_pos0, ratio, w_scale, d_scores, d_page_table, k_global_offset);
                     run_radix_select<true>(d_scores, nb256, tb, quest_m256, d_rscr, nullptr, d_qm256, qm256_stride, stream);
                     k_dsv41_quest_pin_anchors<<<tb, 64, 0, stream>>>(d_qm256, qm256_stride, t0, tb, nb256, 256, causal_pos0, ratio, 2, 4);
                 }
@@ -2840,7 +2885,7 @@ void launch_dsv41_indexer_topk_pos(
                 k_dsv41_quest_upper_bound<<<dim3((nb64 + 255) / 256, tb), 256, 0, stream>>>(
                     d_q + static_cast<size_t>(t0) * nh * hd, d_w + static_cast<size_t>(t0) * nh,
                     d_ik_bmin, d_ik_bmax, d_qm256, qm256_stride,
-                    t0, tb, nb64, 64, causal_pos0, ratio, w_scale, d_scores);
+                    t0, tb, nb64, 64, causal_pos0, ratio, w_scale, d_scores, d_page_table, k_global_offset);
                 run_radix_select<true>(d_scores, nb64, tb, quest_m64, d_rscr, nullptr, d_qm64, qm64_stride, stream);
                 k_dsv41_quest_pin_anchors<<<tb, 64, 0, stream>>>(d_qm64, qm64_stride, t0, tb, nb64, 64, causal_pos0, ratio, 4, 16);
                 active_mask = d_qm64;
@@ -2853,7 +2898,8 @@ void launch_dsv41_indexer_topk_pos(
                 d_w + static_cast<size_t>(t0) * nh,
                 d_ik_codes, d_ik_scales,
                 active_mask, active_stride, active_bsize,
-                t0, tb, total_clen, causal_pos0, ratio, nh, hd, w_scale, d_scores, stream);
+                t0, tb, total_clen, causal_pos0, ratio, nh, hd, w_scale, d_scores, stream,
+                d_page_table, k_global_offset);
         } else {
             k_dsv41_indexer_score<<<sgrid, 256, 0, stream>>>(
                 d_q + static_cast<size_t>(t0) * nh * hd,
@@ -2968,7 +3014,8 @@ __global__ void k_dsv41_sparse_attn(
     const float* __restrict__ d_kv_batch,
     int batch_pos0,
     const uint8_t* __restrict__ ckv_codes,
-    const uint8_t* __restrict__ ckv_scales
+    const uint8_t* __restrict__ ckv_scales,
+    const int32_t* __restrict__ page_table
 ) {
     const int t = blockIdx.y;
     const int h0 = blockIdx.x * 8;
@@ -3028,8 +3075,11 @@ __global__ void k_dsv41_sparse_attn(
             const int32_t cidx = tk_t[step - n_win];
             if (cidx >= 0) {
                 if (ckv_codes != nullptr) {
-                    const uint8_t* cr = ckv_codes + static_cast<size_t>(cidx) * (D >> 1);
-                    const uint8_t* sr = ckv_scales + static_cast<size_t>(cidx) * (D >> 4);
+                    const size_t pcidx = page_table
+                        ? ((static_cast<size_t>(page_table[cidx >> 8]) << 8) | static_cast<size_t>(cidx & 255))
+                        : static_cast<size_t>(cidx);
+                    const uint8_t* cr = ckv_codes + pcidx * (D >> 1);
+                    const uint8_t* sr = ckv_scales + pcidx * (D >> 4);
                     for (int b = threadIdx.x; b < (D >> 1); b += 256) {
                         const uint8_t packed = cr[b];
                         __nv_fp8_e4m3 qs;
@@ -3095,7 +3145,8 @@ __global__ void k_dsv41_sparse_attn_splitk(
     float* __restrict__ part_l, // [T, n_splits, H]
     float* __restrict__ part_o, // [T, n_splits, H, D]
     const uint8_t* __restrict__ ckv_codes,
-    const uint8_t* __restrict__ ckv_scales
+    const uint8_t* __restrict__ ckv_scales,
+    const int32_t* __restrict__ page_table
 ) {
     const int t = blockIdx.y;
     const int h0 = blockIdx.x * 8;
@@ -3156,8 +3207,11 @@ __global__ void k_dsv41_sparse_attn_splitk(
             const int32_t cidx = tk_t[step - n_win];
             if (cidx >= 0) {
                 if (ckv_codes != nullptr) {
-                    const uint8_t* cr = ckv_codes + static_cast<size_t>(cidx) * (D >> 1);
-                    const uint8_t* sr = ckv_scales + static_cast<size_t>(cidx) * (D >> 4);
+                    const size_t pcidx = page_table
+                        ? ((static_cast<size_t>(page_table[cidx >> 8]) << 8) | static_cast<size_t>(cidx & 255))
+                        : static_cast<size_t>(cidx);
+                    const uint8_t* cr = ckv_codes + pcidx * (D >> 1);
+                    const uint8_t* sr = ckv_scales + pcidx * (D >> 4);
                     for (int b = threadIdx.x; b < (D >> 1); b += 256) {
                         const uint8_t packed = cr[b];
                         __nv_fp8_e4m3 qs;
@@ -3257,7 +3311,8 @@ void k_dsv41_sparse_attn_wmma(
     const float* __restrict__ d_kv_batch,
     int batch_pos0,
     const uint8_t* __restrict__ ckv_codes,
-    const uint8_t* __restrict__ ckv_scales
+    const uint8_t* __restrict__ ckv_scales,
+    const int32_t* __restrict__ page_table
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using namespace nvcuda::wmma;
@@ -3355,7 +3410,7 @@ void k_dsv41_sparse_attn_wmma(
                     const int32_t cidx = tk_t[step - n_win];
                     if (cidx >= 0) {
                         ok = true;
-                        if (ckv_codes != nullptr) cidx_val = cidx;
+                        if (ckv_codes != nullptr) cidx_val = page_table ? ((page_table[cidx >> 8] << 8) | (cidx & 255)) : cidx;
                         else ptr_val = ckv + static_cast<size_t>(cidx) * D;
                     }
                 }
@@ -3516,7 +3571,8 @@ void launch_dsv41_sparse_attn_fast(
     float scale, float* d_out_f32, bool ring_mode, int bidir_end,
     float* d_split_scratch, const int32_t* d_orig_pos, int orig_pos_offset,
     cudaStream_t stream, const float* d_kv_batch, int batch_pos0,
-    const uint8_t* d_ckv_codes, const uint8_t* d_ckv_scales
+    const uint8_t* d_ckv_codes, const uint8_t* d_ckv_scales,
+    const int32_t* d_page_table
 ) {
     if (T <= 0) return;
     if (d_split_scratch != nullptr && T <= 16) {
@@ -3529,7 +3585,7 @@ void launch_dsv41_sparse_attn_fast(
             d_q_f32, d_kv_win_f32, d_ckv_f32, d_attn_sink, d_topk_idx, topk_cnt,
             T, H, D, pos0, win_base, sliding_window, scale, ring_mode, bidir_end,
             d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0, n_splits, part_m, part_l, part_o,
-            d_ckv_codes, d_ckv_scales);
+            d_ckv_codes, d_ckv_scales, d_page_table);
         dim3 mgrid((D + 255) / 256, H, T);
         k_dsv41_sparse_attn_merge<<<mgrid, 256, 0, stream>>>(
             part_m, part_l, part_o, d_out_f32, T, n_splits, H, D);
@@ -3550,7 +3606,7 @@ void launch_dsv41_sparse_attn_fast(
         k_dsv41_sparse_attn_wmma<<<wgrid, 256, kWmmaSmem, stream>>>(
             d_q_f32, d_kv_win_f32, d_ckv_f32, d_attn_sink, d_topk_idx, topk_cnt,
             T, H, D, pos0, win_base, sliding_window, scale, d_out_f32, ring_mode, bidir_end,
-            d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0, d_ckv_codes, d_ckv_scales);
+            d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0, d_ckv_codes, d_ckv_scales, d_page_table);
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
     }
@@ -3558,7 +3614,7 @@ void launch_dsv41_sparse_attn_fast(
     k_dsv41_sparse_attn<<<grid, 256, 0, stream>>>(
         d_q_f32, d_kv_win_f32, d_ckv_f32, d_attn_sink, d_topk_idx, topk_cnt,
         T, H, D, pos0, win_base, sliding_window, scale, d_out_f32, ring_mode, bidir_end,
-        d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0, d_ckv_codes, d_ckv_scales);
+        d_orig_pos, orig_pos_offset, d_kv_batch, batch_pos0, d_ckv_codes, d_ckv_scales, d_page_table);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

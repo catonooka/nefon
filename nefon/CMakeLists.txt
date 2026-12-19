@@ -123,6 +123,7 @@ if(NOT NEFON_USE_HIP)
         csrc/dsv41/dsv41_weights.cu
         csrc/dsv41/dsv41_kernels.cu
         csrc/dsv41/dsv41_tp4_comm.cu
+        csrc/dsv41/dsv41_paged_kv.cu
         csrc/dsv41/dsv41_engine.cu
         csrc/dsv41/dsv41_engine_tp4.cu
         csrc/dsv41/dsv41_vision.cu
@@ -418,6 +419,11 @@ if(BUILD_TESTING)
         target_link_libraries(test_dsv41_tp4_allreduce PRIVATE nefon_core)
         add_test(NAME dsv41_tp4_allreduce COMMAND test_dsv41_tp4_allreduce)
         set_tests_properties(dsv41_tp4_allreduce PROPERTIES LABELS "gpu")
+
+        add_executable(test_dsv41_paged_kv tests/test_dsv41_paged_kv.cu)
+        target_link_libraries(test_dsv41_paged_kv PRIVATE nefon_core)
+        add_test(NAME dsv41_paged_kv COMMAND test_dsv41_paged_kv)
+        set_tests_properties(dsv41_paged_kv PROPERTIES LABELS "gpu")
 
         add_executable(test_dsv41_kernels tests/test_dsv41_kernels.cu)
         target_link_libraries(test_dsv41_kernels PRIVATE nefon_core)

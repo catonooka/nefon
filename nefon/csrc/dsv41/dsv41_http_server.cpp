@@ -722,8 +722,8 @@ void Dsv41HttpServer::batch_loop() {
 
         if (active_cnt == 0) continue;
 
-        int step_slots[4] = {};
-        int32_t step_toks[4] = {};
+        int step_slots[Dsv41Engine::kMaxBatchSlots] = {};
+        int32_t step_toks[Dsv41Engine::kMaxBatchSlots] = {};
         int B = 0;
         bool all_greedy = true;
         for (int s = 0; s < max_b; ++s) {
@@ -736,7 +736,7 @@ void Dsv41HttpServer::batch_loop() {
         }
         if (B == 0) continue;
 
-        int32_t out_arg[4] = {};
+        int32_t out_arg[Dsv41Engine::kMaxBatchSlots] = {};
         std::vector<float> out_logits;
         const auto td0 = std::chrono::steady_clock::now();
         try {

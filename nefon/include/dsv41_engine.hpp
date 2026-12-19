@@ -11,6 +11,7 @@
 
 #include "dsv41_config.hpp"
 #include "dsv41_kernels.cuh"
+#include "dsv41_paged_kv.hpp"
 #include "dsv41_tokenizer.hpp"
 #include "dsv41_tp4_comm.cuh"
 #include "dsv41_weights.cuh"
@@ -41,7 +42,7 @@ struct Dsv41EngineOptions {
     bool verbose = true;
     size_t prefix_cache_bytes = 16384ULL << 20; // 0 = disabled (--no-prefix-ring); env NEFON_DSV41_PREFIX_CACHE_MIB overrides
     std::string session_file;      // optional disk persistence file (--session-resume / --prefix-ring-file)
-    int max_batch_slots = 1;       // 1..4 concurrent KV slots for lockstep batched decode (--max-batch)
+    int max_batch_slots = 1;       // 1..16 concurrent KV slots for paged continuous batching (--max-batch)
 };
 
 struct Dsv41GenParams {
@@ -90,6 +91,9 @@ struct Dsv41KvState {
         int cap = 0;
         int causal_offset = 0;
         bool use_fp4 = true;
+        bool paged = false;            // if true, ckv_codes..ik_b256_max alias Dsv41PagedKvPool (non-owning!)
+        int32_t* d_page_table = nullptr;
+        int page_table_cap = 0;
         float* ckv = nullptr;
         float* ik  = nullptr;
         uint8_t* ckv_codes = nullptr;
@@ -134,6 +138,7 @@ struct Dsv41KvState {
 
     void init(const Dsv41Weights& w, int max_seq);
     void init_for_rank(const Dsv41Weights& w, int max_seq, int rank);
+    void init_for_rank_paged(const Dsv41Weights& w, int max_seq, int rank, const Dsv41PagedKvPool& pool);
     void reset(const std::vector<cudaStream_t>& streams);
     void release(const Dsv41Weights& w);
     void save_spec_checkpoint(int n_tokens, const std::vector<cudaStream_t>& streams, const std::vector<int>& gpus);
@@ -196,7 +201,9 @@ public:
     const Dsv41Config& config() const { return weights_.config(); }
     const Dsv41EngineOptions& options() const { return opts_; }
     const Dsv41KvState& kv_state() const { return kv_; }
+    static constexpr int kMaxBatchSlots = 16;
     int max_batch_slots() const { return max_batch_slots_; }
+    bool paged_kv_enabled() const { return paged_kv_enabled_; }
     int active_slot() const { return active_slot_; }
     void set_active_slot(int slot);
     size_t prefix_match_len(const std::vector<int32_t>& prompt_tokens) const;
@@ -424,10 +431,28 @@ private:
         int live_last_logits_pos = -1;
         int live_first_img_pos = -1;
         std::vector<ImgOverrideSpan> live_img_spans;
+        std::vector<int32_t> comp_pages[Dsv41KvState::kNumKvSrc];
     };
     int max_batch_slots_ = 1;
     int active_slot_ = 0;
     std::vector<BatchSlotState> batch_slots_;
+    bool paged_kv_enabled_ = false;
+    int paged_kv_num_pages_ = 0;
+    Dsv41PagedKvPool tp_kv_pool_[4];
+    Dsv41RadixPageManager kv_page_mgr_;
+    std::vector<int32_t> slot_comp_pages_[Dsv41KvState::kNumKvSrc];
+
+    std::vector<int32_t>& slot_pages_ref(int slot, int ks) {
+        return (slot == active_slot_) ? slot_comp_pages_[ks] : batch_slots_[slot].comp_pages[ks];
+    }
+    const std::vector<int32_t>& slot_pages_cref(int slot, int ks) const {
+        return (slot == active_slot_) ? slot_comp_pages_[ks] : batch_slots_[slot].comp_pages[ks];
+    }
+    void sync_slot_page_table_tp4(int slot, int ks);
+    void prepare_slot_pages_for_write_tp4(int slot, int ks, int old_clen, int new_clen);
+    void clear_slot_pages_tp4(int slot);
+    void publish_slot_radix_tp4(int slot, bool pin_root);
+    bool fork_slot_cow_tp4(int src_slot, int dst_slot);
     __nv_bfloat16* h_embed_stage_ = nullptr;
     int32_t* h_argmax_pin_ = nullptr;
     float** d_ring_ptrs_[4] = {};

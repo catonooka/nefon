@@ -158,6 +158,73 @@ void Dsv41KvState::init_for_rank(const Dsv41Weights& w, int max_seq, int rank) {
     }
 }
 
+void Dsv41KvState::init_for_rank_paged(const Dsv41Weights& w, int max_seq, int rank, const Dsv41PagedKvPool& pool) {
+    release(w);
+    const auto& cfg = w.config();
+    max_seq_len = max_seq;
+    pos = 0;
+    dspark_pos = 0;
+
+    const int nl = cfg.num_hidden_layers;
+    layer_ring_kv.resize(nl, nullptr);
+    layer_gpu_idx.resize(nl, rank);
+    bak_layer_rings.resize(nl, nullptr);
+
+    const size_t ring_bytes = static_cast<size_t>(cfg.sliding_window) * cfg.head_dim * sizeof(float);
+    HF_CUDA_CHECK(cudaSetDevice(w.gpus()[rank]));
+    for (int li = 0; li < nl; ++li) {
+        HF_CUDA_CHECK(cudaMalloc(&layer_ring_kv[li], ring_bytes));
+        HF_CUDA_CHECK(cudaMemset(layer_ring_kv[li], 0, ring_bytes));
+        HF_CUDA_CHECK(cudaMalloc(&bak_layer_rings[li],
+                                 static_cast<size_t>(kMaxSpecBackup) * cfg.head_dim * sizeof(float)));
+    }
+
+    for (int s = 0; s < kNumKvSrc; ++s) {
+        const int lid = kKvSrcLayers[s];
+        auto& cb = comp[s];
+        cb.ratio = cfg.ratio_for_layer(lid);
+        cb.owner_gpu = rank;
+        cb.clen = 0;
+        cb.mirror_clen = 0;
+        cb.causal_offset = 0;
+        cb.cap = (max_seq + cb.ratio - 1) / cb.ratio + 8;
+        cb.use_fp4 = true;
+        cb.paged = true;
+        cb.page_table_cap = (cb.cap + Dsv41PagedKvPool::kPageSize - 1) / Dsv41PagedKvPool::kPageSize + 2;
+        HF_CUDA_CHECK(cudaMalloc(&cb.d_page_table, static_cast<size_t>(cb.page_table_cap) * sizeof(int32_t)));
+        HF_CUDA_CHECK(cudaMemset(cb.d_page_table, 0, static_cast<size_t>(cb.page_table_cap) * sizeof(int32_t)));
+
+        // Non-owning aliases into the shared per-rank GPU FP4 KV page pool
+        cb.ckv_codes   = pool.ckv_codes;
+        cb.ckv_scales  = pool.ckv_scales;
+        cb.ik_codes    = pool.ik_codes;
+        cb.ik_scales   = pool.ik_scales;
+        cb.quest_cap   = pool.num_pages * Dsv41PagedKvPool::kQuestBlocksPerPage;
+        cb.quest256_cap = pool.num_pages;
+        cb.ik_bmin     = pool.ik_bmin;
+        cb.ik_bmax     = pool.ik_bmax;
+        cb.ik_b256_min = pool.ik_b256_min;
+        cb.ik_b256_max = pool.ik_b256_max;
+
+        cb.has_half = false;
+        if (cb.ratio > 1) {
+            HF_CUDA_CHECK(cudaMalloc(&cb.half_kvc, static_cast<size_t>(cfg.head_dim) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&cb.half_sc,  static_cast<size_t>(cfg.head_dim) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&cb.spec_kvc, static_cast<size_t>(kMaxSpecBackup) * cfg.head_dim * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&cb.spec_sc,  static_cast<size_t>(kMaxSpecBackup) * cfg.head_dim * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&bak_half_kvc[s], static_cast<size_t>(cfg.head_dim) * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&bak_half_sc[s],  static_cast<size_t>(cfg.head_dim) * sizeof(float)));
+        }
+        cb.mirror_gpu = -1;
+    }
+
+    dspark_gpu = rank;
+    for (int b = 0; b < 3; ++b) {
+        HF_CUDA_CHECK(cudaMalloc(&dspark_ring_kv[b], ring_bytes));
+        HF_CUDA_CHECK(cudaMemset(dspark_ring_kv[b], 0, ring_bytes));
+    }
+}
+
 void Dsv41KvState::reset(const std::vector<cudaStream_t>& /*streams*/) {
     pos = 0;
     dspark_pos = 0;
@@ -189,16 +256,19 @@ void Dsv41KvState::release(const Dsv41Weights& w) {
         auto& cb = comp[s];
         if (cb.owner_gpu < ng) {
             cudaSetDevice(w.gpus()[cb.owner_gpu]);
-            if (cb.ckv) cudaFree(cb.ckv);
-            if (cb.ik)  cudaFree(cb.ik);
-            if (cb.ckv_codes)  cudaFree(cb.ckv_codes);
-            if (cb.ckv_scales) cudaFree(cb.ckv_scales);
-            if (cb.ik_codes)    cudaFree(cb.ik_codes);
-            if (cb.ik_scales)   cudaFree(cb.ik_scales);
-            if (cb.ik_bmin)     cudaFree(cb.ik_bmin);
-            if (cb.ik_bmax)     cudaFree(cb.ik_bmax);
-            if (cb.ik_b256_min) cudaFree(cb.ik_b256_min);
-            if (cb.ik_b256_max) cudaFree(cb.ik_b256_max);
+            if (cb.d_page_table) cudaFree(cb.d_page_table);
+            if (!cb.paged) {
+                if (cb.ckv) cudaFree(cb.ckv);
+                if (cb.ik)  cudaFree(cb.ik);
+                if (cb.ckv_codes)  cudaFree(cb.ckv_codes);
+                if (cb.ckv_scales) cudaFree(cb.ckv_scales);
+                if (cb.ik_codes)    cudaFree(cb.ik_codes);
+                if (cb.ik_scales)   cudaFree(cb.ik_scales);
+                if (cb.ik_bmin)     cudaFree(cb.ik_bmin);
+                if (cb.ik_bmax)     cudaFree(cb.ik_bmax);
+                if (cb.ik_b256_min) cudaFree(cb.ik_b256_min);
+                if (cb.ik_b256_max) cudaFree(cb.ik_b256_max);
+            }
             if (cb.half_kvc) cudaFree(cb.half_kvc);
             if (cb.half_sc)  cudaFree(cb.half_sc);
             if (cb.spec_kvc) cudaFree(cb.spec_kvc);
@@ -441,8 +511,25 @@ void Dsv41Engine::init(const std::string& model_dir, const Dsv41EngineOptions& o
                 min_res += first4 * (96ULL << 20) + rest * (168ULL << 20);
             }
         }
-        const int req_slots = std::clamp(opts.max_batch_slots, 1, 4);
-        if (req_slots > 1) {
+        const bool fp32_kv = (std::getenv("NEFON_DSV41_FP32_KV") && std::getenv("NEFON_DSV41_FP32_KV")[0] == '1');
+        const bool want_paged = !fp32_kv && !(std::getenv("NEFON_DSV41_PAGED_KV") && std::getenv("NEFON_DSV41_PAGED_KV")[0] == '0');
+        const int req_slots = std::clamp(opts.max_batch_slots, 1, want_paged ? kMaxBatchSlots : 4);
+        if (want_paged) {
+            int pool_pages = (opts.max_seq_len >= 131072) ? 4096 : 2048;
+            if (const char* ep = std::getenv("NEFON_DSV41_KV_POOL_PAGES"); ep && ep[0] >= '1' && ep[0] <= '9') {
+                pool_pages = std::clamp(std::atoi(ep), 256, 16384);
+            }
+            const size_t pool_mib = (static_cast<size_t>(pool_pages) * Dsv41PagedKvPool::kBytesPerPage + ((1ULL << 20) - 1)) >> 20;
+            // Shared paged KV replaces per-slot static 262K buffers; each slot only needs ~14 MiB of sliding-window rings!
+            const size_t base_non_kv_mib = (opts.max_seq_len <= 131072) ? 2176ULL : 2688ULL;
+            size_t extra_chunk_mib = 0;
+            if (opts.prefill_chunk > 4096) {
+                const size_t extra_k = (static_cast<size_t>(opts.prefill_chunk - 4096) + 1023ULL) / 1024ULL;
+                const size_t first4 = std::min<size_t>(extra_k, 4ULL);
+                extra_chunk_mib = first4 * 96ULL + (extra_k - first4) * 168ULL;
+            }
+            min_res = (base_non_kv_mib + extra_chunk_mib + pool_mib + static_cast<size_t>(req_slots) * 14ULL) << 20;
+        } else if (req_slots > 1) {
             const size_t per_slot_mib = (opts.max_seq_len <= 65536) ? 80ULL
                                       : ((opts.max_seq_len <= 131072) ? 140ULL : 260ULL);
             min_res += static_cast<size_t>(req_slots - 1) * (per_slot_mib << 20);
@@ -676,6 +763,7 @@ void Dsv41Engine::reset() {
     if (weights_.is_tp()) {
         flush_engram_prefetch();
         for (int r = 0; r < 4; ++r) tp_kv_[r].reset(streams);
+        if (paged_kv_enabled_) clear_slot_pages_tp4(active_slot_);
     }
     token_history_.clear();
     active_mid_ckpts_.clear();
