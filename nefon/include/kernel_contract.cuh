@@ -405,6 +405,19 @@ void launch_quantize_hc_f16_to_i8(
     cudaStream_t stream
 );
 
+// GPU WHT-128 block-rotated symmetric INT4 (g=32, [-7..+7]) quantizer for GatedResidualWeights.
+// src_f16:   [rows, cols] FP16 (cols must be a positive multiple of 128)
+// dst_i4:    [rows, cols / 2] packed signed 4-bit nibbles (2 nibbles/byte, low nibble first)
+// dst_scale: [rows, cols / 32] FP16 per-32 group scales
+void quantize_hc_f16_to_rot_i4(
+    const half* src_f16,
+    uint8_t* dst_i4,
+    half* dst_scale,
+    int rows,
+    int cols,
+    cudaStream_t stream
+);
+
 void launch_gated_residual_mix(
     float* streams_f32,              // [M, 4, 2048] FP32 (updated in-place if y_prev != nullptr)
     const GatedResidualWeights& gr,
