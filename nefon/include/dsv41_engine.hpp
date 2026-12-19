@@ -249,6 +249,22 @@ public:
     );
     void decode_ragged_spec_tp4(const RaggedSpecSlotIn* inputs, int B, RaggedSpecSlotOut* outputs);
 
+    struct MultiPrefillReq {
+        int slot = 0;
+        const int32_t* tokens = nullptr;
+        int len = 0;
+        bool run_l21_39 = true;
+        std::vector<float>* out_last_logits = nullptr;
+        const std::unordered_map<int, const __nv_bfloat16*>* embed_overrides = nullptr;
+    };
+    void prefill_multi_tp4(const MultiPrefillReq* reqs, int K);
+    int prepare_slot_prefix_tp4(int slot, const std::vector<int32_t>& prompt_tokens,
+                                std::vector<float>* out_exact_logits = nullptr, int max_hit_pos = -1);
+    void finalize_slot_prefill_tp4(int slot, int N_prompt, int p_hit,
+                                   const std::vector<float>& last_logits,
+                                   bool save_snapshot = true, bool pin_root = false);
+    void dspark_seed_slot_tp4(int slot, int p0, int n_rows, int tap_row_offset);
+
     int slot_pos(int slot) const;
     void invalidate_slot_live_logits();
     void print_tp4_graph_stats() const;
