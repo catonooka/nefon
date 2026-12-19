@@ -1,4 +1,5 @@
 #include "kernel_contract.cuh"
+#include "in_graph_moe_cache.cuh"
 #include "exl3_sm86/mcg_codebook.cuh"
 #include "arena_allocator.cuh"
 
@@ -2275,12 +2276,15 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     const half* __restrict__ gate_svh,         // [256, 512]
     const half* __restrict__ up_svh,           // [256, 512]
     const half* __restrict__ down_suh,         // [256, 512]
-    half* __restrict__ h_down_rot              // [M*8, 512] pre-rotated for down_proj!
+    half* __restrict__ h_down_rot,             // [M*8, 512] pre-rotated for down_proj!
+    const int32_t* __restrict__ d_expert_slot_map = nullptr
 ) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *num_tasks) return;
     const MoEPrefillTask tk = tasks[t_idx];
     const int e = tk.expert_id;
+    const int tr_idx = (d_expert_slot_map != nullptr) ? d_expert_slot_map[e] : e;
+    if (tr_idx < 0) return;
     const int cnt = tk.count;      // 1..32
     const int off = tk.offset;
     const int nb128 = blockIdx.x;  // 0..3
@@ -2319,9 +2323,9 @@ void moe_prefill_grouped_gate_up_swiglu_kernel(
     __shared__ SharedMem smem;
 
     const uint32_t* g_tr = reinterpret_cast<const uint32_t*>(
-        gate_trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
+        gate_trellis + static_cast<size_t>(tr_idx) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
     const uint32_t* u_tr = reinterpret_cast<const uint32_t*>(
-        up_trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
+        up_trellis + static_cast<size_t>(tr_idx) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
     constexpr size_t KT_STRIDE_U32 = static_cast<size_t>(N_TILES) * TILE_U32;
 
     const half* xg_base = x_gate_rot + static_cast<size_t>(off) * ModelConfig::HIDDEN_SIZE;
@@ -2556,12 +2560,15 @@ void moe_prefill_grouped_down_store_kernel(
     const half* __restrict__ h_down_rot,       // [M*8, 512]
     const uint16_t* __restrict__ down_trellis, // [256, 32, 128, 64]
     const half* __restrict__ down_svh,         // [256, 2048]
-    half* __restrict__ pair_out_f16            // [M, 8, 2048] FP16 (halves DRAM traffic!)
+    half* __restrict__ pair_out_f16,           // [M, 8, 2048] FP16 (halves DRAM traffic!)
+    const int32_t* __restrict__ d_expert_slot_map = nullptr
 ) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *num_tasks) return;
     const MoEPrefillTask tk = tasks[t_idx];
     const int e = tk.expert_id;
+    const int tr_idx = (d_expert_slot_map != nullptr) ? d_expert_slot_map[e] : e;
+    if (tr_idx < 0) return;
     const int cnt = tk.count;
     const int off = tk.offset;
     const int nb128 = blockIdx.x; // 0..15
@@ -2595,7 +2602,7 @@ void moe_prefill_grouped_down_store_kernel(
     __shared__ SharedMem smem;
 
     const uint32_t* d_tr = reinterpret_cast<const uint32_t*>(
-        down_trellis + static_cast<size_t>(e) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
+        down_trellis + static_cast<size_t>(tr_idx) * MoEWeights::EXPERT_TRELLIS_U16_STRIDE) + n_tile * TILE_U32;
     constexpr size_t KT_STRIDE_U32 = static_cast<size_t>(N_TILES) * TILE_U32;
 
     const half* h_base = h_down_rot + static_cast<size_t>(off) * ModelConfig::MOE_INTERMEDIATE;
@@ -3050,19 +3057,22 @@ void moe_pool_x_coarse_kernel(
     for (int i = 0; i < 8; ++i) dst[i] = __float2half(acc[i] * inv);
 }
 
-void launch_moe_prefill(
+namespace {
+void launch_moe_prefill_impl(
     const half* x,
     const MoEWeights& moe,
     float* out_f32,
     void* scratch,
     int M,
     cudaStream_t stream,
-    cublasHandle_t cublas
+    cublasHandle_t cublas,
+    InGraphMoeCache* cache,
+    int layer_id
 ) {
     const bool has_shared_lora = moe.shared_lora.active();
     cublasHandle_t lora_cublas = (cublas != nullptr) ? cublas : g_exl3_prefill_cublas;
 
-    const int mode = g_hf_diag_moe_override;
+    const int mode = (cache != nullptr) ? 0 : g_hf_diag_moe_override;
     if (mode != 0 && M >= 16) {
         const bool shared_only = (mode == -1);
         const int coarse_c = (mode <= -2) ? (-mode) : 1;
@@ -3195,8 +3205,9 @@ void launch_moe_prefill(
 #endif
     }();
 
+    const int eff_tile_m = (cache != nullptr) ? 32 : moe_tile_m;
     const int total_pairs = M * ModelConfig::TOP_K; // M * 8
-    const int max_tasks   = ModelConfig::NUM_EXPERTS + (total_pairs + moe_tile_m - 1) / moe_tile_m;
+    const int max_tasks   = ModelConfig::NUM_EXPERTS + (total_pairs + eff_tile_m - 1) / eff_tile_m;
 
     ScratchBumpAllocator sb(scratch, (M > 1024) ? (640ULL << 20) : (340ULL << 20));
     auto* router_logits  = sb.alloc_typed<float>(static_cast<size_t>(M) * ModelConfig::NUM_EXPERTS);
@@ -3240,7 +3251,7 @@ void launch_moe_prefill(
     moe_prefill_topk_hist_kernel<<<M, 256, 0, stream>>>(
         router_logits, topk_ids, topk_weights, expert_counts, out_f32, M);
     moe_prefill_build_tasks_kernel<<<1, 256, 0, stream>>>(
-        expert_counts, expert_offsets, expert_cursors, tasks, num_tasks, moe_tile_m);
+        expert_counts, expert_offsets, expert_cursors, tasks, num_tasks, eff_tile_m);
     moe_prefill_scatter_pairs_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
         topk_ids, topk_weights, expert_offsets, expert_cursors, sorted_tok, sorted_pair, sorted_w, total_pairs);
 
@@ -3252,7 +3263,73 @@ void launch_moe_prefill(
         moe_prefill_gather_rotate_kernel<<<dim3(max_tasks, 2), 256, 0, stream>>>(
             x, tasks, num_tasks, sorted_tok, moe.gate_suh, moe.up_suh, x_gate_rot, x_up_rot);
     }
-    if (moe_tile_m == 64) {
+    if (cache != nullptr) {
+        // Selective prefill streaming: head hits execute in-place (0 H2D), cold experts stream
+        // bit-exact through borrowed tail slots in ping-pong waves.
+        int32_t h_counts[ModelConfig::NUM_EXPERTS] = {};
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            h_counts, expert_counts, ModelConfig::NUM_EXPERTS * sizeof(int32_t),
+            cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        int32_t h_unique[ModelConfig::NUM_EXPERTS];
+        int n_unique = 0;
+        for (int e = 0; e < ModelConfig::NUM_EXPERTS; ++e) {
+            if (h_counts[e] > 0) h_unique[n_unique++] = e;
+        }
+        const bool auto_borrow = !cache->prefill_borrow_active();
+        if (auto_borrow) {
+            const int n_slots = cache->config().num_slots;
+            int borrow = std::min(std::max(n_slots / 2, 16), n_slots - 1);
+            if (borrow < 2) borrow = std::max(1, n_slots);
+            cache->begin_prefill_borrow(borrow, stream);
+        }
+        const MappedExpertLayout& lay = cache->store()->layout();
+        const uint8_t* bank_gate = cache->bank_ptr(MoeTensorKind::Gate);
+        const uint8_t* bank_up   = cache->bank_ptr(MoeTensorKind::Up);
+        const uint8_t* bank_down = cache->bank_ptr(MoeTensorKind::Down);
+        // Allocate per-wave device slot-map pool (256 waves * 1 KiB = 256 KiB from scratch).
+        constexpr int kMaxWaveMaps = 256;
+        int32_t* d_wave_maps = sb.alloc_typed<int32_t>(kMaxWaveMaps * ModelConfig::NUM_EXPERTS);
+        int wave_counter = 0;
+        PrefillWaveCallback cb;
+        cb.run_wave = [&](const int32_t* exp_ids,
+                          const uint8_t* const* g_ptrs,
+                          const uint8_t* const* /*u_ptrs*/,
+                          const uint8_t* const* /*d_ptrs*/,
+                          int count,
+                          cudaEvent_t ev_wait_down,
+                          cudaStream_t s) {
+            if (count <= 0) return;
+            int32_t h_map[ModelConfig::NUM_EXPERTS];
+            for (int e = 0; e < ModelConfig::NUM_EXPERTS; ++e) h_map[e] = -1;
+            for (int w = 0; w < count; ++w) {
+                const int e = exp_ids[w];
+                const size_t slot = static_cast<size_t>(g_ptrs[w] - bank_gate) / lay.gate_stride;
+                h_map[e] = static_cast<int32_t>(slot);
+            }
+            int32_t* d_map = d_wave_maps +
+                static_cast<size_t>(wave_counter++ % kMaxWaveMaps) * ModelConfig::NUM_EXPERTS;
+            HF_CUDA_CHECK(cudaMemcpyAsync(
+                d_map, h_map, ModelConfig::NUM_EXPERTS * sizeof(int32_t),
+                cudaMemcpyHostToDevice, s));
+            moe_prefill_grouped_gate_up_swiglu_kernel<<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, s>>>(
+                tasks, num_tasks, x_gate_rot, x_up_rot,
+                reinterpret_cast<const uint16_t*>(bank_gate),
+                reinterpret_cast<const uint16_t*>(bank_up),
+                moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot, d_map);
+            if (ev_wait_down != nullptr) {
+                HF_CUDA_CHECK(cudaStreamWaitEvent(s, ev_wait_down, 0));
+            }
+            moe_prefill_grouped_down_store_kernel<<<dim3(ModelConfig::HIDDEN_SIZE / 128, max_tasks), 256, 0, s>>>(
+                tasks, num_tasks, sorted_pair, sorted_w, h_down_rot,
+                reinterpret_cast<const uint16_t*>(bank_down),
+                moe.down_svh, pair_out_f16, d_map);
+        };
+        cache->stream_prefill_layer(layer_id, h_unique, n_unique, cb, stream);
+        if (auto_borrow) {
+            cache->end_prefill_borrow(stream);
+        }
+    } else if (eff_tile_m == 64) {
         moe_prefill_grouped_gate_up_swiglu_t_kernel<64><<<dim3(ModelConfig::MOE_INTERMEDIATE / 128, max_tasks), 256, 0, stream>>>(
             tasks, num_tasks, x_gate_rot, x_up_rot,
             moe.gate_trellis, moe.up_trellis, moe.gate_svh, moe.up_svh, moe.down_suh, h_down_rot);
@@ -3351,6 +3428,33 @@ void launch_moe_prefill(
         pair_out_f16, sh_out_f32, shared_scale, out_f32, M);
 
     HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+} // namespace
+
+void launch_moe_prefill(
+    const half* x,
+    const MoEWeights& moe,
+    float* out_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream,
+    cublasHandle_t cublas
+) {
+    launch_moe_prefill_impl(x, moe, out_f32, scratch, M, stream, cublas, nullptr, -1);
+}
+
+void launch_moe_prefill_cached(
+    int layer_id,
+    InGraphMoeCache& cache,
+    const half* x,
+    const MoEWeights& moe,
+    float* out_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream,
+    cublasHandle_t cublas
+) {
+    launch_moe_prefill_impl(x, moe, out_f32, scratch, M, stream, cublas, &cache, layer_id);
 }
 
 } // namespace hf

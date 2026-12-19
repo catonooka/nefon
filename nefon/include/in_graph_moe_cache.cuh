@@ -133,6 +133,54 @@ struct PrefillWaveCallback {
 };
 
 // ---------------------------------------------------------------------------
+// Task 8: In-Graph MoE Cache VRAM budget planner.
+// ---------------------------------------------------------------------------
+struct MoeVramPlan {
+    bool use_moe_cache = false;
+    size_t kv_vram_bytes = 0;
+    size_t moe_cache_bytes = 0;
+    int moe_cache_slots = 0;
+};
+
+inline MoeVramPlan compute_moe_cache_budget(
+    size_t arena_remaining_bytes,
+    size_t all_routed_experts_bytes,
+    size_t bytes_per_expert_slot,
+    size_t kv_min_bytes,
+    size_t explicit_moe_cache_bytes = 0,
+    bool force_enable = false) {
+    MoeVramPlan plan{};
+
+    if (explicit_moe_cache_bytes > 0) {
+        plan.use_moe_cache = true;
+        plan.moe_cache_bytes = explicit_moe_cache_bytes;
+        plan.moe_cache_slots = (bytes_per_expert_slot > 0)
+            ? static_cast<int>(plan.moe_cache_bytes / bytes_per_expert_slot) : 0;
+        plan.kv_vram_bytes = (arena_remaining_bytes > plan.moe_cache_bytes)
+            ? (arena_remaining_bytes - plan.moe_cache_bytes) : 0;
+        return plan;
+    }
+
+    if (!force_enable && (all_routed_experts_bytes + kv_min_bytes <= arena_remaining_bytes)) {
+        plan.use_moe_cache = false;
+        plan.moe_cache_bytes = 0;
+        plan.moe_cache_slots = 0;
+        plan.kv_vram_bytes = (arena_remaining_bytes > all_routed_experts_bytes)
+            ? (arena_remaining_bytes - all_routed_experts_bytes) : 0;
+        return plan;
+    }
+
+    plan.use_moe_cache = true;
+    size_t avail = (arena_remaining_bytes > kv_min_bytes)
+        ? (arena_remaining_bytes - kv_min_bytes) : 0;
+    plan.moe_cache_bytes = avail;
+    plan.moe_cache_slots = (bytes_per_expert_slot > 0)
+        ? static_cast<int>(plan.moe_cache_bytes / bytes_per_expert_slot) : 0;
+    plan.kv_vram_bytes = arena_remaining_bytes - plan.moe_cache_bytes;
+    return plan;
+}
+
+// ---------------------------------------------------------------------------
 // Decayed-CRF math (shared by the CPU golden model and the GPU kernels).
 // ---------------------------------------------------------------------------
 
@@ -545,6 +593,18 @@ void launch_moe_cache_build_exl3_ops(
     Exl3FlatMoeOp* d_hit_op, Exl3FlatMoeOp* d_miss_op,
     cudaStream_t stream);
 
+// Task 8 variant for HyperFoldEngine (Qwen4): trellis tiles live in `cache` VRAM banks
+// indexed by `slot_id * stride`, while small suh/svh rotation scales stay resident in
+// VRAM indexed by `expert_id * hidden` / `expert_id * inter`. CUDA-Graph capturable.
+void launch_moe_cache_build_exl3_ops_resident_scales(
+    const InGraphMoeCache& cache,
+    const half* d_layer_gate_suh, const half* d_layer_gate_svh,
+    const half* d_layer_up_suh,   const half* d_layer_up_svh,
+    const half* d_layer_down_suh, const half* d_layer_down_svh,
+    int hidden, int inter,
+    Exl3FlatMoeOp* d_hit_op, Exl3FlatMoeOp* d_miss_op,
+    cudaStream_t stream);
+
 // ---------------------------------------------------------------------------
 // Task 4: GPU-resident InGraphMoeCache — assign/book kernels.
 //
@@ -651,6 +711,10 @@ public:
     MoeCacheStats read_stats_sync(cudaStream_t stream) const;
 
     const MoeCacheConfig& config() const { return cfg_; }
+    bool is_initialized() const { return d_map_ != nullptr; }
+    bool prefill_borrow_active() const { return borrow_slots_ > 0; }
+    size_t bank_bytes() const { return bank_bytes_; }
+    const MappedHostExpertStore* store() const { return store_; }
 
 private:
     // Device policy state (allocated in init, freed in release).

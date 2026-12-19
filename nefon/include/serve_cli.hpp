@@ -272,6 +272,10 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.vram_arena_explicit = true;  // keep ServeCliOptions flag in sync for main_serve.cpp arena sizing
         }
         else if (a == "--moe-ram-gib") opt.ecfg.moe_ram_gib = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--moe-cache-fit") opt.ecfg.moe_cache_fit = true;
+        else if (a == "--moe-cache-mib") opt.ecfg.moe_cache_mib = static_cast<size_t>(std::stoull(next()));
+        else if (a == "--kv-min-tokens") opt.ecfg.kv_min_tokens = std::stoi(next());
+        else if (a == "--moe-fill-ctas") opt.ecfg.moe_fill_ctas = std::stoi(next());
         else if (a == "--moe-tail-skip") {
             float ts = std::stof(next());
             if (!(ts >= 0.0f) || ts > 0.5f) throw std::invalid_argument("--moe-tail-skip must be in [0.0, 0.5]");
@@ -371,6 +375,14 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         throw std::invalid_argument("--vision-min-pixels must not exceed --vision-max-pixels");
     if (!opt.ecfg.prefix_ring_file.empty() && !opt.ecfg.prefix_spill_dir.empty())
         throw std::invalid_argument("--prefix-ring-file and --prefix-spill-dir are mutually exclusive");
+
+    // Env override: NEFON_MOE_CACHE_FIT=0 forces off; NEFON_MOE_CACHE_FIT=1 forces on
+    if (const char* env_fit = std::getenv("NEFON_MOE_CACHE_FIT")) {
+        opt.ecfg.moe_cache_fit = (std::strcmp(env_fit, "0") != 0 &&
+                                  std::strcmp(env_fit, "false") != 0 &&
+                                  std::strcmp(env_fit, "OFF") != 0);
+    }
+
     return opt;
 }
 
@@ -390,6 +402,7 @@ inline void print_serve_usage() {
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
                 "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
+                "[--moe-cache-fit] [--moe-cache-mib <MiB>] [--kv-min-tokens <N>] [--moe-fill-ctas <N>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"

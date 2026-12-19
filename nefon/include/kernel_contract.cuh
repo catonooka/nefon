@@ -308,10 +308,10 @@ void launch_exl3_group_linear_dev(
 // Additive flat-CSR variable-M fused MoE descriptor & launcher (DSV41; Qwen4 untouched).
 // Eliminates M=T bucket padding and fuses gate/up WHT+SwiGLU+down_suh and down WHT+scatter.
 struct Exl3FlatMoeOp {
-    static constexpr int kMaxExp = 48;   // T <= 8, top_k <= 6
-    static constexpr int kMaxRows = 48;  // sum(m_cnt) <= T * top_k <= 48
-    int32_t num_exp;                     // unique resident experts U <= 48
-    int32_t total_rows;                  // total resident (token, expert) pairs R <= 48
+    static constexpr int kMaxExp = 64;   // T <= 8, top_k <= 8 (Qwen4 / DSV41)
+    static constexpr int kMaxRows = 64;  // sum(m_cnt) <= T * top_k <= 64
+    int32_t num_exp;                     // unique resident experts U <= 64
+    int32_t total_rows;                  // total resident (token, expert) pairs R <= 64
     const uint16_t* w1_tr[kMaxExp];
     const half*     w1_suh[kMaxExp];
     const half*     w1_svh[kMaxExp];
@@ -371,6 +371,38 @@ void launch_moe_forward(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int fuse_override = -1,
+    cublasHandle_t cublas = nullptr
+);
+
+// Task 8: In-Graph MoE Cache forward (trellis streamed through `cache`, suh/svh resident in `moe`).
+// M <= 8: 100% CUDA-Graph-capturable 2-pass split-join + overlapped shared expert.
+// 9 <= M <= 32: micro-batched in chunks of <= 8 (also CUDA-Graph-capturable).
+// M > 32: delegates to launch_moe_prefill_cached using Task 7 borrowed-VRAM wave streaming.
+class InGraphMoeCache;
+void launch_moe_forward_cached(
+    int layer_id,
+    InGraphMoeCache& cache,
+    const half* x,
+    const MoEWeights& moe,
+    float* out_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream,
+    cudaStream_t stream_aux = nullptr,
+    cudaEvent_t ev_fork = nullptr,
+    cudaEvent_t ev_join = nullptr,
+    cublasHandle_t cublas = nullptr
+);
+
+void launch_moe_prefill_cached(
+    int layer_id,
+    InGraphMoeCache& cache,
+    const half* x,
+    const MoEWeights& moe,
+    float* out_f32,
+    void* scratch,
+    int M,
+    cudaStream_t stream,
     cublasHandle_t cublas = nullptr
 );
 

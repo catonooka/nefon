@@ -249,6 +249,85 @@ void launch_moe_cache_build_exl3_ops(
     HF_CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void moe_cache_build_exl3_ops_resident_scales_kernel(
+    const MoeCacheDispatchList* __restrict__ hit_list,
+    const MoeCacheDispatchList* __restrict__ miss_list,
+    const uint8_t* __restrict__ bank_gate,
+    const uint8_t* __restrict__ bank_up,
+    const uint8_t* __restrict__ bank_down,
+    size_t gate_stride, size_t up_stride, size_t down_stride,
+    const half* __restrict__ layer_gate_suh, const half* __restrict__ layer_gate_svh,
+    const half* __restrict__ layer_up_suh,   const half* __restrict__ layer_up_svh,
+    const half* __restrict__ layer_down_suh, const half* __restrict__ layer_down_svh,
+    int hidden, int inter,
+    Exl3FlatMoeOp* __restrict__ hit_op,
+    Exl3FlatMoeOp* __restrict__ miss_op
+) {
+    const bool is_miss = (blockIdx.x != 0);
+    const MoeCacheDispatchList* list = is_miss ? miss_list : hit_list;
+    Exl3FlatMoeOp* op = is_miss ? miss_op : hit_op;
+
+    const int U = min(list->num_unique, Exl3FlatMoeOp::kMaxExp);
+    const int R = min(list->num_pairs,  Exl3FlatMoeOp::kMaxRows);
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+
+    if (tid == 0) {
+        op->num_exp    = U;
+        op->total_rows = R;
+    }
+
+    for (int u = tid; u < U; u += stride) {
+        const size_t slot = static_cast<size_t>(list->slot_id[u]);
+        const size_t exp  = static_cast<size_t>(list->expert_id[u]);
+        op->w1_tr[u]  = reinterpret_cast<const uint16_t*>(bank_gate + slot * gate_stride);
+        op->w1_suh[u] = layer_gate_suh + exp * static_cast<size_t>(hidden);
+        op->w1_svh[u] = layer_gate_svh + exp * static_cast<size_t>(inter);
+        op->w3_tr[u]  = reinterpret_cast<const uint16_t*>(bank_up + slot * up_stride);
+        op->w3_suh[u] = layer_up_suh + exp * static_cast<size_t>(hidden);
+        op->w3_svh[u] = layer_up_svh + exp * static_cast<size_t>(inter);
+        op->w2_tr[u]  = reinterpret_cast<const uint16_t*>(bank_down + slot * down_stride);
+        op->w2_suh[u] = layer_down_suh + exp * static_cast<size_t>(inter);
+        op->w2_svh[u] = layer_down_svh + exp * static_cast<size_t>(hidden);
+        const int off = list->row_off[u];
+        const int cnt = list->row_cnt[u];
+        op->row_off[u] = off;
+        op->m_cnt[u]   = (off < R) ? min(cnt, R - off) : 0;
+    }
+
+    for (int r = tid; r < R; r += stride) {
+        op->tok_row[r]    = list->tok_row[r];
+        op->exp_of_row[r] = list->exp_of_row[r];
+        op->row_wt[r]     = list->row_wt[r];
+    }
+}
+
+void launch_moe_cache_build_exl3_ops_resident_scales(
+    const InGraphMoeCache& cache,
+    const half* d_layer_gate_suh, const half* d_layer_gate_svh,
+    const half* d_layer_up_suh,   const half* d_layer_up_svh,
+    const half* d_layer_down_suh, const half* d_layer_down_svh,
+    int hidden, int inter,
+    Exl3FlatMoeOp* d_hit_op, Exl3FlatMoeOp* d_miss_op,
+    cudaStream_t stream
+) {
+    const MappedHostExpertStore* st = cache.store();
+    if (!st) throw std::runtime_error("launch_moe_cache_build_exl3_ops_resident_scales: cache not initialized");
+    const MappedExpertLayout& lay = st->layout();
+    moe_cache_build_exl3_ops_resident_scales_kernel<<<2, 128, 0, stream>>>(
+        cache.d_hit_list(), cache.d_miss_list(),
+        cache.bank_ptr(MoeTensorKind::Gate),
+        cache.bank_ptr(MoeTensorKind::Up),
+        cache.bank_ptr(MoeTensorKind::Down),
+        lay.gate_stride, lay.up_stride, lay.down_stride,
+        d_layer_gate_suh, d_layer_gate_svh,
+        d_layer_up_suh, d_layer_up_svh,
+        d_layer_down_suh, d_layer_down_svh,
+        hidden, inter,
+        d_hit_op, d_miss_op);
+    HF_CUDA_CHECK(cudaGetLastError());
+}
+
 // ---------------------------------------------------------------------------
 // Task 4: GPU-resident InGraphMoeCache — assign & async O(U) book kernels.
 // ---------------------------------------------------------------------------

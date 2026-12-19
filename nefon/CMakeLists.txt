@@ -268,6 +268,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_moe_cache_prefill_borrow PRIVATE nefon_core)
     add_test(NAME moe_cache_prefill_borrow COMMAND test_moe_cache_prefill_borrow)
     set_tests_properties(moe_cache_prefill_borrow PROPERTIES LABELS "gpu")
+    # In-Graph MoE cache: HyperFoldEngine --moe-cache-fit budget planner, CLI flags,
+    # and synthetic EXL3 resident-scales + cached-trellis parity (GPU, < 32 MiB VRAM).
+    add_executable(test_hyperfold_moe_cache_fit tests/test_hyperfold_moe_cache_fit.cu)
+    target_link_libraries(test_hyperfold_moe_cache_fit PRIVATE nefon_core)
+    add_test(NAME hyperfold_moe_cache_fit COMMAND test_hyperfold_moe_cache_fit)
+    set_tests_properties(hyperfold_moe_cache_fit PROPERTIES LABELS "gpu")
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)
