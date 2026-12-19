@@ -192,6 +192,8 @@ if(BUILD_TESTING)
             tests/test_hip_splitk_fusion.cu tests/test_kvarn_pp_scale.cu tests/test_shared_expert_lora.cu
             tests/test_mtp_nanospec.cu tests/test_statetier_imprint.cu
             tests/test_mapped_host_store.cu tests/test_moe_cache_fill_ldcs.cu tests/test_moe_cache_gpu_lru.cu
+            tests/test_moe_cache_exl3_graph.cu tests/test_moe_cache_prefill_borrow.cu
+            tests/test_hyperfold_moe_cache_fit.cu tests/bench_chonk_moe_cache.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).

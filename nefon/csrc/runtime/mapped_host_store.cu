@@ -166,6 +166,7 @@ bool MappedHostExpertStore::init(int device_id, const MappedExpertLayout& layout
         rollback_reg();
         return false;
     }
+#if !defined(__HIP_PLATFORM_AMD__)
     cudaPointerAttributes attr{};
     cudaError_t pa = cudaPointerGetAttributes(&attr, d_ptr);
     const bool attr_ok = (pa == cudaSuccess) && (attr.devicePointer != nullptr);
@@ -173,6 +174,7 @@ bool MappedHostExpertStore::init(int device_id, const MappedExpertLayout& layout
         rollback_reg();
         return false;
     }
+#endif
 
     d_slab_ = static_cast<const uint8_t*>(d_ptr);
     zero_copy_mapped_ = true;
