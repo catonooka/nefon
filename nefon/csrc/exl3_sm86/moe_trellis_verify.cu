@@ -1364,7 +1364,8 @@ void launch_exl3_flat_moe_dev(
     int bits_gu,
     int bits_dn,
     float swiglu_limit,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cudaEvent_t ev_wait_down
 ) {
     if (max_exp <= 0 || max_rows <= 0 || T <= 0 || T > EXL3_MAX_DECODE_M ||
         max_exp > Exl3FlatMoeOp::kMaxExp || max_rows > Exl3FlatMoeOp::kMaxRows ||
@@ -1418,6 +1419,12 @@ void launch_exl3_flat_moe_dev(
     const int w_sw = max_rows * (inter >> 7);
     wht128_swiglu_rot_flat_kernel<<<(w_sw + 7) / 8, 256, 0, stream>>>(
         d_op, partials_gu, interm_rot, max_rows, inter, k_grid_gu, swiglu_limit);
+
+    // Split-join: gate the down MMA on ev_wait_down so it joins only after the
+    // cache's down-bank fill has landed (graph-legal cudaStreamWaitEvent).
+    if (ev_wait_down != nullptr) {
+        HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ev_wait_down, 0));
+    }
 
     run_mma(std::false_type{}, bits_dn, dim3(n_ctas_dn, k_grid_dn, max_exp), interm_rot, partials_dn, inter, H, k_grid_dn);
 

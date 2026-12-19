@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>  // half — EXL3 scale pointers in launch_moe_cache_build_exl3_ops
 
 #include <algorithm>
 #include <cmath>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include "mapped_host_store.cuh"  // MappedHostExpertStore / MoeTensorKind (Task 3 fill launchers)
+#include "dsv41_weights.cuh"      // Dsv41ExpertBlobLayout / dsv41_trellis_u16_per_tile (EXL3 expert-blob layout)
 
 // ---------------------------------------------------------------------------
 // Execution-space qualifier shims.
@@ -49,6 +51,11 @@
 #endif
 
 namespace hf {
+
+// Re-export the EXL3 expert-blob layout + trellis sizing the cache's per-slot VRAM
+// banks are laid out with, so callers can reference them as plain hf:: members.
+using dsv41::Dsv41ExpertBlobLayout;
+using dsv41::dsv41_trellis_u16_per_tile;
 
 // ---------------------------------------------------------------------------
 // Tunable bounds (fixed by the plan; the GPU dispatch buffers are sized from these).
@@ -465,6 +472,57 @@ void launch_moe_cache_fill_split_join(
     cudaEvent_t ev_down_done);
 
 // ---------------------------------------------------------------------------
+// Task 5: Exl3FlatMoeOp build — connect a cache dispatch list to the compute op.
+//
+// Builds a device-resident hf::Exl3FlatMoeOp from ONE cache dispatch list (hit or
+// miss). For every unique expert it points the gate/up/down trellis + suh + svh
+// pointers into the three per-kind VRAM banks at the assigned slot, and records the
+// CSR routing (row_off / m_cnt / tok_row / exp_of_row / row_wt). Each per-kind expert
+// tensor is laid out [trellis | suh | svh] (256B-aligned), matching the fill kernel's
+// per-slot copy. GPU kernel, CUDA-Graph capturable, zero CPU sync.
+// ---------------------------------------------------------------------------
+struct Exl3FlatMoeOp;  // full definition in kernel_contract.cuh
+
+// Byte sub-offsets of one routed-expert tensor laid out [trellis | suh | svh], each
+// 256B-aligned. `in_f`/`out_f` are the tensor's input/output feature counts (gate/up:
+// hidden->inter; down: inter->hidden). Trellis holds (in/16)*(out/16) EXL3 tiles of
+// dsv41_trellis_u16_per_tile(bits) uint16 each; suh/svh are one half per in/out feature.
+// Works on host (test population) and device (build kernel) alike.
+__host__ __device__ inline void moe_expert_sub_offsets(
+    int in_f, int out_f, int bits,
+    size_t& off_tr, size_t& off_suh, size_t& off_svh, size_t& total_bytes) {
+    const size_t kt_in  = static_cast<size_t>(in_f) / 16;
+    const size_t kt_out = static_cast<size_t>(out_f) / 16;
+    const size_t u16 = (bits == 15 || bits == 25 || bits == 35)
+                           ? static_cast<size_t>(8) * static_cast<size_t>(bits / 5)
+                           : static_cast<size_t>(16) * static_cast<size_t>(bits);
+    const size_t tr  = kt_in * kt_out * u16 * sizeof(uint16_t);  // trellis (uint16 tiles)
+    const size_t suh = static_cast<size_t>(in_f)  * sizeof(uint16_t);  // half == 2 bytes
+    const size_t svh = static_cast<size_t>(out_f) * sizeof(uint16_t);
+    const size_t a256 = 256;
+    off_tr  = 0;
+    off_suh = (tr  + a256 - 1) & ~(a256 - 1);
+    off_svh = (off_suh + suh + a256 - 1) & ~(a256 - 1);
+    total_bytes = (off_svh + svh + a256 - 1) & ~(a256 - 1);
+}
+
+// Wire ONE cache dispatch step into two device-resident Exl3FlatMoeOps (hit + miss).
+// The cache supplies the hit/miss dispatch lists; the nine per-kind pointers are the
+// slot-0 tensor bases (gate/up/down x trellis/suh/svh), so slot s of a kind lives at
+// base + s*<kind>_stride. GPU kernel, CUDA-Graph capturable, zero CPU sync.
+class InGraphMoeCache;  // defined below; referenced here by const reference.
+void launch_moe_cache_build_exl3_ops(
+    const InGraphMoeCache& cache,
+    int layer_id,
+    const uint16_t* d_gate_tr, const half* d_gate_suh, const half* d_gate_svh,
+    const uint16_t* d_up_tr,   const half* d_up_suh,   const half* d_up_svh,
+    const uint16_t* d_down_tr, const half* d_down_suh, const half* d_down_svh,
+    size_t gate_stride, size_t up_stride, size_t down_stride,
+    int hidden, int inter,
+    Exl3FlatMoeOp* d_hit_op, Exl3FlatMoeOp* d_miss_op,
+    cudaStream_t stream);
+
+// ---------------------------------------------------------------------------
 // Task 4: GPU-resident InGraphMoeCache — assign/book kernels.
 //
 // A device-resident cache that reproduces the MoeCachePolicyCpu golden model
@@ -536,6 +594,14 @@ public:
     cudaEvent_t ev_down_done() const { return ev_down_done_; }
     cudaStream_t fill_stream() const { return stream_fill_; }
     cudaStream_t book_stream() const { return stream_book_; }
+
+    // Blocking sync of ALL streams the cache touches (compute + fill + book).
+    // Call before starting a CUDA graph capture so side streams are quiescent.
+    void sync_all(cudaStream_t compute_stream) const {
+        HF_CUDA_CHECK(cudaStreamSynchronize(compute_stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_fill_));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream_book_));
+    }
 
     // Blocking stats read (D2H + sync). ONLY for /health or tests — never on the
     // hot capture path.

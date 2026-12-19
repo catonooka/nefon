@@ -255,6 +255,13 @@ if(BUILD_TESTING)
     add_test(NAME moe_cache_gpu_lru COMMAND test_moe_cache_gpu_lru)
     set_tests_properties(moe_cache_gpu_lru PROPERTIES LABELS "gpu")
 
+    # In-Graph MoE cache: Exl3FlatMoeOp split-join + single-CUDA-graph multi-layer
+    # end-to-end (GPU, < 24 MiB VRAM).
+    add_executable(test_moe_cache_exl3_graph tests/test_moe_cache_exl3_graph.cu)
+    target_link_libraries(test_moe_cache_exl3_graph PRIVATE nefon_core)
+    add_test(NAME moe_cache_exl3_graph COMMAND test_moe_cache_exl3_graph)
+    set_tests_properties(moe_cache_exl3_graph PROPERTIES LABELS "gpu")
+
     # Source guard: no popen()/system()/fork() in server code (shell injection /
     # fork() -> ENOMEM after cudaHostRegister of hugepage arenas).
     find_package(Python3 COMPONENTS Interpreter)

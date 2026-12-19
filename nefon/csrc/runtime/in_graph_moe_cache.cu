@@ -11,6 +11,7 @@
 #include <string>
 
 #include "arena_allocator.cuh"  // HF_CUDA_CHECK
+#include "kernel_contract.cuh"  // Exl3FlatMoeOp (Task 5 build target)
 
 namespace hf {
 namespace {
@@ -103,6 +104,58 @@ __global__ void moe_cache_fill_ldcs_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Task 5: build device-resident Exl3FlatMoeOps from ONE cache dispatch list.
+//
+// The dispatch list already carries the CSR routing (row_off / row_cnt / tok_row /
+// exp_of_row / row_wt) and the per-expert VRAM slot_id. This kernel wires the op's
+// per-expert weight pointers into the nine per-kind tensors at each assigned slot
+// and copies the CSR rows into the op. Each per-kind pointer is the slot-0 tensor
+// base; slot s of a kind lives at base + s*<kind>_stride, laid out
+// [trellis | suh | svh] (moe_expert_sub_offsets), matching the fill kernel's copy.
+// GPU kernel, CUDA-Graph capturable, zero CPU sync. Launched once per op (hit, miss).
+// ---------------------------------------------------------------------------
+__global__ void moe_cache_build_exl3_ops_kernel(
+    const MoeCacheDispatchList* __restrict__ list,
+    const uint8_t* __restrict__ gate_tr, const uint8_t* __restrict__ gate_suh, const uint8_t* __restrict__ gate_svh,
+    const uint8_t* __restrict__ up_tr,   const uint8_t* __restrict__ up_suh,   const uint8_t* __restrict__ up_svh,
+    const uint8_t* __restrict__ down_tr, const uint8_t* __restrict__ down_suh, const uint8_t* __restrict__ down_svh,
+    const size_t gate_stride, const size_t up_stride, const size_t down_stride,
+    Exl3FlatMoeOp* __restrict__ op) {
+    const int U = min(list->num_unique, Exl3FlatMoeOp::kMaxExp);
+    const int R = min(list->num_pairs, Exl3FlatMoeOp::kMaxRows);
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+
+    // Phase 1: per-unique-expert weight pointers + CSR ranges.
+    for (int u = tid; u < U; u += stride) {
+        const size_t slot = static_cast<size_t>(list->slot_id[u]);
+        op->w1_tr[u]  = reinterpret_cast<const uint16_t*>(gate_tr  + slot * gate_stride);
+        op->w1_suh[u] = reinterpret_cast<const half*>(gate_suh + slot * gate_stride);
+        op->w1_svh[u] = reinterpret_cast<const half*>(gate_svh + slot * gate_stride);
+        op->w3_tr[u]  = reinterpret_cast<const uint16_t*>(up_tr   + slot * up_stride);
+        op->w3_suh[u] = reinterpret_cast<const half*>(up_suh   + slot * up_stride);
+        op->w3_svh[u] = reinterpret_cast<const half*>(up_svh   + slot * up_stride);
+        op->w2_tr[u]  = reinterpret_cast<const uint16_t*>(down_tr + slot * down_stride);
+        op->w2_suh[u] = reinterpret_cast<const half*>(down_suh + slot * down_stride);
+        op->w2_svh[u] = reinterpret_cast<const half*>(down_svh + slot * down_stride);
+        op->row_off[u] = list->row_off[u];
+        op->m_cnt[u]   = list->row_cnt[u];
+    }
+
+    // Phase 2: per-(token, expert) CSR rows.
+    for (int r = tid; r < R; r += stride) {
+        op->tok_row[r]    = list->tok_row[r];
+        op->exp_of_row[r] = list->exp_of_row[r];
+        op->row_wt[r]     = list->row_wt[r];
+    }
+
+    if (tid == 0) {
+        op->num_exp    = U;
+        op->total_rows = R;
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -154,6 +207,46 @@ void launch_moe_cache_fill_split_join(
                                  L.stride(MoeTensorKind::Down),
                                  L.bytes(MoeTensorKind::Down), fill_ctas, stream_fill);
     HF_CUDA_CHECK(cudaEventRecord(ev_down_done, stream_fill));
+}
+
+// ---------------------------------------------------------------------------
+// Task 5: launch_moe_cache_build_exl3_ops — wire the cache's hit & miss dispatch
+// lists into two device-resident Exl3FlatMoeOps. GPU kernel, CUDA-Graph capturable,
+// zero CPU sync. See moe_cache_build_exl3_ops_kernel for the layout it relies on.
+// layer_id / hidden / inter are accepted for API symmetry; the cache's dispatch
+// list is per-step and the kernel derives every pointer from the slot-0 bases.
+// ---------------------------------------------------------------------------
+void launch_moe_cache_build_exl3_ops(
+    const InGraphMoeCache& cache,
+    int layer_id,
+    const uint16_t* d_gate_tr, const half* d_gate_suh, const half* d_gate_svh,
+    const uint16_t* d_up_tr,   const half* d_up_suh,   const half* d_up_svh,
+    const uint16_t* d_down_tr, const half* d_down_suh, const half* d_down_svh,
+    size_t gate_stride, size_t up_stride, size_t down_stride,
+    int hidden, int inter,
+    Exl3FlatMoeOp* d_hit_op, Exl3FlatMoeOp* d_miss_op,
+    cudaStream_t stream) {
+    (void)layer_id; (void)hidden; (void)inter;  // accepted for API symmetry
+    const int threads = 256;
+    const int blocks = 4;  // grid-stride; U<=kMaxExp, R<=kMaxRows
+    const uint8_t* g_tr  = reinterpret_cast<const uint8_t*>(d_gate_tr);
+    const uint8_t* g_suh = reinterpret_cast<const uint8_t*>(d_gate_suh);
+    const uint8_t* g_svh = reinterpret_cast<const uint8_t*>(d_gate_svh);
+    const uint8_t* u_tr  = reinterpret_cast<const uint8_t*>(d_up_tr);
+    const uint8_t* u_suh = reinterpret_cast<const uint8_t*>(d_up_suh);
+    const uint8_t* u_svh = reinterpret_cast<const uint8_t*>(d_up_svh);
+    const uint8_t* d_tr  = reinterpret_cast<const uint8_t*>(d_down_tr);
+    const uint8_t* d_suh = reinterpret_cast<const uint8_t*>(d_down_suh);
+    const uint8_t* d_svh = reinterpret_cast<const uint8_t*>(d_down_svh);
+    // Hit op wired from the cache's hit dispatch list.
+    moe_cache_build_exl3_ops_kernel<<<blocks, threads, 0, stream>>>(
+        cache.d_hit_list(), g_tr, g_suh, g_svh, u_tr, u_suh, u_svh, d_tr, d_suh, d_svh,
+        gate_stride, up_stride, down_stride, d_hit_op);
+    // Miss op wired from the cache's miss dispatch list.
+    moe_cache_build_exl3_ops_kernel<<<blocks, threads, 0, stream>>>(
+        cache.d_miss_list(), g_tr, g_suh, g_svh, u_tr, u_suh, u_svh, d_tr, d_suh, d_svh,
+        gate_stride, up_stride, down_stride, d_miss_op);
+    HF_CUDA_CHECK(cudaGetLastError());
 }
 
 // ---------------------------------------------------------------------------

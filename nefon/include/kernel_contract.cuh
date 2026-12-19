@@ -341,7 +341,8 @@ void launch_exl3_flat_moe_dev(
     int bits_gu,
     int bits_dn,
     float swiglu_limit,
-    cudaStream_t stream
+    cudaStream_t stream,
+    cudaEvent_t ev_wait_down = nullptr  // split-join: gate the down MMA on this event
 );
 
 void launch_moe_decode_verify(
