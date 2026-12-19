@@ -471,6 +471,7 @@ private:
     int try_restore_prefix_tp4(const int32_t* tokens, int N, std::vector<float>* out_exact_logits, int max_hit_pos = -1);
     bool save_prefix_snapshot_tp4(bool include_mid_ckpts, const std::vector<float>* exact_logits, bool pinned = false);
     void capture_mid_ckpt_tp4(int pos);
+    void capture_mid_ckpt_slot_tp4(int slot, int pos);
 
     Dsv41Tp4Comm tp4_comm_;
     Dsv41KvState tp_kv_[4];
@@ -483,6 +484,11 @@ private:
             return start == o.start && len == o.len && hash_lo == o.hash_lo && hash_hi == o.hash_hi;
         }
     };
+    struct PrefixRingCkpt {
+        int pos = 0;
+        std::vector<float> rings21;
+        size_t bytes() const { return rings21.size() * sizeof(float); }
+    };
     struct BatchSlotState {
         Dsv41KvState tp_kv[4];
         float** d_ring_ptrs[4] = {};
@@ -494,6 +500,7 @@ private:
         int live_last_logits_pos = -1;
         int live_first_img_pos = -1;
         std::vector<ImgOverrideSpan> live_img_spans;
+        std::vector<PrefixRingCkpt> active_mid_ckpts;
         std::vector<int32_t> comp_pages[Dsv41KvState::kNumKvSrc];
     };
     int max_batch_slots_ = 1;
@@ -563,11 +570,6 @@ private:
     std::vector<int> last_topk_cnt_per_gpu_;
     bool last_have_cand_ = false;
 
-    struct PrefixRingCkpt {
-        int pos = 0;
-        std::vector<float> rings21;
-        size_t bytes() const { return rings21.size() * sizeof(float); }
-    };
     struct HostPrefixSnapshot {
         std::vector<int32_t> tokens;
         int pos = 0;

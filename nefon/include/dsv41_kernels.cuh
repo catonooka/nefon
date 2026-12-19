@@ -203,7 +203,7 @@ struct Dsv41PtrPatch {
 };
 
 struct Dsv41PtrPatchBatch {
-    static constexpr int kMax = 256;
+    static constexpr int kMax = 128;
     int32_t count;
     int32_t pad;
     Dsv41PtrPatch items[kMax];

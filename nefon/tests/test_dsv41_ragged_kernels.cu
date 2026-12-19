@@ -386,6 +386,57 @@ static void test_flat_moe_resolve_t32(cudaStream_t s) {
     std::printf("[PASS] test_flat_moe_resolve_t32 (T=32, R=192, chunks<=8, exp0=8+8+3, miss=5)\n");
 }
 
+
+static void test_ptr_patch_coalesce_order(cudaStream_t s) {
+    Dsv41DeviceWorkspace ws;
+    ws.init_engine(0, 64, 64);
+    ws.init_dev_moe();
+
+    constexpr int kML = Dsv41GpuExpertLru::kMaxLayers;
+    constexpr int kME = Dsv41GpuExpertLru::kMaxExperts;
+    std::vector<const uint8_t*> expected(kML * kME, nullptr);
+
+    auto apply = [&](int li, int e, const uint8_t* ptr) {
+        ws.queue_ptr_patch(li, e, ptr, s);
+        expected[li * kME + e] = ptr;
+    };
+
+    // Rapid insert -> evict -> re-insert -> evict on overlapping indices across multiple flush boundaries (> 128)
+    for (int step = 0; step < 260; ++step) {
+        const int li = (step * 7) % 40;
+        const int e  = (step * 13) % 64;
+        const uint8_t* p1 = reinterpret_cast<const uint8_t*>(0x100000ULL + static_cast<uintptr_t>(step) * 0x1000ULL);
+        apply(li, e, p1);
+        if ((step % 3) == 0) {
+            apply(li, e, nullptr); // evict immediately in same batch
+        } else if ((step % 5) == 0) {
+            apply(li, e, nullptr);
+            apply(li, e, p1 + 0x400); // evict then re-insert in same batch
+        }
+    }
+    // Cross-order race case: insert early, evict late in same unflushed batch (exact warm_cache race!)
+    for (int k = 0; k < 40; ++k) {
+        apply(4, k, reinterpret_cast<const uint8_t*>(0x900000ULL + static_cast<uintptr_t>(k) * 0x1000ULL));
+    }
+    for (int k = 0; k < 40; k += 2) {
+        apply(4, k, nullptr);
+    }
+    ws.flush_ptr_patches(s);
+    CHECK_CUDA(cudaStreamSynchronize(s));
+
+    std::vector<const uint8_t*> got(kML * kME, nullptr);
+    CHECK_CUDA(cudaMemcpy(got.data(), ws.d_expert_ptrs, got.size() * sizeof(const uint8_t*), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (got[i] != expected[i]) {
+            std::fprintf(stderr, "FAIL ptr_patch idx=%zu (li=%zu e=%zu): got=%p expected=%p\n",
+                         i, i / kME, i % kME, (const void*)got[i], (const void*)expected[i]);
+            std::exit(1);
+        }
+    }
+    ws.release();
+    std::printf("[PASS] test_ptr_patch_coalesce_order (260 mixed ops + 40 cross-order insert/evict, 0 races)\n");
+}
+
 int main() {
     CHECK_CUDA(cudaSetDevice(0));
     cudaStream_t s = nullptr;
@@ -393,6 +444,7 @@ int main() {
     test_ragged_ring_backup_restore(s);
     test_ragged_sparse_attn_parity(s);
     test_flat_moe_resolve_t32(s);
+    test_ptr_patch_coalesce_order(s);
     CHECK_CUDA(cudaStreamDestroy(s));
     std::printf("ALL C07 RAGGED KERNEL TESTS PASSED!\n");
     return 0;

@@ -1175,6 +1175,7 @@ void Dsv41HttpServer::batch_loop() {
                     }
                     const int share = (n_sib > 1) ? std::max(256, tick_budget / n_sib) : tick_budget;
                     take = std::min(max_l20, std::max(1, std::min(avail, share)));
+                    if (((job.pf_done + take) & 1) != 0 && take > 1) --take;
                     run_l21 = false;
                 } else {
                     // rem <= kConeBase (2414), > tick_budget (only happens when n_dec > 0 and rem in (1024..2414])

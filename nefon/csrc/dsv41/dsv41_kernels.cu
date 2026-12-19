@@ -586,8 +586,10 @@ void launch_dsv41_accum_pf_hist(
 }
 
 __global__ void k_dsv41_patch_ptrs(const uint8_t** d_ptrs, Dsv41PtrPatchBatch batch) {
-    const int i = threadIdx.x;
-    if (i < batch.count) d_ptrs[batch.items[i].idx] = batch.items[i].ptr;
+    if (threadIdx.x != 0) return;
+    for (int i = 0; i < batch.count; ++i) {
+        d_ptrs[batch.items[i].idx] = batch.items[i].ptr;
+    }
 }
 
 void Dsv41DeviceWorkspace::init_dev_moe() {
@@ -629,15 +631,23 @@ void Dsv41DeviceWorkspace::init_dev_moe() {
 
 void Dsv41DeviceWorkspace::flush_ptr_patches(cudaStream_t stream) {
     if (ptr_patches.count <= 0 || !d_expert_ptrs) { ptr_patches.count = 0; return; }
-    k_dsv41_patch_ptrs<<<1, Dsv41PtrPatchBatch::kMax, 0, stream>>>(d_expert_ptrs, ptr_patches);
+    k_dsv41_patch_ptrs<<<1, 1, 0, stream>>>(d_expert_ptrs, ptr_patches);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
     ptr_patches.count = 0;
 }
 
 void Dsv41DeviceWorkspace::queue_ptr_patch(int layer_id, int expert_id, const uint8_t* ptr, cudaStream_t stream) {
     if (!d_expert_ptrs || layer_id < 0 || layer_id >= Dsv41GpuExpertLru::kMaxLayers ||
         expert_id < 0 || expert_id >= Dsv41GpuExpertLru::kMaxExperts) return;
+    const int idx = layer_id * Dsv41GpuExpertLru::kMaxExperts + expert_id;
+    for (int i = 0; i < ptr_patches.count; ++i) {
+        if (ptr_patches.items[i].idx == idx) {
+            ptr_patches.items[i].ptr = ptr;
+            return;
+        }
+    }
     if (ptr_patches.count >= Dsv41PtrPatchBatch::kMax) flush_ptr_patches(stream);
-    ptr_patches.items[ptr_patches.count++] = {layer_id * Dsv41GpuExpertLru::kMaxExperts + expert_id, ptr};
+    ptr_patches.items[ptr_patches.count++] = {idx, ptr};
 }
 
 void Dsv41DeviceWorkspace::release() {
@@ -4957,7 +4967,7 @@ void launch_dsv41_moe_forward_dev(
         d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
         ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
         lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix,
-        (T >= 2) && !(std::getenv("NEFON_DSV41_FLAT_MOE") && std::getenv("NEFON_DSV41_FLAT_MOE")[0] == '0'));
+        (T >= 2) && (T > 8 || !(std::getenv("NEFON_DSV41_FLAT_MOE") && std::getenv("NEFON_DSV41_FLAT_MOE")[0] == '0')));
 
     if (!is_mtp) {
         HF_CUDA_CHECK(cudaEventRecord(ws.ev_resolve, stream));

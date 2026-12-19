@@ -670,12 +670,19 @@ static size_t dsv41_max_pinned_prefixes() {
 }
 
 void Dsv41Engine::capture_mid_ckpt_tp4(int pos) {
+    capture_mid_ckpt_slot_tp4(active_slot_, pos);
+}
+
+void Dsv41Engine::capture_mid_ckpt_slot_tp4(int slot, int pos) {
     if (!weights_.is_tp() || pos <= 0 || (pos & 1) != 0) return;
     if (std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') return;
     if (prefix_cache_limit_bytes() == 0) return;
     const auto& cfg = weights_.config();
     const int n_layers = std::min(21, cfg.num_hidden_layers);
     const size_t ring_elems = static_cast<size_t>(cfg.sliding_window) * cfg.head_dim;
+    auto& kv0 = (slot == active_slot_) ? tp_kv_[0] : batch_slots_[slot].tp_kv[0];
+    auto& vec = (slot == active_slot_) ? active_mid_ckpts_ : batch_slots_[slot].active_mid_ckpts;
+    if (!vec.empty() && vec.back().pos == pos) return;
     PrefixRingCkpt ck;
     ck.pos = pos;
     ck.rings21.resize(static_cast<size_t>(n_layers) * ring_elems);
@@ -684,10 +691,10 @@ void Dsv41Engine::capture_mid_ckpt_tp4(int pos) {
     for (int li = 0; li < n_layers; ++li) {
         HF_CUDA_CHECK(cudaMemcpyAsync(
             ck.rings21.data() + static_cast<size_t>(li) * ring_elems,
-            tp_kv_[0].layer_ring_kv[li], ring_elems * sizeof(float), cudaMemcpyDeviceToHost, s));
+            kv0.layer_ring_kv[li], ring_elems * sizeof(float), cudaMemcpyDeviceToHost, s));
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(s));
-    active_mid_ckpts_.push_back(std::move(ck));
+    vec.push_back(std::move(ck));
 }
 
 
@@ -851,6 +858,7 @@ bool Dsv41Engine::fork_slot_cow_tp4(int src_slot, int dst_slot) {
         batch_slots_[dst_slot].live_first_img_pos = sfimg;
         batch_slots_[dst_slot].live_last_logits.clear();
         batch_slots_[dst_slot].live_last_logits_pos = -1;
+        batch_slots_[dst_slot].active_mid_ckpts.clear();
     }
     return true;
 }
@@ -2009,7 +2017,7 @@ void Dsv41Engine::run_layer_range_tp4(
         auto& kv = tp_kv_[r];
         auto s = ws_[r].compute_stream;
         if (l_begin == 0) ws_[r].step_dirty_mask = 0u;
-        if (T <= 8 && ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != ep_val) {
+        if (T <= 32 && ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != ep_val) {
             *ws_[r].h_exact_prefix = ep_val;
             HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].d_exact_prefix, ws_[r].h_exact_prefix, sizeof(int32_t), cudaMemcpyHostToDevice, s));
             ws_[r].last_exact_prefix = ep_val;
@@ -3240,8 +3248,10 @@ void Dsv41Engine::warm_cache_from_prefill_tp4(bool fresh_prompt) {
                                           lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, ws.copy_stream));
             ++issued;
         }
-        if (issued > 0) {
+        if (issued > 0 || ws.ptr_patches.count > 0) {
             ws.flush_ptr_patches(s);
+        }
+        if (issued > 0) {
             // Finish prefill-warm DMAs before returning so decode step 1 does not stall waiting
             // across ranks on DDR4-bound H2D traffic (and prefill_ms reflects warm cost).
             HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
@@ -3523,6 +3533,7 @@ void Dsv41Engine::set_active_slot(int slot) {
         std::swap(live_last_logits_pos_, bs.live_last_logits_pos);
         std::swap(live_first_img_pos_, bs.live_first_img_pos);
         std::swap(live_img_spans_, bs.live_img_spans);
+        std::swap(active_mid_ckpts_, bs.active_mid_ckpts);
         for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
             std::swap(slot_comp_pages_[ks], bs.comp_pages[ks]);
         }
@@ -4339,10 +4350,10 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         auto& gb = gb_[r];
         auto s = ws_[r].compute_stream;
         ws_[r].step_dirty_mask = 0u;
-        if (ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != M_pad) {
-            *ws_[r].h_exact_prefix = M_pad;
+        if (ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != 999) {
+            *ws_[r].h_exact_prefix = 999;
             HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].d_exact_prefix, ws_[r].h_exact_prefix, sizeof(int32_t), cudaMemcpyHostToDevice, s));
-            ws_[r].last_exact_prefix = M_pad;
+            ws_[r].last_exact_prefix = 999;
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(gb.d_ragged_meta, h_ragged_meta_pin_[r], sizeof(Dsv41RaggedMeta), cudaMemcpyHostToDevice, s));
 
@@ -4850,7 +4861,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
     }
 
     flush_engram_prefetch();
-    if (M_tot > 32) ensure_ephemeral_tp4(false);
+    const bool force_host_moe = (M_tot > 32);
+    if (force_host_moe) ensure_ephemeral_tp4(false);
 
     // 1. Append tokens to each slot's history & submit unified Engram batch across all M_tot tokens
     eg_row_ids_host_.resize(static_cast<size_t>(M_tot) * 2 * 24);
@@ -5331,7 +5343,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                     HF_CUDA_CHECK(cudaStreamWaitEvent(s, ws_[r].ev_pf_ready, 0));
                     ws_[r].pf_pending = false;
                 }
-                ws_[r].flush_ptr_patches(s);
+                if (!force_host_moe) ws_[r].flush_ptr_patches(s);
             }
             launch_dsv41_hc_mix_split(gb.h, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                                       cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
@@ -5344,8 +5356,13 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 launch_dsv41_accum_pf_hist(gb.moe_idx, M_cur, cfg.num_experts_per_tok, cfg.n_routed_experts,
                                            ws_[0].d_pf_hist + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts, s);
             }
-            launch_dsv41_moe_forward_dev(ws_[r], lw, false, 0, gb.x_f16, gb.moe_idx, gb.moe_w, M_cur, H,
+            if (force_host_moe) {
+                launch_dsv41_moe_forward(ws_[r], lw, gb.x_f16, gb.moe_idx, gb.moe_w, M_cur, H,
                                          inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, gb.y_f32, s);
+            } else {
+                launch_dsv41_moe_forward_dev(ws_[r], lw, false, 0, gb.x_f16, gb.moe_idx, gb.moe_w, M_cur, H,
+                                             inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, gb.y_f32, s);
+            }
             if (M_cur <= Dsv41Tp4Comm::kMaxTokensFast) {
                 tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_cur, hc, s);
             } else {
@@ -5360,7 +5377,16 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
         }
     });
 
-    // 5. Update slot positions on all 4 GPUs + host
+    if (force_host_moe && weights_.host_expert_count() > 0) {
+        for (int r = 0; r < 4; ++r) {
+            HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
+            HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].compute_stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].copy_stream));
+        }
+        sync_dev_moe_tables_tp4();
+    }
+
+    // 5. Update slot positions on all 4 GPUs + host (+ capture L0..L20 mid-ckpts for prefix restore)
     for (int k = 0; k < K; ++k) {
         if (req_len[k] <= 0) continue;
         const int sl = reqs[k].slot;
@@ -5368,6 +5394,9 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
         if (sl == active_slot_) kv_.pos = np;
         else batch_slots_[sl].pos = np;
         for (int r = 0; r < 4; ++r) get_kv(sl, r).pos = np;
+        if (!reqs[k].run_l21_39 && (np & 1) == 0 && np >= 2048) {
+            capture_mid_ckpt_slot_tp4(sl, np);
+        }
     }
 
     // 6. Compute final logits for ALL run_l21_39 requests in ONE batched lm_head call!
