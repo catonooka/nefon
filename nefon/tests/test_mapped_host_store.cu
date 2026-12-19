@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "mapped_host_store.cuh"
@@ -161,6 +162,57 @@ void test_bounds_and_release() {
     check(true, "second release() is idempotent");
 }
 
+// --- 5. Heterogeneous per-layer sizes & compact slab --------------------------
+void test_heterogeneous_layout() {
+    std::printf("test_heterogeneous_layout\n");
+    const std::vector<size_t> gb = { 512, 2048, 768 };
+    const std::vector<size_t> ub = { 512, 2048, 768 };
+    const std::vector<size_t> db = { 1024, 512, 1536 };
+    const auto lay = hf::MappedExpertLayout::make_heterogeneous(/*E=*/4, gb, ub, db);
+    check(lay.is_heterogeneous(), "heterogeneous flag set");
+    check(lay.num_layers == 3 && lay.num_experts == 4, "L=3, E=4");
+    check(lay.gate_stride == 2048 && lay.up_stride == 2048 && lay.down_stride == 1536,
+          "bank strides match max across layers");
+    const size_t uniform_max = size_t(3) * 4 * (lay.gate_stride + lay.up_stride + lay.down_stride);
+    check(lay.total_slab_bytes() < uniform_max,
+          "heterogeneous slab strictly smaller than uniform max-stride slab");
+
+    hf::MappedHostExpertStore store;
+    const bool zc = store.init(0, lay);
+    check(zc && store.zero_copy_mapped(), "heterogeneous zero-copy mapped");
+    if (zc) {
+        // Verify device_layer_base(l, kind) == device_expert_ptr(l, 0, kind) for every layer & kind!
+        for (int l = 0; l < 3; ++l) {
+            for (int k = 0; k < 3; ++k) {
+                const auto kind = static_cast<hf::MoeTensorKind>(k);
+                const uint8_t* base = store.device_layer_base(l, kind);
+                const uint8_t* e0   = store.device_expert_ptr(l, 0, kind);
+                check(base != nullptr && base == e0,
+                      "device_layer_base matches device_expert_ptr(l, 0, kind)");
+                // Write unique byte pattern into expert 3 and verify GPU read via device_layer_base + 3*stride
+                const size_t nbytes = lay.layer_bytes(l, kind);
+                const size_t stride = lay.layer_stride(l, kind);
+                uint8_t* hp = store.host_expert_ptr(l, 3, kind);
+                const uint8_t pat = static_cast<uint8_t>(0x30 + l * 10 + k);
+                std::memset(hp, pat, nbytes);
+                uint8_t* d_tmp = nullptr;
+                cudaMalloc(&d_tmp, nbytes);
+                hf::launch_mapped_probe_copy(base + 3 * stride, d_tmp, nbytes, nullptr);
+                cudaDeviceSynchronize();
+                std::vector<uint8_t> hb(nbytes, 0);
+                cudaMemcpy(hb.data(), d_tmp, nbytes, cudaMemcpyDeviceToHost);
+                cudaFree(d_tmp);
+                bool ok = true;
+                for (size_t i = 0; i < nbytes; ++i) {
+                    if (hb[i] != pat) { ok = false; break; }
+                }
+                check(ok, "GPU read via device_layer_base + 3*layer_stride matches host data");
+            }
+        }
+    }
+    store.release();
+}
+
 }  // namespace
 
 int main() {
@@ -168,6 +220,7 @@ int main() {
     test_zero_copy_roundtrip();
     test_fallback_host_ptrs_valid();
     test_bounds_and_release();
+    test_heterogeneous_layout();
 
     if (g_failures == 0) {
         std::printf("mapped_host_store: ALL CHECKS PASSED\n");

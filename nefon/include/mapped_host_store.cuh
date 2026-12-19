@@ -23,19 +23,42 @@ enum class MoeTensorKind : int { Gate = 0, Up = 1, Down = 2 };
 struct MappedExpertLayout {
     int num_layers = 0;
     int num_experts = 0;
-    size_t gate_bytes = 0;   // bytes per expert for gate (aligned stride >= gate_bytes)
+    size_t gate_bytes = 0;   // max bytes per expert across layers (VRAM bank copy bound)
     size_t up_bytes = 0;
     size_t down_bytes = 0;
-    size_t gate_stride = 0;  // 256-byte aligned stride per expert in host slab
+    size_t gate_stride = 0;  // 256-byte aligned max stride per expert (VRAM bank slot stride)
     size_t up_stride = 0;
     size_t down_stride = 0;
 
+    // Optional per-layer exact sizes/strides/host-slab offsets for heterogeneous-quant
+    // checkpoints (e.g. GGUF UD-IQ3_XXS where layers mix IQ2_S/IQ3_XXS/IQ4_XS/Q2_0/IQ4_NL).
+    // Empty when constructed via uniform `make(...)`.
+    std::vector<size_t> per_layer_gate_bytes;
+    std::vector<size_t> per_layer_up_bytes;
+    std::vector<size_t> per_layer_down_bytes;
+    std::vector<size_t> per_layer_gate_stride;
+    std::vector<size_t> per_layer_up_stride;
+    std::vector<size_t> per_layer_down_stride;
+    std::vector<size_t> per_layer_gate_off;
+    std::vector<size_t> per_layer_up_off;
+    std::vector<size_t> per_layer_down_off;
+    size_t heterogeneous_slab_bytes = 0;
+
     static MappedExpertLayout make(int num_layers, int num_experts,
                                    size_t gate_bytes, size_t up_bytes, size_t down_bytes);
+    static MappedExpertLayout make_heterogeneous(
+        int num_experts,
+        const std::vector<size_t>& gate_bytes,
+        const std::vector<size_t>& up_bytes,
+        const std::vector<size_t>& down_bytes);
 
+    bool is_heterogeneous() const { return !per_layer_gate_stride.empty(); }
     size_t stride(MoeTensorKind kind) const;
     size_t bytes(MoeTensorKind kind) const;
-    // Total host slab bytes = L * E * (gate_stride + up_stride + down_stride).
+    size_t layer_stride(int layer, MoeTensorKind kind) const;
+    size_t layer_bytes(int layer, MoeTensorKind kind) const;
+    size_t layer_total_bytes(int layer) const;
+    // Total host slab bytes (compact per-layer when heterogeneous, uniform otherwise).
     size_t total_slab_bytes() const;
 };
 

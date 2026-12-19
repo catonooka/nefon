@@ -63,7 +63,7 @@ using dsv41::dsv41_trellis_u16_per_tile;
 // ---------------------------------------------------------------------------
 static constexpr int kMoeCacheClasses   = 8;   // Decayed-CRF LRU classes
 static constexpr int kMoeCacheMaxBatchM = 32;  // max tokens per dispatch step
-static constexpr int kMoeCacheMaxTopK   = 8;   // max experts routed per token
+static constexpr int kMoeCacheMaxTopK   = 16;  // max experts routed per token (supports top-8, top-10, top-16)
 static constexpr int kMoeCacheMaxUnique = 64;  // max unique experts per step
 static constexpr int kMoeCacheMaxPairs  = 256; // max (token, expert) pairs per step
 
@@ -540,7 +540,8 @@ void launch_moe_cache_fill_split_join(
     int fill_ctas,
     cudaStream_t stream_fill,
     cudaEvent_t ev_gu_done,
-    cudaEvent_t ev_down_done);
+    cudaEvent_t ev_down_done,
+    int layer_id = -1);
 
 // ---------------------------------------------------------------------------
 // Task 5: Exl3FlatMoeOp build — connect a cache dispatch list to the compute op.
@@ -649,8 +650,9 @@ public:
     void launch_assign(int layer_id, const int32_t* d_topk_ids, const float* d_topk_w,
                        int M, int K, cudaStream_t compute_stream);
     // Step B (stream_fill, after ev_assign_done): zero-copy __ldcs fill with
-    // split-join events. Enqueues on the internal fill stream.
-    void launch_fill_async(cudaStream_t compute_stream);
+    // split-join events. When `layer_id >= 0` on a heterogeneous layout, uses that
+    // layer's exact compact host stride and payload byte count.
+    void launch_fill_async(cudaStream_t compute_stream, int layer_id = -1);
     // Step C (stream_book, after ev_assign_done): async 8-class CRF-LRU update.
     void launch_book_async(cudaStream_t compute_stream);
 
