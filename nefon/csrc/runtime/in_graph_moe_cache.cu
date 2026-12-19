@@ -1009,15 +1009,16 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
     // Read this layer's d_map slice so in-place (hit) pointers can reference the
     // expert's currently-resident slot when one exists.
     std::vector<int32_t> h_map(E);
-    HF_CUDA_CHECK(cudaMemcpy(h_map.data(),
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_map.data(),
         d_map_ + static_cast<size_t>(layer_id) * E,
-        sizeof(int32_t) * E, cudaMemcpyDeviceToHost));
+        sizeof(int32_t) * E, cudaMemcpyDeviceToHost, compute_stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(compute_stream));
 
     uint8_t* d_gate = d_bank_gate_;
     uint8_t* d_up   = d_bank_up_;
     uint8_t* d_down = d_bank_down_;
 
-    // 1. Separate unique experts into head hits (resident in [0, head_slots))
+    // 1. Separate unique experts into head hits (ACTUALLY resident in [0, head_slots))
     //    and cold misses (streamed through the 2 ping-pong borrowed banks).
     std::vector<int32_t> head_hits;
     std::vector<int32_t> cold_misses;
@@ -1028,9 +1029,7 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
         const int e = h_unique_experts[i];
         if (e >= 0 && e < E && h_map[e] >= 0 && h_map[e] < head_slots) {
             head_hits.push_back(e);
-        } else if (e >= 0 && e < head_slots && (e >= E || h_map[e] < 0)) {
-            head_hits.push_back(e);
-        } else {
+        } else if (e >= 0 && e < E) {
             cold_misses.push_back(e);
         }
     }
@@ -1045,7 +1044,7 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
         for (int w = 0; w < count; ++w) {
             const int e = head_hits[i + w];
             exp_ids[w] = e;
-            const int slot = (e < E && h_map[e] >= 0 && h_map[e] < head_slots) ? h_map[e] : (e % head_slots);
+            const int slot = h_map[e];
             g_ptrs[w] = d_gate + static_cast<size_t>(slot) * gs;
             u_ptrs[w] = d_up   + static_cast<size_t>(slot) * us;
             d_ptrs[w] = d_down + static_cast<size_t>(slot) * ds;

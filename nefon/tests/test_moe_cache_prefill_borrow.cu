@@ -330,9 +330,78 @@ void test_prefill_borrow_roundtrip() {
     if (g_failures == 0) std::printf("  ALL CHECKS PASSED\n");
 }
 
+// ---------------------------------------------------------------------------
+// Test 2: Regression — cold-start prefill when head_slots > E (d_map == -1).
+// Every unloaded expert MUST stream bit-exact through borrowed slots, NEVER
+// alias uninitialized head VRAM.
+// ---------------------------------------------------------------------------
+void test_cold_prefill_head_slots_gt_E() {
+    std::printf("[test_cold_prefill_head_slots_gt_E]\n");
+    constexpr int CL = 2, CE = 16, CSLOTS = 48, CBORROW = 16;  // head_slots=32 > CE=16
+    hf::MappedHostExpertStore store;
+    hf::MappedExpertLayout lay = hf::MappedExpertLayout::make(CL, CE, BLOB, BLOB, BLOB);
+    CHECK(store.init(0, lay), "cold prefill store.init");
+    for (int l = 0; l < CL; ++l)
+        for (int e = 0; e < CE; ++e) {
+            fill_kind(store.host_expert_ptr(l, e, hf::MoeTensorKind::Gate), BLOB, l, e, hf::MoeTensorKind::Gate);
+            fill_kind(store.host_expert_ptr(l, e, hf::MoeTensorKind::Up),   BLOB, l, e, hf::MoeTensorKind::Up);
+            fill_kind(store.host_expert_ptr(l, e, hf::MoeTensorKind::Down), BLOB, l, e, hf::MoeTensorKind::Down);
+        }
+    const size_t gs = gate_stride();
+    const size_t bank_bytes = static_cast<size_t>(CSLOTS) * 3ULL * gs;
+    uint8_t* d_bank = nullptr;
+    CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_bank), bank_bytes));
+    CUDA_OK(cudaMemset(d_bank, 0xCC, bank_bytes));  // poison uninitialized head bank
+
+    hf::MoeCacheConfig cfg{};
+    cfg.num_layers = CL; cfg.num_experts = CE; cfg.num_slots = CSLOTS;
+    cfg.fill_ctas = 4; cfg.crf_halflife = 256.0f; cfg.enable_split_join = true;
+    hf::InGraphMoeCache cache;
+    cache.init(cfg, store, d_bank, bank_bytes, 0);
+
+    cudaStream_t stream = nullptr;
+    CUDA_OK(cudaStreamCreate(&stream));
+    cache.begin_prefill_borrow(CBORROW, stream);
+
+    std::vector<int32_t> uniq(CE);
+    for (int e = 0; e < CE; ++e) uniq[e] = e;
+    uint8_t* d_gate = cache.bank_ptr(hf::MoeTensorKind::Gate);
+    int seen = 0;
+    hf::PrefillWaveCallback cb;
+    cb.run_wave = [&](const int32_t* eids, const uint8_t* const* gptrs,
+                      const uint8_t* const*, const uint8_t* const*,
+                      int count, cudaEvent_t ev_dn, cudaStream_t s) {
+        if (ev_dn) CUDA_OK(cudaStreamWaitEvent(s, ev_dn, 0));
+        for (int i = 0; i < count; ++i) {
+            ++seen;
+            const ptrdiff_t off = gptrs[i] - d_gate;
+            CHECK(off >= static_cast<ptrdiff_t>((CSLOTS - CBORROW) * gs) &&
+                  off < static_cast<ptrdiff_t>(CSLOTS * gs),
+                  "cold expert must use borrowed tail bank, not uninitialized head");
+            std::vector<uint8_t> got(BLOB);
+            CUDA_OK(cudaMemcpyAsync(got.data(), gptrs[i], BLOB, cudaMemcpyDeviceToHost, s));
+            CUDA_OK(cudaStreamSynchronize(s));
+            const uint8_t* hp = store.host_expert_ptr(0, eids[i], hf::MoeTensorKind::Gate);
+            CHECK(std::memcmp(got.data(), hp, BLOB) == 0,
+                  "cold expert bytes must be bit-exact vs host store");
+        }
+    };
+    cache.stream_prefill_layer(0, uniq.data(), CE, cb, stream);
+    cache.end_prefill_borrow(stream);
+    CUDA_OK(cudaStreamSynchronize(stream));
+    CHECK(seen == CE, "all CE cold experts must be streamed");
+
+    cudaStreamDestroy(stream);
+    cache.release();
+    store.release();
+    cudaFree(d_bank);
+    if (g_failures == 0) std::printf("  ALL CHECKS PASSED\n");
+}
+
 }  // namespace
 
 int main() {
     test_prefill_borrow_roundtrip();
+    test_cold_prefill_head_slots_gt_E();
     return g_failures == 0 ? 0 : 1;
 }
