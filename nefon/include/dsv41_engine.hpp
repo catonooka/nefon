@@ -288,6 +288,14 @@ public:
     size_t load_prefix_ring_disk(const std::string& path);
     void set_embed_overrides(std::vector<int> positions, std::vector<__nv_bfloat16> rows_bf16);
     void clear_embed_overrides();
+    void extract_l20_boundary_tp4(
+        const std::vector<int32_t>& tokens,
+        std::vector<uint16_t>& out_h20_bf16,
+        std::vector<float>& out_pre19,
+        std::vector<float>& out_ref_logprobs,
+        std::vector<int32_t>& out_top1_ids,
+        std::vector<float>& out_top1_vals
+    );
     void get_moe_stats(uint64_t& vram_hits, uint64_t& lru_hits, uint64_t& cold_misses) const {
         vram_hits = lru_hits = cold_misses = 0;
         if (weights_.is_tp() && !ws_.empty()) {

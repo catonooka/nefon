@@ -5450,5 +5450,112 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
     }
 }
 
+
+void Dsv41Engine::extract_l20_boundary_tp4(
+    const std::vector<int32_t>& tokens,
+    std::vector<uint16_t>& out_h20_bf16,
+    std::vector<float>& out_pre19,
+    std::vector<float>& out_ref_logprobs,
+    std::vector<int32_t>& out_top1_ids,
+    std::vector<float>& out_top1_vals
+) {
+    if (!weights_.is_tp()) throw std::runtime_error("extract_l20_boundary_tp4 requires TP4");
+    const int T = static_cast<int>(tokens.size());
+    if (T < 2 || T > opts_.prefill_chunk) {
+        throw std::runtime_error("extract_l20_boundary_tp4: invalid T=" + std::to_string(T) + " (max=" + std::to_string(opts_.prefill_chunk) + ")");
+    }
+    const auto& cfg = weights_.config();
+    const int H = cfg.hidden_size;
+    const int hc = cfg.hc_mult;
+    const int V = cfg.vocab_size;
+
+    reset();
+    token_history_ = tokens;
+
+    // 1. Embed & expand streams on all 4 ranks
+    const __nv_bfloat16* he = weights_.host_embed_weight();
+    for (int i = 0; i < T; ++i) {
+        std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H,
+                    he + static_cast<size_t>(tokens[i]) * H,
+                    static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+    }
+    const size_t eb = static_cast<size_t>(T) * H * sizeof(__nv_bfloat16);
+    run_tp4_parallel([&](int r) {
+        auto& b = gb_[r];
+        auto s = ws_[r].compute_stream;
+        HF_CUDA_CHECK(cudaMemcpyAsync(b.d_embed_in, h_embed_stage_, eb, cudaMemcpyHostToDevice, s));
+        launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.h, b.pre, T, H, hc, s);
+    });
+
+    // 2. Run L0..L19 exact TP4 forward
+    run_layer_range_tp4(0, 20, T, 0, false, false);
+
+    // 3. Copy h20 [T, 4, 5120] f32 -> bf16 and pre19 [T, 4] f32 from GPU 0
+    const size_t h_elems = static_cast<size_t>(T) * hc * H;
+    const size_t pre_elems = static_cast<size_t>(T) * hc;
+    std::vector<float> h_tmp(h_elems);
+    out_pre19.resize(pre_elems);
+    HF_CUDA_CHECK(cudaSetDevice(gb_[0].device_id));
+    HF_CUDA_CHECK(cudaMemcpyAsync(h_tmp.data(), gb_[0].h, h_elems * sizeof(float), cudaMemcpyDeviceToHost, ws_[0].compute_stream));
+    HF_CUDA_CHECK(cudaMemcpyAsync(out_pre19.data(), gb_[0].pre, pre_elems * sizeof(float), cudaMemcpyDeviceToHost, ws_[0].compute_stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(ws_[0].compute_stream));
+
+    out_h20_bf16.resize(h_elems);
+    for (size_t i = 0; i < h_elems; ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &h_tmp[i], sizeof(uint32_t));
+        uint32_t lsb = (bits >> 16) & 1u;
+        uint32_t rounded = bits + 0x7FFFu + lsb;
+        out_h20_bf16[i] = static_cast<uint16_t>(rounded >> 16);
+    }
+
+    // 4. Run L20..L39 exact TP4 forward (full causal, no cone truncation, so ALL T-1 logits are exact!)
+    run_layer_range_tp4(20, cfg.num_hidden_layers, T, 0, false, true);
+
+    // 5. Compute exact per-token base ref_logprobs + top1 in chunks of 64 rows
+    const int Tm1 = T - 1;
+    out_ref_logprobs.resize(Tm1);
+    out_top1_ids.resize(Tm1);
+    out_top1_vals.resize(Tm1);
+
+    float* orig_h[4];
+    float* orig_pre[4];
+    for (int r = 0; r < 4; ++r) { orig_h[r] = gb_[r].h; orig_pre[r] = gb_[r].pre; }
+
+    std::vector<float> chunk_logits;
+    constexpr int kChunk = 64;
+    try {
+        for (int t0 = 0; t0 < Tm1; t0 += kChunk) {
+            const int tb = std::min(kChunk, Tm1 - t0);
+            for (int r = 0; r < 4; ++r) {
+                gb_[r].h   = orig_h[r]   + static_cast<size_t>(t0) * hc * H;
+                gb_[r].pre = orig_pre[r] + static_cast<size_t>(t0) * hc;
+            }
+            compute_head_logits_tp4(tb, /*need_all_logits=*/true, chunk_logits);
+            for (int i = 0; i < tb; ++i) {
+                const float* row = chunk_logits.data() + static_cast<size_t>(i) * V;
+                float mx = row[0];
+                int32_t arg = 0;
+                for (int v = 1; v < V; ++v) {
+                    if (row[v] > mx) { mx = row[v]; arg = v; }
+                }
+                double sum_exp = 0.0;
+                for (int v = 0; v < V; ++v) {
+                    sum_exp += std::exp(static_cast<double>(row[v] - mx));
+                }
+                const double lse = std::log(sum_exp) + static_cast<double>(mx);
+                const int32_t tgt = tokens[t0 + i + 1];
+                out_ref_logprobs[t0 + i] = static_cast<float>(static_cast<double>(row[tgt]) - lse);
+                out_top1_ids[t0 + i] = arg;
+                out_top1_vals[t0 + i] = mx;
+            }
+        }
+    } catch (...) {
+        for (int r = 0; r < 4; ++r) { gb_[r].h = orig_h[r]; gb_[r].pre = orig_pre[r]; }
+        throw;
+    }
+    for (int r = 0; r < 4; ++r) { gb_[r].h = orig_h[r]; gb_[r].pre = orig_pre[r]; }
+}
+
 } // namespace dsv41
 } // namespace hf
