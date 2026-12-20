@@ -1715,6 +1715,91 @@ void Dsv41HttpServer::run() {
         }), "application/json");
     });
 
+    svr_->Post("/admin/extract_activations", [&](const httplib::Request& req, httplib::Response& res) {
+        ojson body;
+        try {
+            body = ojson::parse(req.body);
+        } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":{\"message\":\"Invalid JSON body\"}}", "application/json");
+            return;
+        }
+        if (!body.contains("items") || !body["items"].is_array() || body["items"].empty()) {
+            res.status = 400;
+            res.set_content("{\"error\":{\"message\":\"items array required\"}}", "application/json");
+            return;
+        }
+        std::vector<int> layers;
+        if (body.contains("layers") && body["layers"].is_array()) {
+            for (const auto& lv : body["layers"]) if (lv.is_number_integer()) layers.push_back(lv.get<int>());
+        }
+        const bool want_hist = body.value("collect_moe_hist", false);
+        const float ub_alpha = body.contains("unbound_alpha") && body["unbound_alpha"].is_number()
+            ? std::clamp(body["unbound_alpha"].get<float>(), 0.0f, 2.0f) : 0.0f;
+        const std::string out_bin = body.value("out_bin_path", std::string());
+        std::vector<std::vector<int32_t>> tok_list;
+        tok_list.reserve(body["items"].size());
+        try {
+            for (const auto& it : body["items"]) {
+                bool in_th = true; int eff = 75;
+                ojson req_obj = it;
+                if (!req_obj.contains("model")) req_obj["model"] = cfg_.model_id;
+                auto ep = encode_openai_request(tok_, req_obj, in_th, eff);
+                tok_list.push_back(std::move(ep.token_ids));
+            }
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(safe_dump({{"ok", false}, {"error", ex.what()}}), "application/json");
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const int H = engine_.config().hidden_size;
+        const int nl = engine_.config().num_hidden_layers;
+        const int E = engine_.config().n_routed_experts;
+        std::vector<float> flat_h;
+        if (!layers.empty()) flat_h.reserve(tok_list.size() * layers.size() * static_cast<size_t>(H));
+        std::vector<std::vector<uint64_t>> total_hist;
+        if (want_hist) total_hist.assign(nl, std::vector<uint64_t>(E, 0));
+        acquire_exclusive();
+        try {
+            for (size_t i = 0; i < tok_list.size(); ++i) {
+                std::vector<std::vector<float>> mh;
+                std::vector<std::vector<uint32_t>> hst;
+                engine_.extract_last_layer_states_tp4(tok_list[i], layers, mh, want_hist ? &hst : nullptr, ub_alpha);
+                for (const auto& v : mh) flat_h.insert(flat_h.end(), v.begin(), v.end());
+                if (want_hist) {
+                    for (int li = 0; li < nl; ++li)
+                        for (int e = 0; e < E; ++e) total_hist[li][e] += hst[li][e];
+                }
+            }
+        } catch (const std::exception& ex) {
+            release_exclusive();
+            res.status = 500;
+            res.set_content(safe_dump({{"ok", false}, {"error", ex.what()}}), "application/json");
+            return;
+        }
+        release_exclusive();
+        if (!out_bin.empty() && !flat_h.empty()) {
+            std::ofstream ofs(out_bin, std::ios::binary);
+            if (!ofs) {
+                res.status = 500;
+                res.set_content("{\"ok\":false,\"error\":\"cannot open out_bin_path\"}", "application/json");
+                return;
+            }
+            ofs.write(reinterpret_cast<const char*>(flat_h.data()), static_cast<std::streamsize>(flat_h.size() * sizeof(float)));
+        }
+        json out = {
+            {"ok", true},
+            {"n_items", tok_list.size()},
+            {"layers", layers},
+            {"hidden_size", H},
+            {"out_bin_path", out_bin},
+            {"elapsed_ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()}
+        };
+        if (want_hist) out["moe_hist"] = total_hist;
+        res.set_content(safe_dump(out), "application/json");
+    });
+
     auto parse_unbound_alpha = [](const httplib::Request& req, const ojson& body, const std::string& model_name) -> float {
         float a = 0.0f;
         if (model_name.size() >= 8 && model_name.compare(model_name.size() - 8, 8, "-unbound") == 0) {

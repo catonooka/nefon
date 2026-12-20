@@ -241,6 +241,15 @@ public:
     void reload_sidecar_tp4(bool update_core, const std::string& core_path,
                             bool update_unbound, const std::string& unbound_path);
     SidecarStatus sidecar_status() const;
+    // Run exact TP4 forward on `tokens` (<= prefill_chunk) and capture HC-averaged last-token residual [5120] F32
+    // at each layer in `layers`, plus optional per-layer [384] routed expert hit counts. Resets slot 0 afterwards.
+    void extract_last_layer_states_tp4(
+        const std::vector<int32_t>& tokens,
+        const std::vector<int>& layers,
+        std::vector<std::vector<float>>& out_mean_h,
+        std::vector<std::vector<uint32_t>>* out_moe_hist = nullptr,
+        float unbound_alpha = 0.0f
+    );
     size_t prefix_match_len(const std::vector<int32_t>& prompt_tokens) const;
     void prefill_for_batch_slot(int slot, const std::vector<int32_t>& prompt_tokens, int harness_prefix_tokens,
                                 std::vector<float>& out_logits, int& out_cached, bool& out_photon);

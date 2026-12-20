@@ -3667,6 +3667,92 @@ Dsv41Engine::SidecarStatus Dsv41Engine::sidecar_status() const {
     return st;
 }
 
+void Dsv41Engine::extract_last_layer_states_tp4(
+    const std::vector<int32_t>& tokens,
+    const std::vector<int>& layers,
+    std::vector<std::vector<float>>& out_mean_h,
+    std::vector<std::vector<uint32_t>>* out_moe_hist,
+    float unbound_alpha
+) {
+    if (!weights_.is_tp() || tokens.empty()) return;
+    const auto& cfg = weights_.config();
+    const int H = cfg.hidden_size;
+    const int hc = cfg.hc_mult;
+    const int nl = cfg.num_hidden_layers;
+    const int E = cfg.n_routed_experts;
+    const int topk = cfg.num_experts_per_tok;
+    const int T = std::min(static_cast<int>(tokens.size()), opts_.prefill_chunk);
+    if (T > 8) ensure_ephemeral_tp4(false);
+
+    set_active_slot(0);
+    const float prev_alpha = slot_unbound_alpha_[0];
+    set_slot_unbound_alpha(0, unbound_alpha);
+    reset();
+    token_history_.assign(tokens.begin(), tokens.begin() + T);
+
+    int max_li = 0;
+    std::vector<int> layer_to_out(nl, -1);
+    out_mean_h.assign(layers.size(), std::vector<float>(H, 0.0f));
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i] >= 0 && layers[i] < nl) {
+            layer_to_out[layers[i]] = static_cast<int>(i);
+            max_li = std::max(max_li, layers[i]);
+        }
+    }
+    if (out_moe_hist) {
+        out_moe_hist->assign(nl, std::vector<uint32_t>(E, 0u));
+        max_li = nl - 1;
+    }
+
+    const __nv_bfloat16* he = weights_.host_embed_weight();
+    for (int i = 0; i < T; ++i) {
+        std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H,
+                    he + static_cast<size_t>(tokens[i]) * H,
+                    static_cast<size_t>(H) * sizeof(__nv_bfloat16));
+    }
+    const size_t eb = static_cast<size_t>(T) * H * sizeof(__nv_bfloat16);
+    run_tp4_parallel([&](int r) {
+        auto& b = gb_[r];
+        auto s = ws_[r].compute_stream;
+        HF_CUDA_CHECK(cudaMemcpyAsync(b.d_embed_in, h_embed_stage_, eb, cudaMemcpyHostToDevice, s));
+        launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.h, b.pre, T, H, hc, s);
+    });
+
+    std::vector<float> h_last(static_cast<size_t>(hc) * H);
+    std::vector<int32_t> h_moe_idx;
+    if (out_moe_hist) h_moe_idx.resize(static_cast<size_t>(T) * topk);
+    for (int li = 0; li <= max_li; ++li) {
+        run_layer_range_tp4(li, li + 1, T, 0, false, false);
+        if (layer_to_out[li] >= 0) {
+            HF_CUDA_CHECK(cudaSetDevice(gb_[0].device_id));
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_last.data(),
+                gb_[0].h + static_cast<size_t>(T - 1) * hc * H,
+                static_cast<size_t>(hc) * H * sizeof(float),
+                cudaMemcpyDeviceToHost, ws_[0].compute_stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(ws_[0].compute_stream));
+            auto& dst = out_mean_h[layer_to_out[li]];
+            const float inv_hc = 1.0f / static_cast<float>(hc);
+            for (int i = 0; i < H; ++i) {
+                float s = 0.0f;
+                for (int c = 0; c < hc; ++c) s += h_last[static_cast<size_t>(c) * H + i];
+                dst[i] = s * inv_hc;
+            }
+        }
+        if (out_moe_hist) {
+            HF_CUDA_CHECK(cudaSetDevice(gb_[0].device_id));
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_moe_idx.data(), gb_[0].moe_idx,
+                h_moe_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, ws_[0].compute_stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(ws_[0].compute_stream));
+            auto& hist = (*out_moe_hist)[li];
+            for (int32_t e : h_moe_idx) {
+                if (e >= 0 && e < E) ++hist[e];
+            }
+        }
+    }
+    reset();
+    set_slot_unbound_alpha(0, prev_alpha);
+}
+
 void Dsv41Engine::invalidate_slot_live_logits() {
     live_last_logits_.clear();
     live_last_logits_pos_ = -1;
