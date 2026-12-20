@@ -127,6 +127,7 @@ if(NOT NEFON_USE_HIP)
         csrc/dsv41/dsv41_engine.cu
         csrc/dsv41/dsv41_engine_tp4.cu
         csrc/dsv41/dsv41_vision.cu
+        csrc/dsv41/dsv41_sidecar.cu
         csrc/dsv41/dsv41_tokenizer.cpp
         csrc/dsv41/dsv41_http_server.cpp
         csrc/dsv41/dsv41_cpu_exl3.cpp
@@ -452,6 +453,11 @@ if(BUILD_TESTING)
         add_executable(test_dsv41_sampler tests/test_dsv41_sampler.cpp)
         target_link_libraries(test_dsv41_sampler PRIVATE nefon_core)
         add_test(NAME dsv41_sampler COMMAND test_dsv41_sampler)
+
+        add_executable(test_dsv41_sidecar tests/test_dsv41_sidecar.cu)
+        target_link_libraries(test_dsv41_sidecar PRIVATE nefon_core)
+        add_test(NAME dsv41_sidecar COMMAND test_dsv41_sidecar)
+        set_tests_properties(dsv41_sidecar PROPERTIES LABELS "gpu")
 
         add_executable(dsv41_dump_h20 tools/dsv41_dump_h20.cu)
         target_link_libraries(dsv41_dump_h20 PRIVATE nefon_core)

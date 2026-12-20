@@ -128,7 +128,8 @@ public:
         int src_idx, int32_t parent_page,
         const int32_t* tokens, int tok_start, int tok_end,
         const std::vector<PagedImgSpan>& img_spans,
-        uint64_t& out_lo, uint64_t& out_hi
+        uint64_t& out_lo, uint64_t& out_hi,
+        uint64_t mode_salt = 0
     );
 
     // Allocate a fresh unreferenced physical page (from free list or LRU Radix leaf eviction). Returns -1 if exhausted.
@@ -159,7 +160,8 @@ public:
         int clen,
         const int32_t* tokens, int n_tokens, int ratio,
         const std::vector<PagedImgSpan>& img_spans,
-        bool pin_root = false
+        bool pin_root = false,
+        uint64_t mode_salt = 0
     );
 
     // Lookup a single Radix block; if found, updates LRU clock and returns physical page ID (>= 0), else -1.
@@ -171,7 +173,8 @@ public:
         const int32_t* tokens, int n_tokens,
         const std::vector<PagedImgSpan>& img_spans,
         const int ratios[kNumKvSrc],
-        std::vector<int32_t> out_pages[kNumKvSrc]
+        std::vector<int32_t> out_pages[kNumKvSrc],
+        uint64_t mode_salt = 0
     );
 
     int capacity() const { return num_pages_; }

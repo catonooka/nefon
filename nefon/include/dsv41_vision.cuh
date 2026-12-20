@@ -67,6 +67,9 @@ public:
 
     // Lazy mmap-only open of the shard(s) containing vision/aligner/image_* tensors (0 VRAM allocated).
     void load(const std::string& model_dir);
+    void set_overlay(const std::string& safetensors_path);
+    void clear_overlay();
+    std::string overlay_path() const;
     void release();
     bool loaded() const { return loaded_; }
     const Dsv41VisionConfig& config() const { return cfg_; }

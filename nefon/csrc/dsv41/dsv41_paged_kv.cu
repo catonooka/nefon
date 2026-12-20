@@ -135,10 +135,12 @@ void Dsv41RadixPageManager::compute_block_hash(
     int src_idx, int32_t parent_page,
     const int32_t* tokens, int tok_start, int tok_end,
     const std::vector<PagedImgSpan>& img_spans,
-    uint64_t& out_lo, uint64_t& out_hi
+    uint64_t& out_lo, uint64_t& out_hi,
+    uint64_t mode_salt
 ) {
     uint64_t h_lo = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(src_idx) * 0x9E3779B97F4A7C15ULL;
     uint64_t h_hi = 0x84222325CBF29CE4ULL ^ static_cast<uint64_t>(static_cast<uint32_t>(parent_page + 2)) * 0xBF58476D1CE4E5B9ULL;
+    if (mode_salt != 0) mix64(mode_salt, h_lo, h_hi);
     mix64(static_cast<uint64_t>(tok_start) | (static_cast<uint64_t>(tok_end) << 32), h_lo, h_hi);
 
     int i = tok_start;
@@ -286,7 +288,8 @@ bool Dsv41RadixPageManager::publish_full_pages(
     int clen,
     const int32_t* tokens, int n_tokens, int ratio,
     const std::vector<PagedImgSpan>& img_spans,
-    bool pin_root
+    bool pin_root,
+    uint64_t mode_salt
 ) {
     if (ratio <= 0 || clen < kPageSize) return false;
     const int full_pages = std::min(clen / kPageSize, static_cast<int>(slot_pages.size()));
@@ -302,7 +305,7 @@ bool Dsv41RadixPageManager::publish_full_pages(
         const int tok_end = tok_start + block_toks;
         if (tok_end > n_tokens) break;
         uint64_t h_lo = 0, h_hi = 0;
-        compute_block_hash(src_idx, parent, tokens, tok_start, tok_end, img_spans, h_lo, h_hi);
+        compute_block_hash(src_idx, parent, tokens, tok_start, tok_end, img_spans, h_lo, h_hi, mode_salt);
         RadixKey key{src_idx, parent, h_lo, h_hi};
         auto it = radix_map_.find(key);
         int32_t p = slot_pages[b];
@@ -365,7 +368,8 @@ int Dsv41RadixPageManager::match_radix_prefix(
     const int32_t* tokens, int n_tokens,
     const std::vector<PagedImgSpan>& img_spans,
     const int ratios[kNumKvSrc],
-    std::vector<int32_t> out_pages[kNumKvSrc]
+    std::vector<int32_t> out_pages[kNumKvSrc],
+    uint64_t mode_salt
 ) {
     for (int s = 0; s < kNumKvSrc; ++s) out_pages[s].clear();
     int max_ratio = 1;
@@ -385,7 +389,7 @@ int Dsv41RadixPageManager::match_radix_prefix(
             int32_t cur_p = parent[s];
             for (int sp = 0; sp < sub_pages; ++sp) {
                 uint64_t lo = 0, hi = 0;
-                compute_block_hash(s, cur_p, tokens, t0 + sp * blk_toks, t0 + (sp + 1) * blk_toks, img_spans, lo, hi);
+                compute_block_hash(s, cur_p, tokens, t0 + sp * blk_toks, t0 + (sp + 1) * blk_toks, img_spans, lo, hi, mode_salt);
                 const int32_t hit = lookup_radix_page(s, cur_p, lo, hi);
                 if (hit < 0) { all_ok = false; break; }
                 found[s][found_cnt[s]++] = hit;

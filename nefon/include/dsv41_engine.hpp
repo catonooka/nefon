@@ -12,6 +12,7 @@
 #include "dsv41_config.hpp"
 #include "dsv41_kernels.cuh"
 #include "dsv41_paged_kv.hpp"
+#include "dsv41_sidecar.cuh"
 #include "dsv41_dsml_drafter.hpp"
 #include "dsv41_tokenizer.hpp"
 #include "dsv41_tp4_comm.cuh"
@@ -53,6 +54,7 @@ struct Dsv41GenParams {
     int top_k = 40;
     float min_p = 0.0f;
     bool adaptive_sampling = false; // true when client omitted temperature and NEFON_DSV41_ADAPTIVE_SAMPLER!=0
+    float unbound_alpha = 0.0f;     // >0 activates Runtime Unbound Switch (0.0 = default OFF, 0% perturbation)
     bool use_dspark = true;
     int harness_prefix_tokens = 0; // if >= 256 and < N, pin an exact full-ring snapshot at this boundary
     std::vector<int32_t> stop_token_ids;
@@ -224,6 +226,21 @@ public:
     bool paged_kv_enabled() const { return paged_kv_enabled_; }
     int active_slot() const { return active_slot_; }
     void set_active_slot(int slot);
+    void set_slot_unbound_alpha(int slot, float alpha);
+    float slot_unbound_alpha(int slot) const;
+    struct SidecarStatus {
+        uint64_t epoch = 0;
+        std::string core_path;
+        std::string unbound_path;
+        int core_ffn_layers = 0;
+        int core_bias_layers = 0;
+        int unbound_ffn_layers = 0;
+        int unbound_proj_layers = 0;
+    };
+    // Hot-reload Core (Slot 0) and/or Unbound (Slot 1) sidecars on all TP4 GPUs (<1s). Caller must hold exclusive access.
+    void reload_sidecar_tp4(bool update_core, const std::string& core_path,
+                            bool update_unbound, const std::string& unbound_path);
+    SidecarStatus sidecar_status() const;
     size_t prefix_match_len(const std::vector<int32_t>& prompt_tokens) const;
     void prefill_for_batch_slot(int slot, const std::vector<int32_t>& prompt_tokens, int harness_prefix_tokens,
                                 std::vector<float>& out_logits, int& out_cached, bool& out_photon);
@@ -348,6 +365,7 @@ private:
         float*   moe_w = nullptr;
         half*    moe_sc = nullptr;
         uint8_t* d_is_vis = nullptr; // [T_act] 1=vision token, 0=text
+        float*   d_row_alphas = nullptr; // [T_act] per-row Unbound Switch alpha (0.0 = OFF)
 
         float2* rope_win = nullptr;
         float2* rope_comp = nullptr;
@@ -542,6 +560,14 @@ private:
     bool fork_slot_cow_tp4(int src_slot, int dst_slot);
     __nv_bfloat16* h_embed_stage_ = nullptr;
     uint8_t* h_is_vis_stage_ = nullptr;
+    float*   h_row_alphas_stage_ = nullptr;
+    Dsv41SidecarSlot core_sidecar_;
+    Dsv41SidecarSlot unbound_sidecar_;
+    uint64_t sidecar_epoch_ = 0;
+    float    slot_unbound_alpha_[kMaxBatchSlots] = {};
+    uint64_t slot_mode_salt_[kMaxBatchSlots] = {};
+    uint64_t live_slot_kv_salt_[kMaxBatchSlots] = {};
+    static uint64_t compute_mode_salt(uint64_t epoch, float unbound_alpha);
     int32_t* h_argmax_pin_ = nullptr;
     float** d_ring_ptrs_[4] = {};
     float** d_bak_ptrs_[4] = {};
@@ -591,6 +617,7 @@ private:
     struct HostPrefixSnapshot {
         std::vector<int32_t> tokens;
         int pos = 0;
+        uint64_t mode_salt = 0;
         int dspark_pos = 0;
         bool has_full_rings = false;
         bool pinned = false;

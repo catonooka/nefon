@@ -999,6 +999,7 @@ void Dsv41HttpServer::batch_loop() {
 
             next_job->slot = free_s;
             next_job->pf_start = std::chrono::steady_clock::now();
+            engine_.set_slot_unbound_alpha(free_s, next_job->params.unbound_alpha);
 
             // Multimodal jobs use prefill_for_batch_slot directly (handles embed overrides + image spans)
             if (!next_job->ov_pos.empty()) {
@@ -1525,7 +1526,7 @@ void Dsv41HttpServer::run() {
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
         const std::string req_hdrs = req.has_header("Access-Control-Request-Headers")
             ? req.get_header_value("Access-Control-Request-Headers")
-            : "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, x-deepseek-harness-user-id, x-deepseek-harness-session-id, x-deepseek-harness-parent-session-id, x-deepseek-harness-compact, x-deepseek-harness-priority, x-deepseek-harness-think-budget";
+            : "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, x-nefon-unbound, x-deepseek-harness-user-id, x-deepseek-harness-session-id, x-deepseek-harness-parent-session-id, x-deepseek-harness-compact, x-deepseek-harness-priority, x-deepseek-harness-think-budget";
         res.set_header("Access-Control-Allow-Headers", req_hdrs);
         if (req.method == "OPTIONS") {
             res.status = 204;
@@ -1615,11 +1616,130 @@ void Dsv41HttpServer::run() {
         res.set_content(txt, "text/plain; version=0.0.4");
     });
 
+    // Optional startup auto-load of Core V3 / Unbound / Vision overlay sidecars via env vars
+    {
+        const char* env_core = std::getenv("NEFON_DSV41_CORE_SIDECAR");
+        const char* env_ub   = std::getenv("NEFON_DSV41_UNBOUND_SIDECAR");
+        const char* env_vis  = std::getenv("NEFON_DSV41_VISION_OVERLAY");
+        const bool has_c = (env_core && env_core[0] != 0);
+        const bool has_u = (env_ub   && env_ub[0] != 0);
+        if ((has_c || has_u) && engine_.weights().is_tp()) {
+            try {
+                engine_.reload_sidecar_tp4(has_c, has_c ? env_core : "", has_u, has_u ? env_ub : "");
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[nefon-serve] Startup sidecar load failed: %s\n", ex.what());
+            }
+        }
+        if (env_vis && env_vis[0] != 0 && vision_available_) {
+            try {
+                std::lock_guard<std::mutex> ilk(vision_init_mtx_);
+                if (!vision_) { vision_ = std::make_unique<Dsv41VisionEncoder>(); vision_->load(cfg_.model_dir); }
+                vision_->set_overlay(env_vis);
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[nefon-serve] Startup vision overlay load failed: %s\n", ex.what());
+            }
+        }
+    }
+
+    svr_->Get("/admin/sidecar_status", [&](const httplib::Request&, httplib::Response& res) {
+        const auto st = engine_.sidecar_status();
+        const std::string vov = (vision_ && vision_->loaded()) ? vision_->overlay_path() : std::string();
+        res.set_content(safe_dump({
+            {"ok", true},
+            {"epoch", st.epoch},
+            {"core_path", st.core_path},
+            {"unbound_path", st.unbound_path},
+            {"vision_overlay_path", vov},
+            {"core_ffn_layers", st.core_ffn_layers},
+            {"core_bias_layers", st.core_bias_layers},
+            {"unbound_ffn_layers", st.unbound_ffn_layers},
+            {"unbound_proj_layers", st.unbound_proj_layers}
+        }), "application/json");
+    });
+
+    svr_->Post("/admin/reload_sidecar", [&](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try {
+            body = req.body.empty() ? json::object() : json::parse(req.body);
+        } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":{\"message\":\"Invalid JSON body\"}}", "application/json");
+            return;
+        }
+        const bool upd_core = body.contains("core_path");
+        const bool upd_ub   = body.contains("unbound_path");
+        const bool upd_vis  = body.contains("vision_overlay_path");
+        const std::string cpath = (upd_core && body["core_path"].is_string()) ? body["core_path"].get<std::string>() : "";
+        const std::string upath = (upd_ub   && body["unbound_path"].is_string()) ? body["unbound_path"].get<std::string>() : "";
+        const std::string vpath = (upd_vis  && body["vision_overlay_path"].is_string()) ? body["vision_overlay_path"].get<std::string>() : "";
+        const auto t0 = std::chrono::steady_clock::now();
+        acquire_exclusive();
+        try {
+            if (upd_core || upd_ub) {
+                engine_.reload_sidecar_tp4(upd_core, cpath, upd_ub, upath);
+            }
+            if (upd_vis) {
+                if (!vision_available_) throw std::runtime_error("Vision encoder not available");
+                {
+                    std::lock_guard<std::mutex> ilk(vision_init_mtx_);
+                    if (!vision_) { vision_ = std::make_unique<Dsv41VisionEncoder>(); vision_->load(cfg_.model_dir); }
+                    if (vpath.empty()) vision_->clear_overlay();
+                    else vision_->set_overlay(vpath);
+                }
+                std::lock_guard<std::mutex> lk(vision_cache_mtx_);
+                vision_lru_.clear();
+                vision_index_.clear();
+                vision_cache_bytes_ = 0;
+            }
+        } catch (const std::exception& ex) {
+            release_exclusive();
+            res.status = 400;
+            res.set_content(safe_dump({{"ok", false}, {"error", ex.what()}}), "application/json");
+            return;
+        }
+        release_exclusive();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const auto st = engine_.sidecar_status();
+        const std::string vov = (vision_ && vision_->loaded()) ? vision_->overlay_path() : std::string();
+        res.set_content(safe_dump({
+            {"ok", true},
+            {"elapsed_ms", ms},
+            {"epoch", st.epoch},
+            {"core_path", st.core_path},
+            {"unbound_path", st.unbound_path},
+            {"vision_overlay_path", vov},
+            {"core_ffn_layers", st.core_ffn_layers},
+            {"core_bias_layers", st.core_bias_layers},
+            {"unbound_ffn_layers", st.unbound_ffn_layers},
+            {"unbound_proj_layers", st.unbound_proj_layers}
+        }), "application/json");
+    });
+
+    auto parse_unbound_alpha = [](const httplib::Request& req, const ojson& body, const std::string& model_name) -> float {
+        float a = 0.0f;
+        if (model_name.size() >= 8 && model_name.compare(model_name.size() - 8, 8, "-unbound") == 0) {
+            a = 1.0f;
+        }
+        if (body.contains("uncensored") && body["uncensored"].is_boolean()) {
+            a = body["uncensored"].get<bool>() ? 1.0f : 0.0f;
+        }
+        if (body.contains("unbound_alpha") && body["unbound_alpha"].is_number()) {
+            a = body["unbound_alpha"].get<float>();
+        }
+        if (req.has_header("x-nefon-unbound")) {
+            const std::string hv = trim_ws(req.get_header_value("x-nefon-unbound"));
+            if (hv == "true" || hv == "TRUE" || hv == "on" || hv == "ON") a = 1.0f;
+            else if (hv == "false" || hv == "FALSE" || hv == "off" || hv == "OFF") a = 0.0f;
+            else a = std::strtof(hv.c_str(), nullptr);
+        }
+        return std::clamp(a, 0.0f, 2.0f);
+    };
+
     svr_->Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
         const auto ts = now_epoch_s();
         const int ml = engine_.options().max_seq_len;
         json data = json::array();
-        for (const std::string& suf : std::vector<std::string>{"", "-fast", "-instant", "-deep"}) {
+        for (const std::string& suf : std::vector<std::string>{"", "-fast", "-instant", "-deep", "-unbound"}) {
             data.push_back({
                 {"id", cfg_.model_id + suf},
                 {"object", "model"},
@@ -1683,6 +1803,7 @@ void Dsv41HttpServer::run() {
             ? body["top_k"].get<int>() : 40;
         params.min_p = (body.contains("min_p") && body["min_p"].is_number())
             ? std::clamp(body["min_p"].get<float>(), 0.0f, 1.0f) : 0.0f;
+        params.unbound_alpha = parse_unbound_alpha(req, body, body.value("model", cfg_.model_id));
         params.use_dspark = engine_.options().enable_dspark;
         params.harness_prefix_tokens = ep.system_prefix_tokens;
         params.started_in_thinking = in_thinking;
@@ -2039,6 +2160,7 @@ void Dsv41HttpServer::run() {
             ? ab["top_k"].get<int>() : 40;
         params.min_p = (ab.contains("min_p") && ab["min_p"].is_number())
             ? std::clamp(ab["min_p"].get<float>(), 0.0f, 1.0f) : 0.0f;
+        params.unbound_alpha = parse_unbound_alpha(req, ab, ab.value("model", cfg_.model_id));
         params.use_dspark = engine_.options().enable_dspark;
         params.harness_prefix_tokens = ep.system_prefix_tokens;
         params.started_in_thinking = in_thinking;

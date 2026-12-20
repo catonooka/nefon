@@ -371,7 +371,13 @@ struct TempFileGuard {
 
 struct Dsv41VisionEncoder::Impl {
     SafetensorsLoader st;
+    SafetensorsLoader overlay_st;
+    bool has_overlay = false;
+    std::string overlay_path;
     const __nv_bfloat16* ptr(const std::string& name) const {
+        if (has_overlay && overlay_st.has_tensor(name)) {
+            return reinterpret_cast<const __nv_bfloat16*>(overlay_st.raw_ptr(name));
+        }
         return reinterpret_cast<const __nv_bfloat16*>(st.raw_ptr(name));
     }
 };
@@ -454,6 +460,31 @@ void Dsv41VisionEncoder::load(const std::string& model_dir) {
         throw std::runtime_error("Dsv41VisionEncoder: missing expected vision tensors");
     }
     loaded_ = true;
+}
+
+void Dsv41VisionEncoder::set_overlay(const std::string& safetensors_path) {
+    if (!loaded_ || !impl_) throw std::runtime_error("Dsv41VisionEncoder::set_overlay: not loaded");
+    clear_overlay();
+    if (safetensors_path.empty()) return;
+    impl_->overlay_st.open_files({safetensors_path});
+    impl_->has_overlay = true;
+    impl_->overlay_path = safetensors_path;
+    std::printf("[Dsv41VisionEncoder] Loaded BF16 overlay '%s' (%zu tensors)\n",
+                safetensors_path.c_str(), impl_->overlay_st.tensors().size());
+    std::fflush(stdout);
+}
+
+void Dsv41VisionEncoder::clear_overlay() {
+    if (!impl_) return;
+    if (impl_->has_overlay) {
+        impl_->overlay_st.close();
+        impl_->has_overlay = false;
+        impl_->overlay_path.clear();
+    }
+}
+
+std::string Dsv41VisionEncoder::overlay_path() const {
+    return (impl_ && impl_->has_overlay) ? impl_->overlay_path : std::string();
 }
 
 void Dsv41VisionEncoder::release() {
