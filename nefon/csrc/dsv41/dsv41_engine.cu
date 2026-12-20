@@ -2401,17 +2401,28 @@ void Dsv41Engine::prefill_for_batch_slot(
     out_photon = false;
     if (prompt_tokens.empty()) { reset(); return; }
     const int N_prompt = static_cast<int>(prompt_tokens.size());
+    const bool no_imgs = embed_override_map_.empty();
+    int min_ov_pos = N_prompt;
+    if (!no_imgs) {
+        for (const auto& kvp : embed_override_map_) {
+            if (kvp.first < min_ov_pos) min_ov_pos = kvp.first;
+        }
+    }
     const bool use_pcache = weights_.is_tp() &&
         !(std::getenv("NEFON_DSV41_NO_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_PREFIX_CACHE")[0] == '1') &&
         prefix_cache_limit_bytes() > 0 && N_prompt >= 64;
+    const bool allow_mm_pcache =
+        !(std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE") && std::getenv("NEFON_DSV41_NO_MM_PREFIX_CACHE")[0] == '1');
+    const bool cache_imgs_ok = no_imgs || allow_mm_pcache;
     int p_hit = 0;
-    if (use_pcache) {
-        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), N_prompt, &out_logits, -1);
+    if (use_pcache && (cache_imgs_ok || min_ov_pos >= 64)) {
+        p_hit = try_restore_prefix_tp4(prompt_tokens.data(), N_prompt, &out_logits, cache_imgs_ok ? -1 : min_ov_pos);
     }
     out_cached = p_hit;
     int cur_done = p_hit;
     if (p_hit == 0) reset();
-    if (use_pcache && harness_prefix_tokens >= 256 && harness_prefix_tokens < N_prompt && cur_done < harness_prefix_tokens) {
+    if (use_pcache && harness_prefix_tokens >= 256 && harness_prefix_tokens < N_prompt &&
+        harness_prefix_tokens <= min_ov_pos && cur_done < harness_prefix_tokens) {
         prefill_prompt(prompt_tokens.data() + cur_done, harness_prefix_tokens - cur_done, out_logits, opts_.enable_photon);
         const bool newly_pinned = save_prefix_snapshot_tp4(true, nullptr, true);
         if (newly_pinned && !opts_.session_file.empty()) {
@@ -2422,11 +2433,19 @@ void Dsv41Engine::prefill_for_batch_slot(
     if (cur_done < N_prompt) {
         out_photon = prefill_prompt(prompt_tokens.data() + cur_done, N_prompt - cur_done, out_logits, opts_.enable_photon);
     }
-    if (weights_.is_tp() && !out_logits.empty()) {
+    live_img_spans_.clear();
+    for (const auto& sp : pending_img_spans_) {
+        if (sp.start + sp.len <= kv_.pos) live_img_spans_.push_back(sp);
+    }
+    live_first_img_pos_ = live_img_spans_.empty() ? -1 : live_img_spans_.front().start;
+    if (weights_.is_tp() && cache_imgs_ok && !out_logits.empty()) {
         live_last_logits_ = out_logits;
         live_last_logits_pos_ = N_prompt;
+    } else {
+        live_last_logits_.clear();
+        live_last_logits_pos_ = -1;
     }
-    if (use_pcache && N_prompt >= 64 && p_hit < N_prompt) {
+    if (use_pcache && cache_imgs_ok && N_prompt >= 64 && p_hit < N_prompt) {
         save_prefix_snapshot_tp4(true, &out_logits, false);
     }
     if (weights_.is_tp() && pf_hist_valid_) {
