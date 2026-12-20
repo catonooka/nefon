@@ -650,7 +650,9 @@ void launch_dsv41_moe_route(
     int32_t* d_topk_idx,         // [T, top_k]
     float* d_topk_w,             // [T, top_k]
     half* d_scores_f16_scratch,  // [T, E]
-    cudaStream_t stream
+    cudaStream_t stream,
+    const float* d_gate_bias_vl = nullptr,   // [E] optional vision router bias
+    const uint8_t* d_is_vision_tok = nullptr // [T] optional 1=vision, 0=text
 );
 
 // Full MoE forward (Shared + Routed across VRAM resident & Pinned-Host cold experts via pipelined DMA ring!)

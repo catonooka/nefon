@@ -343,6 +343,7 @@ private:
         int32_t* moe_idx = nullptr;
         float*   moe_w = nullptr;
         half*    moe_sc = nullptr;
+        uint8_t* d_is_vis = nullptr; // [T_act] 1=vision token, 0=text
 
         float2* rope_win = nullptr;
         float2* rope_comp = nullptr;
@@ -410,6 +411,7 @@ private:
     bool last_flat_moe_ = true;
     bool record_pf_hist_ = false;
     bool pf_hist_valid_ = false;
+    bool has_vis_toks_ = false;
 
     __nv_bfloat16* d_embed_noise_last_ = nullptr;
     __nv_bfloat16* d_embed_row_last_ = nullptr;
@@ -534,6 +536,7 @@ private:
     void publish_slot_radix_tp4(int slot, bool pin_root);
     bool fork_slot_cow_tp4(int src_slot, int dst_slot);
     __nv_bfloat16* h_embed_stage_ = nullptr;
+    uint8_t* h_is_vis_stage_ = nullptr;
     int32_t* h_argmax_pin_ = nullptr;
     float** d_ring_ptrs_[4] = {};
     float** d_bak_ptrs_[4] = {};

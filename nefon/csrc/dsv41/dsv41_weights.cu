@@ -1045,6 +1045,9 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
 
         lw.gate_weight = static_cast<const half*>(upload_raw_tensor(st, pfx + "ffn.gate.weight", arena, bounce, bounce_cap, stream));
         lw.gate_bias   = upload_as_f32(st, pfx + "ffn.gate.bias", arena, bounce, bounce_cap, stream);
+        if (!is_mtp && st.has_tensor(pfx + "ffn.gate.bias_vl")) {
+            lw.gate_bias_vl = upload_as_f32(st, pfx + "ffn.gate.bias_vl", arena, bounce, bounce_cap, stream);
+        }
         lw.shared_w1   = upload_exl3_linear_slice(st, pfx + "ffn.shared_experts.w1", arena, bounce, bounce_cap, stream,
                                                   H, inter, 0, H, inter_off, inter_r);
         lw.shared_w3   = upload_exl3_linear_slice(st, pfx + "ffn.shared_experts.w3", arena, bounce, bounce_cap, stream,
@@ -1528,6 +1531,9 @@ void Dsv41Weights::load(const std::string& model_dir, const Dsv41LoadOptions& op
         lw.gate_weight = static_cast<const half*>(
             upload_raw_tensor(st, pfx + "ffn.gate.weight", arena, bounce, bounce_cap, stream));
         lw.gate_bias = upload_as_f32(st, pfx + "ffn.gate.bias", arena, bounce, bounce_cap, stream);
+        if (!is_mtp && st.has_tensor(pfx + "ffn.gate.bias_vl")) {
+            lw.gate_bias_vl = upload_as_f32(st, pfx + "ffn.gate.bias_vl", arena, bounce, bounce_cap, stream);
+        }
         lw.shared_w1 = upload_exl3_linear(st, pfx + "ffn.shared_experts.w1", arena, bounce, bounce_cap, stream, H, inter);
         lw.shared_w3 = upload_exl3_linear(st, pfx + "ffn.shared_experts.w3", arena, bounce, bounce_cap, stream, H, inter);
         lw.shared_w2 = upload_exl3_linear(st, pfx + "ffn.shared_experts.w2", arena, bounce, bounce_cap, stream, inter, H);

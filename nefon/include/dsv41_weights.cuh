@@ -169,6 +169,7 @@ struct Dsv41DenseLayerWeights {
     // MoE Router + Shared Experts
     const half*  gate_weight = nullptr;   // [n_routed, 5120] F16
     const float* gate_bias = nullptr;     // [n_routed] F32
+    const float* gate_bias_vl = nullptr;  // [n_routed] F32 (optional vision router bias)
     Exl3Linear shared_w1;                 // 5120 -> 2304
     Exl3Linear shared_w3;                 // 5120 -> 2304
     Exl3Linear shared_w2;                 // 2304 -> 5120

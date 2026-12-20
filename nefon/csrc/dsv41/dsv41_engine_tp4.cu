@@ -409,6 +409,8 @@ void Dsv41Engine::init_tp4() {
         HF_CUDA_CHECK(cudaMalloc(&b.moe_idx,   static_cast<size_t>(T_act) * cfg.num_experts_per_tok * sizeof(int32_t)));
         HF_CUDA_CHECK(cudaMalloc(&b.moe_w,     static_cast<size_t>(T_act) * cfg.num_experts_per_tok * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.moe_sc,    static_cast<size_t>(T_act) * cfg.n_routed_experts * sizeof(half)));
+        HF_CUDA_CHECK(cudaMalloc(&b.d_is_vis,  static_cast<size_t>(T_act) * sizeof(uint8_t)));
+        HF_CUDA_CHECK(cudaMemset(b.d_is_vis, 0, static_cast<size_t>(T_act) * sizeof(uint8_t)));
 
         HF_CUDA_CHECK(cudaMalloc(&b.rope_win,  static_cast<size_t>(cfg.qk_rope_head_dim / 2) * sizeof(float2)));
         HF_CUDA_CHECK(cudaMalloc(&b.rope_comp, static_cast<size_t>(cfg.qk_rope_head_dim / 2) * sizeof(float2)));
@@ -463,6 +465,7 @@ void Dsv41Engine::init_tp4() {
     }
 
     HF_CUDA_CHECK(cudaHostAlloc(&h_embed_stage_, static_cast<size_t>(T_act) * H * sizeof(__nv_bfloat16), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_is_vis_stage_, static_cast<size_t>(T_act) * sizeof(uint8_t), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaHostAlloc(&h_argmax_pin_,  static_cast<size_t>(head_logits_cap_) * sizeof(int32_t), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_tok_pin_,  32 * sizeof(int32_t), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_conf_pin_, 32 * sizeof(float),   cudaHostAllocPortable));
@@ -1559,6 +1562,7 @@ void Dsv41Engine::release_tp4() {
         HF_CUDA_CHECK(cudaSetDevice(gb_[r].device_id));
         auto& b = gb_[r];
         if (b.d_embed_in)     { cudaFree(b.d_embed_in); b.d_embed_in = nullptr; }
+        if (b.d_is_vis)       { cudaFree(b.d_is_vis);   b.d_is_vis = nullptr; }
         if (b.d_iota_tok)     { cudaFree(b.d_iota_tok); b.d_iota_tok = nullptr; }
         if (b.d_logits_local) { cudaFree(b.d_logits_local); b.d_logits_local = nullptr; }
         if (b.d_argmax_gid)   { cudaFree(b.d_argmax_gid); b.d_argmax_gid = nullptr; }
@@ -1596,6 +1600,7 @@ void Dsv41Engine::release_tp4() {
     max_batch_slots_ = 1;
     active_slot_ = 0;
     if (h_embed_stage_) { cudaFreeHost(h_embed_stage_); h_embed_stage_ = nullptr; }
+    if (h_is_vis_stage_) { cudaFreeHost(h_is_vis_stage_); h_is_vis_stage_ = nullptr; }
     if (h_argmax_pin_)  { cudaFreeHost(h_argmax_pin_);  h_argmax_pin_ = nullptr; }
     for (int r = 0; r < 4; ++r) {
         if (h_ragged_meta_pin_[r]) { cudaFreeHost(h_ragged_meta_pin_[r]); h_ragged_meta_pin_[r] = nullptr; }
@@ -2114,7 +2119,8 @@ void Dsv41Engine::run_layer_range_tp4(
                     // Apply a_pre * a_comb^T so pre-gate predicts in the exact Sinkhorn-mixed FFN basis (before attn_out).
                     launch_dsv41_hc_pre_comb_rmsnorm(b.h, b.a_pre, b.a_comb, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, ws_[r].moe_x_exp, s);
                     launch_dsv41_moe_route(ws_[r].cublas, ws_[r].moe_x_exp, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
-                                           T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, b.moe_sc, s);
+                                           T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, b.moe_sc, s,
+                                           lw.gate_bias_vl, has_vis_toks_ ? b.d_is_vis : nullptr);
                 }
                 if (g_ok) {
                     if (lw.wq_a.bits == lw.wkv.bits && (lw.wq_a.bits == 4 || lw.wq_a.bits == 5 || lw.wq_a.bits == 6)) {
@@ -2481,7 +2487,7 @@ void Dsv41Engine::run_layer_range_tp4(
                 }
                 ws_[r].flush_ptr_patches(s);
             }
-            if (g_ok && dsv41_moe_dev_eligible(ws_[r], lw, false, T, cfg.num_experts_per_tok)) {
+            if (g_ok && !has_vis_toks_ && dsv41_moe_dev_eligible(ws_[r], lw, false, T, cfg.num_experts_per_tok)) {
                 const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
                     (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr));
                 auto& sl_pre = tp_graphs_[r]->moe_pre[li][T - 1];
@@ -2524,7 +2530,8 @@ void Dsv41Engine::run_layer_range_tp4(
                                           reinterpret_cast<float*>(ws_[r].exl3_scratch));
                 launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, b.x_f16, s);
                 launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
-                                       T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s);
+                                       T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s,
+                                       lw.gate_bias_vl, has_vis_toks_ ? b.d_is_vis : nullptr);
                 if (r == 0 && record_pf_hist_ && ws_[0].d_pf_hist) {
                     launch_dsv41_accum_pf_hist(b.moe_idx, T, cfg.num_experts_per_tok, cfg.n_routed_experts,
                                                ws_[0].d_pf_hist + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts, s);
@@ -3055,16 +3062,20 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
     const __nv_bfloat16* he = weights_.host_embed_weight();
     // Stage 1: Exact L0..L20 across ALL N tokens (100% populated ckv/ik at L2, L8, L14, L20 for multi-turn!)
     int tb_last = 0;
+    bool last_chunk_any_vis = false;
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
         const int c0 = chunks[ci].first;
         const int tb = chunks[ci].second;
         const bool is_last_chunk = (ci + 1 == chunks.size());
+        bool any_vis = false;
         for (int i = 0; i < tb; ++i) {
             const __nv_bfloat16* src = he + static_cast<size_t>(tokens[c0 + i]) * H;
+            uint8_t is_v = 0;
             if (!embed_override_map_.empty()) {
                 auto it = embed_override_map_.find(pos_start + c0 + i);
-                if (it != embed_override_map_.end()) src = it->second;
+                if (it != embed_override_map_.end()) { src = it->second; is_v = 1; any_vis = true; }
             }
+            h_is_vis_stage_[i] = is_v;
             std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H, src, static_cast<size_t>(H) * sizeof(__nv_bfloat16));
         }
         const size_t eb = static_cast<size_t>(tb) * H * sizeof(__nv_bfloat16);
@@ -3072,16 +3083,20 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
             auto& b = gb_[r];
             auto s = ws_[r].compute_stream;
             HF_CUDA_CHECK(cudaMemcpyAsync(b.d_embed_in, h_embed_stage_, eb, cudaMemcpyHostToDevice, s));
+            if (any_vis) HF_CUDA_CHECK(cudaMemcpyAsync(b.d_is_vis, h_is_vis_stage_, static_cast<size_t>(tb), cudaMemcpyHostToDevice, s));
             launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.h, b.pre, tb, H, hc, s);
         });
+        has_vis_toks_ = any_vis;
         record_pf_hist_ = is_last_chunk;
         run_layer_range_tp4(0, 21, tb, pos_start + c0, false, /*need_cand_out=*/is_last_chunk);
         record_pf_hist_ = false;
+        has_vis_toks_ = false;
         const int end_pos = pos_start + c0 + tb;
         if (!is_last_chunk && (end_pos & 1) == 0 && (end_pos % 2048 == 0)) {
             capture_mid_ckpt_tp4(end_pos);
         }
         tb_last = tb;
+        last_chunk_any_vis = any_vis;
     }
 
     // Stage 2: Exact Progressive Causal-Cone on L21..L39 (2414 -> 128) via zero-copy pointer windowing
@@ -3090,15 +3105,18 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
     float*   orig_pre[4];
     uint8_t* orig_cand[4];
     int32_t* orig_topk[4];
+    uint8_t* orig_is_vis[4];
     for (int r = 0; r < 4; ++r) {
-        orig_h[r]    = gb_[r].h;
-        orig_pre[r]  = gb_[r].pre;
-        orig_cand[r] = gb_[r].cand_mask;
-        orig_topk[r] = gb_[r].topk_idx;
+        orig_h[r]      = gb_[r].h;
+        orig_pre[r]    = gb_[r].pre;
+        orig_cand[r]   = gb_[r].cand_mask;
+        orig_topk[r]   = gb_[r].topk_idx;
+        orig_is_vis[r] = gb_[r].d_is_vis;
     }
     int cur_tail = tb_last;
     int cur_off = 0;
     int final_tail = tb_last;
+    has_vis_toks_ = last_chunk_any_vis;
     try {
         for (int li = 21; li < cfg.num_hidden_layers; ++li) {
             const int need = std::min(tb_last, 128 + (cfg.num_hidden_layers - 1 - li) * 127);
@@ -3107,10 +3125,11 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
                 cur_off += delta;
                 cur_tail = need;
                 for (int r = 0; r < 4; ++r) {
-                    gb_[r].h         = orig_h[r]    + static_cast<size_t>(cur_off) * hc * H;
-                    gb_[r].pre       = orig_pre[r]  + static_cast<size_t>(cur_off) * hc;
-                    gb_[r].cand_mask = orig_cand[r] + static_cast<size_t>(cur_off) * gb_[r].cand_stride;
-                    gb_[r].topk_idx  = orig_topk[r] + static_cast<size_t>(cur_off) * cfg.index_topk;
+                    gb_[r].h         = orig_h[r]      + static_cast<size_t>(cur_off) * hc * H;
+                    gb_[r].pre       = orig_pre[r]    + static_cast<size_t>(cur_off) * hc;
+                    gb_[r].cand_mask = orig_cand[r]   + static_cast<size_t>(cur_off) * gb_[r].cand_stride;
+                    gb_[r].topk_idx  = orig_topk[r]   + static_cast<size_t>(cur_off) * cfg.index_topk;
+                    gb_[r].d_is_vis  = orig_is_vis[r] + static_cast<size_t>(cur_off);
                 }
             }
             const bool cap_taps = (li >= 37);
@@ -3124,13 +3143,15 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
         compute_head_logits_tp4(final_tail, false, last_logits);
     } catch (...) {
         record_pf_hist_ = false;
+        has_vis_toks_ = false;
         for (int r = 0; r < 4; ++r) {
-            gb_[r].h = orig_h[r]; gb_[r].pre = orig_pre[r]; gb_[r].cand_mask = orig_cand[r]; gb_[r].topk_idx = orig_topk[r];
+            gb_[r].h = orig_h[r]; gb_[r].pre = orig_pre[r]; gb_[r].cand_mask = orig_cand[r]; gb_[r].topk_idx = orig_topk[r]; gb_[r].d_is_vis = orig_is_vis[r];
         }
         throw;
     }
+    has_vis_toks_ = false;
     for (int r = 0; r < 4; ++r) {
-        gb_[r].h = orig_h[r]; gb_[r].pre = orig_pre[r]; gb_[r].cand_mask = orig_cand[r]; gb_[r].topk_idx = orig_topk[r];
+        gb_[r].h = orig_h[r]; gb_[r].pre = orig_pre[r]; gb_[r].cand_mask = orig_cand[r]; gb_[r].topk_idx = orig_topk[r]; gb_[r].d_is_vis = orig_is_vis[r];
     }
 
     if (opts_.enable_dspark && weights_.num_mtp_layers() == 3) {
@@ -3277,12 +3298,15 @@ void Dsv41Engine::forward_trunk_tp4(
 
     // Gather BF16 embeddings from pinned host table into h_embed_stage_ and broadcast H2D to all 4 GPUs
     const __nv_bfloat16* he = weights_.host_embed_weight();
+    bool any_vis = false;
     for (int i = 0; i < T; ++i) {
         const __nv_bfloat16* src = he + static_cast<size_t>(tokens[i]) * H;
+        uint8_t is_v = 0;
         if (!embed_override_map_.empty()) {
             auto it = embed_override_map_.find(kv_.pos + i);
-            if (it != embed_override_map_.end()) src = it->second;
+            if (it != embed_override_map_.end()) { src = it->second; is_v = 1; any_vis = true; }
         }
+        h_is_vis_stage_[i] = is_v;
         std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H, src, static_cast<size_t>(H) * sizeof(__nv_bfloat16));
     }
     const size_t eb = static_cast<size_t>(T) * H * sizeof(__nv_bfloat16);
@@ -3290,10 +3314,13 @@ void Dsv41Engine::forward_trunk_tp4(
         auto& b = gb_[r];
         auto s = ws_[r].compute_stream;
         HF_CUDA_CHECK(cudaMemcpyAsync(b.d_embed_in, h_embed_stage_, eb, cudaMemcpyHostToDevice, s));
+        if (any_vis) HF_CUDA_CHECK(cudaMemcpyAsync(b.d_is_vis, h_is_vis_stage_, static_cast<size_t>(T), cudaMemcpyHostToDevice, s));
         launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.h, b.pre, T, H, cfg.hc_mult, s);
     });
 
+    has_vis_toks_ = any_vis;
     run_layer_range_tp4(0, nl_end, T, kv_.pos, capture_dspark_taps);
+    has_vis_toks_ = false;
     kv_.pos += T;
     for (int r = 0; r < 4; ++r) tp_kv_[r].pos = kv_.pos;
 
@@ -4926,6 +4953,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
 
     // 3. Gather all M_tot BF16 embeddings (with optional per-request multimodal overrides)
     const __nv_bfloat16* he = weights_.host_embed_weight();
+    bool any_vis_batch = false;
     for (int k = 0; k < K; ++k) {
         const int len = req_len[k];
         if (len <= 0) continue;
@@ -4934,10 +4962,12 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
         const auto* ov = reqs[k].embed_overrides;
         for (int i = 0; i < len; ++i) {
             const __nv_bfloat16* src = he + static_cast<size_t>(reqs[k].tokens[i]) * H;
+            uint8_t is_v = 0;
             if (ov && !ov->empty()) {
                 auto it = ov->find(p0 + i);
-                if (it != ov->end()) src = it->second;
+                if (it != ov->end()) { src = it->second; is_v = 1; any_vis_batch = true; }
             }
+            h_is_vis_stage_[off + i] = is_v;
             std::memcpy(h_embed_stage_ + static_cast<size_t>(off + i) * H, src, static_cast<size_t>(H) * sizeof(__nv_bfloat16));
         }
     }
@@ -4997,6 +5027,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
             ws_[r].last_exact_prefix = 999;
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(gb.d_embed_in, h_embed_stage_, eb, cudaMemcpyHostToDevice, s));
+        if (any_vis_batch) HF_CUDA_CHECK(cudaMemcpyAsync(gb.d_is_vis, h_is_vis_stage_, static_cast<size_t>(M_tot), cudaMemcpyHostToDevice, s));
         launch_dsv41_embed_expand(gb.d_embed_in, gb.d_iota_tok, gb.h, gb.pre, M_tot, H, hc, s);
 
         int cur_off[kMaxBatchSlots];
@@ -5057,6 +5088,12 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                                        static_cast<size_t>(new_off[k]) * p_row_b,
                                        static_cast<size_t>(src_off[k]) * p_row_b,
                                        static_cast<size_t>(new_len[k]) * p_row_b, s);
+                        if (any_vis_batch) {
+                            shift_left_d2d(gb.d_is_vis,
+                                           static_cast<size_t>(new_off[k]),
+                                           static_cast<size_t>(src_off[k]),
+                                           static_cast<size_t>(new_len[k]), s);
+                        }
                     }
                 }
                 for (int k = 0; k < K; ++k) {
@@ -5351,7 +5388,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                                       reinterpret_cast<float*>(ws_[r].exl3_scratch));
             launch_dsv41_hc_pre_rmsnorm(gb.h, gb.a_pre, lw.ffn_norm, cfg.rms_norm_eps, M_cur, H, hc, nullptr, gb.x_f16, s);
             launch_dsv41_moe_route(ws_[r].cublas, gb.x_f16, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
-                                   M_cur, H, cfg.n_routed_experts, cfg.num_experts_per_tok, gb.moe_idx, gb.moe_w, gb.moe_sc, s);
+                                   M_cur, H, cfg.n_routed_experts, cfg.num_experts_per_tok, gb.moe_idx, gb.moe_w, gb.moe_sc, s,
+                                   lw.gate_bias_vl, any_vis_batch ? gb.d_is_vis : nullptr);
             if (r == 0 && any_l21 && ws_[0].d_pf_hist) {
                 launch_dsv41_accum_pf_hist(gb.moe_idx, M_cur, cfg.num_experts_per_tok, cfg.n_routed_experts,
                                            ws_[0].d_pf_hist + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts, s);
@@ -5503,12 +5541,15 @@ void Dsv41Engine::extract_l20_boundary_tp4(
             }
 
             // 1. Gather BF16 embeddings for [p0, p0 + tb) with optional multimodal embed_override_map_
+            bool any_vis = false;
             for (int i = 0; i < tb; ++i) {
                 const __nv_bfloat16* src = he + static_cast<size_t>(tokens[p0 + i]) * H;
+                uint8_t is_v = 0;
                 if (!embed_override_map_.empty()) {
                     auto it = embed_override_map_.find(p0 + i);
-                    if (it != embed_override_map_.end()) src = it->second;
+                    if (it != embed_override_map_.end()) { src = it->second; is_v = 1; any_vis = true; }
                 }
+                h_is_vis_stage_[i] = is_v;
                 std::memcpy(h_embed_stage_ + static_cast<size_t>(i) * H, src,
                             static_cast<size_t>(H) * sizeof(__nv_bfloat16));
             }
@@ -5517,10 +5558,12 @@ void Dsv41Engine::extract_l20_boundary_tp4(
                 auto& b = gb_[r];
                 auto s = ws_[r].compute_stream;
                 HF_CUDA_CHECK(cudaMemcpyAsync(b.d_embed_in, h_embed_stage_, eb, cudaMemcpyHostToDevice, s));
+                if (any_vis) HF_CUDA_CHECK(cudaMemcpyAsync(b.d_is_vis, h_is_vis_stage_, static_cast<size_t>(tb), cudaMemcpyHostToDevice, s));
                 launch_dsv41_embed_expand(b.d_embed_in, b.d_iota_tok, b.h, b.pre, tb, H, hc, s);
             });
 
             // 2. Run L0..L19 exact TP4 forward at position p0
+            has_vis_toks_ = any_vis;
             run_layer_range_tp4(0, 20, tb, p0, false, false);
 
             // 3. Copy h20 [tb, 4, 5120] f32 -> bf16 and pre19 [tb, 4] f32 from GPU 0
@@ -5545,6 +5588,7 @@ void Dsv41Engine::extract_l20_boundary_tp4(
 
             // 4. Run L20..L39 exact TP4 forward at position p0 (causal, full KV across chunks)
             run_layer_range_tp4(20, cfg.num_hidden_layers, tb, p0, false, true);
+            has_vis_toks_ = false;
             kv_.pos = p0 + tb;
             for (int r = 0; r < 4; ++r) tp_kv_[r].pos = kv_.pos;
 

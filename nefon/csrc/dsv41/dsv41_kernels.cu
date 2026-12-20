@@ -3714,17 +3714,20 @@ void launch_dsv41_sparse_attn(
 // ============================================================================
 
 __global__ void k_dsv41_moe_route(
-    const half* __restrict__ scores_raw, // [T, E] (x @ gate_w.T)
-    const float* __restrict__ bias,      // [E]
+    const half* __restrict__ scores_raw,     // [T, E] (x @ gate_w.T)
+    const float* __restrict__ bias,          // [E] text router bias
+    const float* __restrict__ bias_vl,       // [E] optional vision router bias
+    const uint8_t* __restrict__ is_vis,      // [T] optional 1=vision token, 0=text
     float routed_scale,
     int T, int E, int top_k,
-    int32_t* __restrict__ out_idx,       // [T, top_k]
-    float* __restrict__ out_w            // [T, top_k]
+    int32_t* __restrict__ out_idx,           // [T, top_k]
+    float* __restrict__ out_w                // [T, top_k]
 ) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int tid = threadIdx.x;
     const half* srow = scores_raw + static_cast<size_t>(t) * E;
+    const float* bptr = (bias_vl && is_vis && is_vis[t]) ? bias_vl : bias;
 
     // 1 CTA per token, up to 384 experts -> each thread handles up to 2 experts in registers!
     float sc[2] = {-1e30f, -1e30f};
@@ -3735,7 +3738,7 @@ __global__ void k_dsv41_moe_route(
             const float v = __half2float(srow[e]);
             const float sp = (v > 20.0f) ? v : log1pf(expf(v));
             sc[j] = sqrtf(fmaxf(sp, 0.0f));
-            bs[j] = sc[j] + bias[e];
+            bs[j] = sc[j] + bptr[e];
         }
     }
 
@@ -3831,7 +3834,8 @@ void launch_dsv41_moe_route(
     cublasHandle_t cublas, const half* d_x_f16, const half* d_gate_w_f16,
     const float* d_gate_bias, float routed_scale,
     int T, int H, int E, int top_k,
-    int32_t* d_topk_idx, float* d_topk_w, half* d_scores_f16_scratch, cudaStream_t stream
+    int32_t* d_topk_idx, float* d_topk_w, half* d_scores_f16_scratch, cudaStream_t stream,
+    const float* d_gate_bias_vl, const uint8_t* d_is_vision_tok
 ) {
     if (T <= 0) return;
     if (T == 1 && (H & 7) == 0) {
@@ -3848,7 +3852,8 @@ void launch_dsv41_moe_route(
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
     k_dsv41_moe_route<<<T, 256, 0, stream>>>(
-        d_scores_f16_scratch, d_gate_bias, routed_scale, T, E, top_k, d_topk_idx, d_topk_w);
+        d_scores_f16_scratch, d_gate_bias, d_gate_bias_vl, d_is_vision_tok,
+        routed_scale, T, E, top_k, d_topk_idx, d_topk_w);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

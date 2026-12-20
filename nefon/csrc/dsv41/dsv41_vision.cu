@@ -395,6 +395,10 @@ Dsv41VisionConfig Dsv41VisionConfig::load_from_model_dir(const std::string& mode
         vc.rope_theta          = v.value("rope_theta", 10000.0f);
         vc.downsample_ratio    = v.value("downsample_ratio", 3);
         vc.max_image_tokens    = v.value("max_image_tokens", 1024);
+        if (const char* env_mt = std::getenv("NEFON_DSV41_VISION_MAX_TOKENS")) {
+            const int mv = std::atoi(env_mt);
+            if (mv >= 256 && mv <= 4096) vc.max_image_tokens = mv;
+        }
         vc.min_pixels          = v.value("min_pixels", 295936);
         if (v.contains("max_wh_ratio") && v["max_wh_ratio"].is_number()) {
             vc.max_wh_ratio = v["max_wh_ratio"].get<float>();
