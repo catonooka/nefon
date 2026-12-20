@@ -1390,9 +1390,13 @@ void Dsv41HttpServer::batch_loop() {
                     if (act == Dsv41LoopGuard::Action::ForceCloseThink && think_end_tok >= 0 && !job->think_closed) {
                         job->pending_force_think_close = true;
                         job->res.loop_guard_triggered = true;
+                        std::fprintf(stderr, "[nefon-serve] Dsv41LoopGuard: ForceCloseThink at gen_toks=%zu\n",
+                                     job->res.gen_ids.size());
                     } else if (act == Dsv41LoopGuard::Action::ForceStop) {
                         guard_force_stop = true;
                         job->res.loop_guard_triggered = true;
+                        std::fprintf(stderr, "[nefon-serve] Dsv41LoopGuard: ForceStop (contiguous tail loop) at gen_toks=%zu\n",
+                                     job->res.gen_ids.size());
                     }
                 }
                 if (job->pending_force_think_close && !job->think_closed && ei + 1 == n_em && think_end_tok >= 0) {

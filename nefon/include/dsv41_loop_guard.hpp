@@ -172,8 +172,8 @@ public:
         think_ngram_hashes_.clear();
         think_ngram_counts_.clear();
         post_ring_.clear();
-        post_ngram_hashes_.clear();
-        post_ngram_counts_.clear();
+        post_tail_text_.clear();
+        in_dsml_call_ = false;
         cur_clause_.clear();
         clause_ring_.clear();
         clause_counts_.clear();
@@ -231,10 +231,16 @@ public:
             return Action::None;
         }
 
-        // Guard C: Post-</think> degenerate 16-gram tail repetition (>= 6x in 512-token window)
+        // Guard C: Post-</think> exact contiguous periodic tail loop.
+        // Uses strict back-to-back periodicity (NOT non-contiguous n-gram counts) so structured
+        // code, test tables, HTML/JSON rows, and diffs with shared boilerplate never false-trigger.
         ++post_toks_;
-        if (observe_ngram(tok, kPostNgram, kPostWindow, post_ring_, post_ngram_hashes_, post_ngram_counts_) >= kPostNgramLimit
-            && post_toks_ >= 96) {
+        update_dsml_state(piece);
+        post_ring_.push_back(tok);
+        if (post_ring_.size() > kPostRingCap) post_ring_.pop_front();
+        const int min_reps = in_dsml_call_ ? kDsmlMinRepeats : kPostMinRepeats;
+        const size_t min_span = in_dsml_call_ ? kDsmlMinContigToks : kPostMinContigToks;
+        if (post_ring_.size() >= min_span && has_contiguous_period_loop(min_reps, min_span)) {
             tail_loop_triggered_ = true;
             return Action::ForceStop;
         }
@@ -254,9 +260,12 @@ private:
     static constexpr int kHesitationLimit = 8;
     static constexpr int kHesitationMinThinkToks = 256;
 
-    static constexpr size_t kPostNgram = 16;
-    static constexpr size_t kPostWindow = 512;
-    static constexpr int kPostNgramLimit = 6;
+    static constexpr size_t kPostRingCap = 1024;
+    static constexpr size_t kPostMaxPeriod = 64;
+    static constexpr int kPostMinRepeats = 6;
+    static constexpr size_t kPostMinContigToks = 128;
+    static constexpr int kDsmlMinRepeats = 12;
+    static constexpr size_t kDsmlMinContigToks = 384;
 
     bool enabled_ = false;
     bool think_closed_ = true;
@@ -271,8 +280,8 @@ private:
     std::unordered_map<uint64_t, int> think_ngram_counts_;
 
     std::deque<int32_t> post_ring_;
-    std::deque<uint64_t> post_ngram_hashes_;
-    std::unordered_map<uint64_t, int> post_ngram_counts_;
+    std::string post_tail_text_;
+    bool in_dsml_call_ = false;
 
     std::string cur_clause_;
     std::deque<std::string> clause_ring_;
@@ -408,6 +417,53 @@ private:
         }
         return think_toks_ >= kHesitationMinThinkToks &&
                static_cast<int>(hesitation_positions_.size()) >= kHesitationLimit;
+    }
+
+    void update_dsml_state(const std::string& piece) {
+        if (piece.empty()) return;
+        post_tail_text_.append(piece);
+        if (post_tail_text_.size() > 160) {
+            post_tail_text_.erase(0, post_tail_text_.size() - 96);
+        }
+        static const char* kOpen1 = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>";
+        static const char* kOpen2 = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke";
+        static const char* kClose1 = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>";
+        static const char* kClose2 = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke>";
+        const size_t open_pos = std::max(
+            post_tail_text_.rfind(kOpen1) == std::string::npos ? 0 : post_tail_text_.rfind(kOpen1) + 1,
+            post_tail_text_.rfind(kOpen2) == std::string::npos ? 0 : post_tail_text_.rfind(kOpen2) + 1
+        );
+        const size_t close_pos = std::max(
+            post_tail_text_.rfind(kClose1) == std::string::npos ? 0 : post_tail_text_.rfind(kClose1) + 1,
+            post_tail_text_.rfind(kClose2) == std::string::npos ? 0 : post_tail_text_.rfind(kClose2) + 1
+        );
+        if (open_pos > close_pos) {
+            in_dsml_call_ = true;
+        } else if (close_pos > open_pos) {
+            in_dsml_call_ = false;
+        }
+    }
+
+    bool has_contiguous_period_loop(int min_reps, size_t min_span) const {
+        const size_t n = post_ring_.size();
+        const size_t max_p = std::min(kPostMaxPeriod, n / static_cast<size_t>(min_reps));
+        for (size_t p = 1; p <= max_p; ++p) {
+            // Fast O(1) rejection on the latest token
+            if (post_ring_[n - 1] != post_ring_[n - 1 - p]) continue;
+            const size_t need_reps = std::max(static_cast<size_t>(min_reps), (min_span + p - 1) / p);
+            const size_t need_toks = need_reps * p;
+            if (need_toks > n) continue;
+            bool ok = true;
+            const size_t checks = need_toks - p;
+            for (size_t i = 1; i <= checks; ++i) {
+                if (post_ring_[n - i] != post_ring_[n - i - p]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
     }
 };
 

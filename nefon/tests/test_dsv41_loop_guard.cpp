@@ -153,6 +153,23 @@ int main() {
         assert(st_mut.blocked_sigs.empty());
     }
 
-    std::printf("test_dsv41_loop_guard: ALL 7 SUITES PASSED!\n");
+    // 8. Regression: Structured code / HTML test-case table inside DSML tool call must NOT false-trigger Guard C
+    {
+        Dsv41LoopGuard g;
+        g.init(true, false, kThinkEnd);
+        const std::string dsml_open = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke name=\"apply_patch\">";
+        assert(g.observe(9000, dsml_open) == Dsv41LoopGuard::Action::None);
+        // 12 rows sharing an identical 16-token boilerplate suffix (`>x</a>', '<a>x</a>'),\n+    ('<a href="`)
+        // with distinct payloads in between — previously false-triggered non-contiguous 16-gram Guard C!
+        for (int row = 0; row < 12; ++row) {
+            assert(g.observe(9100 + row, "payload_" + std::to_string(row)) == Dsv41LoopGuard::Action::None);
+            for (int32_t b = 800; b < 816; ++b) {
+                assert(g.observe(b, "x") == Dsv41LoopGuard::Action::None);
+            }
+        }
+        assert(!g.tail_loop_triggered());
+    }
+
+    std::printf("test_dsv41_loop_guard: ALL 8 SUITES PASSED!\n");
     return 0;
 }
