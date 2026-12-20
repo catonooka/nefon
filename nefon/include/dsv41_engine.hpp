@@ -59,6 +59,7 @@ struct Dsv41GenParams {
     const std::atomic<bool>* clean_stop = nullptr;   // optional: set by on_token on clean DSML fast-stop (preserves prefix cache)
     int think_budget_tokens = 0;                     // opt-in soft think-budget governor (0 = unlimited, KL=0 untouched)
     bool started_in_thinking = false;                // true if generation prompt ends inside <think>
+    bool enable_loop_guard = true;                   // Dsv41LoopGuard (also gated by NEFON_DSV41_LOOP_GUARD!=0)
     std::shared_ptr<const DsmlTrieDrafter> dsml_drafter; // optional compiled per-request DSML Token-ID Trie drafter
     // DeepSeek Harness (/v1/messages) scheduling & session metadata
     std::string session_id;
@@ -84,6 +85,7 @@ struct Dsv41GenResult {
     int dsml_trie_accepted = 0;
     int decode_steps = 0;
     bool used_photon = false;
+    bool loop_guard_triggered = false;
     bool aborted = false;
 };
 

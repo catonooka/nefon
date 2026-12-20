@@ -1,4 +1,5 @@
 #include "dsv41_http_server.hpp"
+#include "dsv41_loop_guard.hpp"
 #include "dsv41_dsml.hpp"
 
 #include <algorithm>
@@ -638,6 +639,8 @@ struct Dsv41HttpServer::BatchJob {
     bool use_think_budget = false;
     bool think_closed = true;
     int think_tok_count = 0;
+    Dsv41LoopGuard loop_guard;
+    bool pending_force_think_close = false;
     bool spec_inited = false;
     bool is_stop(int32_t tok, int32_t eos_id) const {
         if (tok == eos_id) return true;
@@ -785,12 +788,18 @@ void Dsv41HttpServer::batch_loop() {
         job.use_think_budget = (job.params.think_budget_tokens > 0 && job.params.started_in_thinking && think_end_tok >= 0);
         job.think_closed = !job.params.started_in_thinking;
         job.think_tok_count = 0;
+        job.pending_force_think_close = false;
+        job.loop_guard.init(job.params.enable_loop_guard && Dsv41LoopGuard::default_enabled(),
+                            job.params.started_in_thinking, think_end_tok);
         const bool want_sfx = job.params.use_dspark && engine_.dspark_enabled() && allow_suffix;
         job.suffix.init(job.prompt_ids, want_sfx);
         for (size_t i = 0; i < job.res.gen_ids.size(); ++i) {
             const int32_t tk = job.res.gen_ids[i];
+            if (job.loop_guard.enabled()) {
+                (void)job.loop_guard.observe(tk, tok_.decode_token(tk));
+            }
             if (job.use_think_budget && !job.think_closed) {
-                if (tk == think_end_tok) job.think_closed = true;
+                if (tk == think_end_tok) { job.think_closed = true; job.loop_guard.mark_think_closed(); }
                 else ++job.think_tok_count;
             }
             observe_job_dsml(job, tk);
@@ -1375,9 +1384,26 @@ void Dsv41HttpServer::batch_loop() {
             const int n_em = static_cast<int>(spec_out[b].emitted.size());
             for (int ei = 0; ei < n_em; ++ei) {
                 int32_t nxt = spec_out[b].emitted[ei];
+                bool guard_force_stop = false;
+                if (job->loop_guard.enabled()) {
+                    const auto act = job->loop_guard.observe(nxt, tok_.decode_token(nxt));
+                    if (act == Dsv41LoopGuard::Action::ForceCloseThink && think_end_tok >= 0 && !job->think_closed) {
+                        job->pending_force_think_close = true;
+                        job->res.loop_guard_triggered = true;
+                    } else if (act == Dsv41LoopGuard::Action::ForceStop) {
+                        guard_force_stop = true;
+                        job->res.loop_guard_triggered = true;
+                    }
+                }
+                if (job->pending_force_think_close && !job->think_closed && ei + 1 == n_em && think_end_tok >= 0) {
+                    nxt = think_end_tok;
+                    job->think_closed = true;
+                    job->pending_force_think_close = false;
+                }
                 if (job->use_think_budget && !job->think_closed) {
                     if (nxt == think_end_tok) {
                         job->think_closed = true;
+                        job->loop_guard.mark_think_closed();
                     } else {
                         ++job->think_tok_count;
                         if (ei + 1 == n_em && job->think_tok_count >= job->params.think_budget_tokens) {
@@ -1387,6 +1413,7 @@ void Dsv41HttpServer::batch_loop() {
                             if (boundary) {
                                 nxt = think_end_tok;
                                 job->think_closed = true;
+                                job->loop_guard.mark_think_closed();
                             }
                         }
                     }
@@ -1401,7 +1428,7 @@ void Dsv41HttpServer::batch_loop() {
                     finish_slot(s, clean ? "stop" : "abort", "", clean);
                     break;
                 }
-                if (job->is_stop(nxt, eos_id)) { finish_slot(s, "stop"); break; }
+                if (job->is_stop(nxt, eos_id) || guard_force_stop) { finish_slot(s, "stop"); break; }
                 if (static_cast<int>(job->res.gen_ids.size()) >= job->params.max_tokens ||
                     engine_.slot_pos(s) >= max_seq - 8) {
                     finish_slot(s, "length");
@@ -1647,7 +1674,14 @@ void Dsv41HttpServer::run() {
             const std::string rm = body.value("model", cfg_.model_id);
             if (tb <= 0 && rm.size() >= 5 && rm.compare(rm.size() - 5, 5, "-fast") == 0) tb = 1536;
             params.think_budget_tokens = std::max(0, tb);
+            if (body.contains("loop_guard") && body["loop_guard"].is_boolean()) {
+                params.enable_loop_guard = body["loop_guard"].get<bool>();
+            }
         }
+        const Dsv41ToolLoopState tool_loop_state =
+            (params.enable_loop_guard && Dsv41LoopGuard::default_enabled() && body.contains("messages"))
+            ? Dsv41ToolLoopState::analyze_openai_messages(body["messages"])
+            : Dsv41ToolLoopState{};
 
         std::vector<std::string> stops;
         if (body.contains("stop")) {
@@ -1698,6 +1732,30 @@ void Dsv41HttpServer::run() {
             total_spec_accepted_.fetch_add(r.spec_accepted);
 
             auto parsed = parse_dsv41_completion(raw_out, in_thinking, call_prefix);
+            if (params.enable_loop_guard && Dsv41LoopGuard::default_enabled() &&
+                tool_loop_state.all_calls_blocked(parsed.tool_calls)) {
+                std::fprintf(stderr, "[nefon-serve] Dsv41LoopGuard blocked repeated read-only tool call (%s); pivoting once\n",
+                             parsed.tool_calls[0].name.c_str());
+                ojson retry_body = body;
+                if (retry_body.contains("messages") && retry_body["messages"].is_array()) {
+                    retry_body["messages"].push_back({
+                        {"role", "user"},
+                        {"content", "[System note] You already ran `" + parsed.tool_calls[0].name +
+                                    "` with identical arguments multiple times with no intervening edits. "
+                                    "Do NOT call it again; either take a different action or answer directly."}
+                    });
+                    bool r_in_think = in_thinking; int r_eff = effort;
+                    auto ep_retry = encode_openai_request(tok_, retry_body, r_in_think, r_eff);
+                    auto pv_retry = prepare_visuals(ep_retry);
+                    raw_out.clear();
+                    dsml_clean_stop.store(false, std::memory_order_release);
+                    Dsv41GenParams rp = params;
+                    rp.harness_prefix_tokens = ep_retry.system_prefix_tokens;
+                    r = execute_generation(pv_retry.expanded_ids, rp, std::move(pv_retry.override_pos), std::move(pv_retry.override_rows));
+                    r.loop_guard_triggered = true;
+                    parsed = parse_dsv41_completion(raw_out, in_thinking, call_prefix);
+                }
+            }
             json msg_obj = {{"role", "assistant"}};
             if (!parsed.tool_calls.empty()) {
                 msg_obj["content"] = parsed.content.empty() ? json(nullptr) : json(parsed.content);
@@ -1967,7 +2025,14 @@ void Dsv41HttpServer::run() {
             const std::string rm = ab.value("model", cfg_.model_id);
             if (tb <= 0 && rm.size() >= 5 && rm.compare(rm.size() - 5, 5, "-fast") == 0) tb = 1536;
             params.think_budget_tokens = std::max(0, tb);
+            if (ab.contains("loop_guard") && ab["loop_guard"].is_boolean()) {
+                params.enable_loop_guard = ab["loop_guard"].get<bool>();
+            }
         }
+        const Dsv41ToolLoopState tool_loop_state =
+            (params.enable_loop_guard && Dsv41LoopGuard::default_enabled() && ob.contains("messages"))
+            ? Dsv41ToolLoopState::analyze_openai_messages(ob["messages"])
+            : Dsv41ToolLoopState{};
         std::vector<std::string> stops;
         if (ab.contains("stop_sequences") && ab["stop_sequences"].is_array()) {
             for (const auto& s : ab["stop_sequences"]) if (s.is_string()) stops.push_back(s.get<std::string>());
@@ -2011,6 +2076,30 @@ void Dsv41HttpServer::run() {
             total_output_tokens_.fetch_add(r.gen_ids.size());
 
             auto parsed = parse_dsv41_completion(raw_out, in_thinking, call_prefix);
+            if (params.enable_loop_guard && Dsv41LoopGuard::default_enabled() &&
+                tool_loop_state.all_calls_blocked(parsed.tool_calls)) {
+                std::fprintf(stderr, "[nefon-serve] Dsv41LoopGuard (/v1/messages) blocked repeated read-only tool call (%s); pivoting once\n",
+                             parsed.tool_calls[0].name.c_str());
+                ojson retry_ob = ob;
+                if (retry_ob.contains("messages") && retry_ob["messages"].is_array()) {
+                    retry_ob["messages"].push_back({
+                        {"role", "user"},
+                        {"content", "[System note] You already ran `" + parsed.tool_calls[0].name +
+                                    "` with identical arguments multiple times with no intervening edits. "
+                                    "Do NOT call it again; either take a different action or answer directly."}
+                    });
+                    bool r_in_think = in_thinking; int r_eff = effort;
+                    auto ep_retry = encode_openai_request(tok_, retry_ob, r_in_think, r_eff);
+                    auto pv_retry = prepare_visuals(ep_retry);
+                    raw_out.clear();
+                    dsml_clean_stop.store(false, std::memory_order_release);
+                    Dsv41GenParams rp = params;
+                    rp.harness_prefix_tokens = ep_retry.system_prefix_tokens;
+                    r = execute_generation(pv_retry.expanded_ids, rp, std::move(pv_retry.override_pos), std::move(pv_retry.override_rows));
+                    r.loop_guard_triggered = true;
+                    parsed = parse_dsv41_completion(raw_out, in_thinking, call_prefix);
+                }
+            }
             json content = json::array();
             if (!parsed.reasoning.empty()) content.push_back({{"type", "thinking"}, {"thinking", parsed.reasoning}});
             if (!parsed.content.empty()) content.push_back({{"type", "text"}, {"text", parsed.content}});

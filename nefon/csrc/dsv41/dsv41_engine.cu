@@ -1,4 +1,5 @@
 #include "dsv41_engine.hpp"
+#include "dsv41_loop_guard.hpp"
 #include "kernel_contract.cuh"
 
 #include <algorithm>
@@ -2012,9 +2013,27 @@ Dsv41GenResult Dsv41Engine::generate(
     const bool use_think_budget = (params.think_budget_tokens > 0 && params.started_in_thinking && think_end_tok >= 0);
     bool think_closed = !params.started_in_thinking;
     int think_tok_count = 0;
+    Dsv41LoopGuard loop_guard;
+    const bool use_loop_guard = params.enable_loop_guard && Dsv41LoopGuard::default_enabled();
+    loop_guard.init(use_loop_guard, params.started_in_thinking, think_end_tok);
+    bool loop_force_stop = false;
     auto check_think_governor = [&](int32_t& tok) -> bool {
+        if (use_loop_guard) {
+            const auto act = loop_guard.observe(tok, tokenizer_.decode_token(tok));
+            if (act == Dsv41LoopGuard::Action::ForceCloseThink && think_end_tok >= 0 && !think_closed) {
+                tok = think_end_tok;
+                think_closed = true;
+                res.loop_guard_triggered = true;
+                return true;
+            }
+            if (act == Dsv41LoopGuard::Action::ForceStop) {
+                loop_force_stop = true;
+                res.loop_guard_triggered = true;
+                return false;
+            }
+        }
         if (!use_think_budget || think_closed) return false;
-        if (tok == think_end_tok) { think_closed = true; return false; }
+        if (tok == think_end_tok) { think_closed = true; loop_guard.mark_think_closed(); return false; }
         ++think_tok_count;
         if (think_tok_count >= params.think_budget_tokens) {
             const std::string p = tokenizer_.decode_token(tok);
@@ -2023,6 +2042,7 @@ Dsv41GenResult Dsv41Engine::generate(
             if (boundary) {
                 tok = think_end_tok;
                 think_closed = true;
+                loop_guard.mark_think_closed();
                 return true;
             }
         }
@@ -2171,7 +2191,7 @@ Dsv41GenResult Dsv41Engine::generate(
             observe_dsml_tok(nxt);
             res.gen_ids.push_back(nxt);
             if (!handle_stop_cb(nxt)) break;
-            if (is_stop(nxt)) { res.finish_reason = "stop"; break; }
+            if (is_stop(nxt) || loop_force_stop) { res.finish_reason = "stop"; break; }
             cur_tok = nxt;
             continue;
         }
@@ -2211,7 +2231,7 @@ Dsv41GenResult Dsv41Engine::generate(
             observe_dsml_tok(nxt);
             res.gen_ids.push_back(nxt);
             if (!handle_stop_cb(nxt)) break;
-            if (is_stop(nxt)) { res.finish_reason = "stop"; break; }
+            if (is_stop(nxt) || loop_force_stop) { res.finish_reason = "stop"; break; }
             suffix.push(cur_tok);
             suffix.last_hit = 0;
             cur_tok = nxt;
@@ -2369,7 +2389,7 @@ Dsv41GenResult Dsv41Engine::generate(
             observe_dsml_tok(tk);
             res.gen_ids.push_back(tk);
             if (!handle_stop_cb(tk)) { stopped = true; break; }
-            if (is_stop(tk)) { res.finish_reason = "stop"; stopped = true; break; }
+            if (is_stop(tk) || loop_force_stop) { res.finish_reason = "stop"; stopped = true; break; }
         }
         if (stopped) break;
         if (!forced_think_close && static_cast<int>(res.gen_ids.size()) < params.max_tokens) {
@@ -2379,7 +2399,7 @@ Dsv41GenResult Dsv41Engine::generate(
             observe_dsml_tok(next_tok);
             res.gen_ids.push_back(next_tok);
             if (!handle_stop_cb(next_tok)) break;
-            if (is_stop(next_tok)) { res.finish_reason = "stop"; break; }
+            if (is_stop(next_tok) || loop_force_stop) { res.finish_reason = "stop"; break; }
         }
         cur_tok = next_tok;
     }

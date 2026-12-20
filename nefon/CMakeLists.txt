@@ -440,6 +440,10 @@ if(BUILD_TESTING)
         add_test(NAME dsv41_engine COMMAND test_dsv41_engine)
         set_tests_properties(dsv41_engine PROPERTIES LABELS "gpu;model")
 
+        add_executable(test_dsv41_loop_guard tests/test_dsv41_loop_guard.cpp)
+        target_link_libraries(test_dsv41_loop_guard PRIVATE nefon_core)
+        add_test(NAME dsv41_loop_guard COMMAND test_dsv41_loop_guard)
+
         add_executable(dsv41_dump_h20 tools/dsv41_dump_h20.cu)
         target_link_libraries(dsv41_dump_h20 PRIVATE nefon_core)
     endif()
