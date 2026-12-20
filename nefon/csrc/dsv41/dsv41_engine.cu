@@ -2444,6 +2444,7 @@ void Dsv41Engine::prefill_for_batch_slot(
     out_cached = p_hit;
     int cur_done = p_hit;
     if (p_hit == 0) reset();
+    live_slot_kv_salt_[slot] = slot_mode_salt_[slot];
     if (use_pcache && harness_prefix_tokens >= 256 && harness_prefix_tokens < N_prompt &&
         harness_prefix_tokens <= min_ov_pos && cur_done < harness_prefix_tokens) {
         prefill_prompt(prompt_tokens.data() + cur_done, harness_prefix_tokens - cur_done, out_logits, opts_.enable_photon);

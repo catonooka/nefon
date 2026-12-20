@@ -5089,7 +5089,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
 
     flush_engram_prefetch();
     const bool force_host_moe = (M_tot > 32);
-    if (force_host_moe) ensure_ephemeral_tp4(false);
+    if (M_tot > 8) ensure_ephemeral_tp4(false);
 
     // 1. Append tokens to each slot's history & submit unified Engram batch across all M_tot tokens
     eg_row_ids_host_.resize(static_cast<size_t>(M_tot) * 2 * 24);

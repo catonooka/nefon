@@ -406,6 +406,10 @@ Dsv41VisionConfig Dsv41VisionConfig::load_from_model_dir(const std::string& mode
             if (mv >= 256 && mv <= 4096) vc.max_image_tokens = mv;
         }
         vc.min_pixels          = v.value("min_pixels", 295936);
+        if (const char* env_mp = std::getenv("NEFON_DSV41_VISION_MIN_PIXELS")) {
+            const int mp = std::atoi(env_mp);
+            if (mp >= 65536 && mp <= 2500000) vc.min_pixels = mp;
+        }
         if (v.contains("max_wh_ratio") && v["max_wh_ratio"].is_number()) {
             vc.max_wh_ratio = v["max_wh_ratio"].get<float>();
         }

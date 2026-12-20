@@ -1877,11 +1877,12 @@ void Dsv41HttpServer::run() {
         params.max_tokens = std::clamp(req_max, 1, cfg_.cap_max_tokens);
         static const bool adaptive_default = []() {
             const char* e = std::getenv("NEFON_DSV41_ADAPTIVE_SAMPLER");
-            return !(e && std::strcmp(e, "0") == 0);
+            return (e && std::strcmp(e, "1") == 0);
         }();
         const bool has_explicit_temp = (body.contains("temperature") && body["temperature"].is_number());
         params.temperature = has_explicit_temp ? body["temperature"].get<float>() : 0.0f;
-        params.adaptive_sampling = (!has_explicit_temp && adaptive_default);
+        params.adaptive_sampling = body.contains("adaptive_sampling") && body["adaptive_sampling"].is_boolean()
+            ? body["adaptive_sampling"].get<bool>() : (!has_explicit_temp && adaptive_default);
         params.top_p = (body.contains("top_p") && body["top_p"].is_number())
             ? body["top_p"].get<float>() : 0.95f;
         params.top_k = (body.contains("top_k") && body["top_k"].is_number_integer())
@@ -2234,11 +2235,12 @@ void Dsv41HttpServer::run() {
             1, cfg_.cap_max_tokens);
         static const bool adaptive_default_m = []() {
             const char* e = std::getenv("NEFON_DSV41_ADAPTIVE_SAMPLER");
-            return !(e && std::strcmp(e, "0") == 0);
+            return (e && std::strcmp(e, "1") == 0);
         }();
         const bool has_explicit_temp_m = (ab.contains("temperature") && ab["temperature"].is_number());
         params.temperature = has_explicit_temp_m ? ab["temperature"].get<float>() : 0.0f;
-        params.adaptive_sampling = (!has_explicit_temp_m && adaptive_default_m);
+        params.adaptive_sampling = ab.contains("adaptive_sampling") && ab["adaptive_sampling"].is_boolean()
+            ? ab["adaptive_sampling"].get<bool>() : (!has_explicit_temp_m && adaptive_default_m);
         params.top_p = (ab.contains("top_p") && ab["top_p"].is_number())
             ? ab["top_p"].get<float>() : 0.95f;
         params.top_k = (ab.contains("top_k") && ab["top_k"].is_number_integer())
