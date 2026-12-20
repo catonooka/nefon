@@ -1875,7 +1875,8 @@ bool Dsv41Engine::prefill_prompt(
 
 int32_t Dsv41Engine::sample_logits(
     const float* logits, int vocab_size,
-    float temperature, float top_p, int top_k, uint64_t& rng_state
+    float temperature, float top_p, int top_k, uint64_t& rng_state,
+    float min_p
 ) {
     if (temperature <= 1e-6f) {
         int best = 0;
@@ -1901,9 +1902,11 @@ int32_t Dsv41Engine::sample_logits(
         sum += probs[i];
     }
     for (double& p : probs) p /= sum;
+    const double p_cut = (min_p > 0.0f) ? (probs[0] * static_cast<double>(min_p)) : 0.0;
     double cum = 0.0;
     int keep = k;
     for (int i = 0; i < k; ++i) {
+        if (i > 0 && p_cut > 0.0 && probs[i] < p_cut) { keep = i; break; }
         cum += probs[i];
         if (cum >= top_p) { keep = i + 1; break; }
     }

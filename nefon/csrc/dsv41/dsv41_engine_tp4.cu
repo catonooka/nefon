@@ -2859,6 +2859,7 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
     int M_rows, int B,
     const int32_t* slot_off, const int32_t* slot_len,
     const float* slot_temp, const float* slot_top_p, const int* slot_top_k,
+    const float* slot_min_p,
     uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
     std::vector<int32_t>& out_toks
 ) {
@@ -2928,7 +2929,7 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
     merged.reserve(4 * kCap);
     std::vector<float> fallback_row;
 
-    auto sample_fallback_row = [&](int m, float temp, float top_p, int top_k, uint64_t& rng) -> int32_t {
+    auto sample_fallback_row = [&](int m, float temp, float top_p, int top_k, float min_p, uint64_t& rng) -> int32_t {
         fallback_row.resize(static_cast<size_t>(vocab));
         run_tp4_parallel([&](int r) {
             const int lv = Dsv41Weights::tp_vocab_size(r);
@@ -2939,12 +2940,13 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
                                           static_cast<size_t>(lv) * sizeof(float), cudaMemcpyDeviceToHost, s));
             HF_CUDA_CHECK(cudaStreamSynchronize(s));
         });
-        return sample_logits(fallback_row.data(), vocab, temp, top_p, top_k, rng);
+        return sample_logits(fallback_row.data(), vocab, temp, top_p, top_k, rng, min_p);
     };
 
     for (int b = 0; b < B; ++b) {
         const float temp = slot_temp[b];
         const float top_p = slot_top_p[b];
+        const float min_p = slot_min_p ? slot_min_p[b] : 0.0f;
         const int eff_k = std::clamp(slot_top_k[b] > 0 ? slot_top_k[b] : 40, 1, vocab);
         const int off = slot_off[b];
         const int len = slot_len[b];
@@ -2984,7 +2986,7 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
                     if (merged.empty()) overflow = true;
                 }
                 if (overflow) {
-                    chosen = sample_fallback_row(m, temp, top_p, slot_top_k[b], rng);
+                    chosen = sample_fallback_row(m, temp, top_p, slot_top_k[b], min_p, rng);
                 } else {
                     const int keep_k = std::min(eff_k, static_cast<int>(merged.size()));
                     std::partial_sort(merged.begin(), merged.begin() + keep_k, merged.end(),
@@ -2998,10 +3000,12 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
                         probs[i] = std::exp(static_cast<double>(merged[i].val - gmax) * inv_t);
                         sum += probs[i];
                     }
+                    for (int i = 0; i < keep_k; ++i) probs[i] /= sum;
+                    const double p_cut = (min_p > 0.0f) ? (probs[0] * static_cast<double>(min_p)) : 0.0;
                     double cum = 0.0;
                     int keep = keep_k;
                     for (int i = 0; i < keep_k; ++i) {
-                        probs[i] /= sum;
+                        if (i > 0 && p_cut > 0.0 && probs[i] < p_cut) { keep = i; break; }
                         cum += probs[i];
                         if (cum >= top_p) { keep = i + 1; break; }
                     }
@@ -4237,6 +4241,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     float slot_temp[kMaxBatchSlots] = {};
     float slot_top_p[kMaxBatchSlots] = {};
     int slot_top_k[kMaxBatchSlots] = {};
+    float slot_min_p[kMaxBatchSlots] = {};
     uint64_t* slot_rng[kMaxBatchSlots] = {};
     const int32_t* slot_drafts[kMaxBatchSlots] = {};
     int32_t packed_toks[32] = {};
@@ -4262,6 +4267,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         slot_temp[b] = inputs[b].temperature;
         slot_top_p[b] = inputs[b].top_p;
         slot_top_k[b] = inputs[b].top_k;
+        slot_min_p[b] = inputs[b].min_p;
         slot_rng[b] = inputs[b].rng;
         slot_drafts[b] = (K_b > 0) ? inputs[b].drafts.data() : nullptr;
 
@@ -4673,7 +4679,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     // 7. Mixed-temperature GPU top-K / argmax sampling across all M_tot rows (0 full-logit D2H!)
     std::vector<int32_t> sampled;
     compute_head_sample_ragged_tp4(
-        M_tot, B, slot_off, slot_len, slot_temp, slot_top_p, slot_top_k, slot_rng, slot_drafts, sampled);
+        M_tot, B, slot_off, slot_len, slot_temp, slot_top_p, slot_top_k, slot_min_p, slot_rng, slot_drafts, sampled);
 
     // 8. Per-slot lossless verification + determine keep_n[b] = 1 + accepted[b]
     int32_t keep_n[kDsv41RaggedMaxSlots] = {};

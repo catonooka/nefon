@@ -51,6 +51,8 @@ struct Dsv41GenParams {
     float temperature = 0.0f;
     float top_p = 0.95f;
     int top_k = 40;
+    float min_p = 0.0f;
+    bool adaptive_sampling = false; // true when client omitted temperature and NEFON_DSV41_ADAPTIVE_SAMPLER!=0
     bool use_dspark = true;
     int harness_prefix_tokens = 0; // if >= 256 and < N, pin an exact full-ring snapshot at this boundary
     std::vector<int32_t> stop_token_ids;
@@ -200,7 +202,8 @@ public:
         float temperature,
         float top_p,
         int top_k,
-        uint64_t& rng_state
+        uint64_t& rng_state,
+        float min_p = 0.0f
     );
 
     void dspark_seed(int p0, int n_rows, int tap_row_offset = 0);
@@ -234,6 +237,7 @@ public:
         float temperature = 0.0f;
         float top_p = 1.0f;
         int top_k = 0;
+        float min_p = 0.0f;
         uint64_t* rng = nullptr;
         std::vector<int32_t> drafts;
         std::vector<float> confs;
@@ -467,6 +471,7 @@ private:
         int M_rows, int B,
         const int32_t* slot_off, const int32_t* slot_len,
         const float* slot_temp, const float* slot_top_p, const int* slot_top_k,
+        const float* slot_min_p,
         uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
         std::vector<int32_t>& out_toks);
     void dspark_seed_ragged_tp4(const int32_t keep_n[kDsv41RaggedMaxSlots], int M, int B, const int* slots, const int* pos0_arr);

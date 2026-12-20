@@ -798,9 +798,9 @@ void Dsv41HttpServer::batch_loop() {
             if (job.loop_guard.enabled()) {
                 (void)job.loop_guard.observe(tk, tok_.decode_token(tk));
             }
-            if (job.use_think_budget && !job.think_closed) {
+            if (!job.think_closed) {
                 if (tk == think_end_tok) { job.think_closed = true; job.loop_guard.mark_think_closed(); }
-                else ++job.think_tok_count;
+                else if (job.use_think_budget) ++job.think_tok_count;
             }
             observe_job_dsml(job, tk);
             if (i + 1 < job.res.gen_ids.size()) job.suffix.push(tk);
@@ -814,6 +814,21 @@ void Dsv41HttpServer::batch_loop() {
         return 1;
     };
 
+    auto resolve_phase_sampling = [](const BatchJob& job, float& t, float& tp, int& tk, float& mp) {
+        t = job.params.temperature;
+        tp = job.params.top_p;
+        tk = job.params.top_k;
+        mp = job.params.min_p;
+        if (!job.params.adaptive_sampling) return;
+        if (job.dsml_tracker.in_calls) {
+            t = 0.08f; tp = 0.95f; tk = 20; mp = 0.08f;
+        } else if (job.params.started_in_thinking && !job.think_closed) {
+            t = 0.55f; tp = 0.95f; tk = 64; mp = 0.035f;
+        } else {
+            t = 0.35f; tp = 0.95f; tk = 50; mp = 0.05f;
+        }
+    };
+
     auto transition_to_decoding = [&](int s, const std::vector<float>& logits, bool used_photon) {
         auto& job = active[s];
         if (!job) return;
@@ -822,13 +837,16 @@ void Dsv41HttpServer::batch_loop() {
         job->res.prompt_tokens = static_cast<int>(job->prompt_ids.size());
         job->res.cached_prompt_tokens = job->pf_orig_hit;
         job->res.used_photon = used_photon;
+        job->think_closed = !job->params.started_in_thinking;
+        float t0 = 0.0f, tp0 = 0.95f, mp0 = 0.0f; int tk0 = 40;
+        resolve_phase_sampling(*job, t0, tp0, tk0, mp0);
         job->rng = 0x9E3779B97F4A7C15ULL;
-        if (job->params.temperature > 1e-6f) {
+        if (t0 > 1e-6f || job->params.adaptive_sampling) {
             job->rng ^= static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())
                       * 0xBF58476D1CE4E5B9ULL + static_cast<uint64_t>(job->prompt_ids.size()) + static_cast<uint64_t>(s) * 1315423911ULL;
         }
         const int32_t tok0 = Dsv41Engine::sample_logits(
-            logits.data(), vocab, job->params.temperature, job->params.top_p, job->params.top_k, job->rng);
+            logits.data(), vocab, t0, tp0, tk0, job->rng, mp0);
         job->res.gen_ids.push_back(tok0);
         if (job->params.on_token && !job->params.on_token(tok0)) {
             const bool clean = job->params.clean_stop && job->params.clean_stop->load(std::memory_order_acquire);
@@ -1272,9 +1290,7 @@ void Dsv41HttpServer::batch_loop() {
             auto& in = spec_in[b];
             in.slot = s;
             in.cur_tok = job->cur_tok;
-            in.temperature = job->params.temperature;
-            in.top_p = job->params.top_p;
-            in.top_k = job->params.top_k;
+            resolve_phase_sampling(*job, in.temperature, in.top_p, in.top_k, in.min_p);
             in.rng = &job->rng;
             in.drafts.clear();
             in.confs.clear();
@@ -1404,11 +1420,11 @@ void Dsv41HttpServer::batch_loop() {
                     job->think_closed = true;
                     job->pending_force_think_close = false;
                 }
-                if (job->use_think_budget && !job->think_closed) {
+                if (!job->think_closed) {
                     if (nxt == think_end_tok) {
                         job->think_closed = true;
                         job->loop_guard.mark_think_closed();
-                    } else {
+                    } else if (job->use_think_budget) {
                         ++job->think_tok_count;
                         if (ei + 1 == n_em && job->think_tok_count >= job->params.think_budget_tokens) {
                             const std::string pc = tok_.decode_token(nxt);
@@ -1654,12 +1670,19 @@ void Dsv41HttpServer::run() {
             : ((body.contains("max_tokens") && body["max_tokens"].is_number_integer())
                 ? body["max_tokens"].get<int>() : cfg_.default_max_tokens);
         params.max_tokens = std::clamp(req_max, 1, cfg_.cap_max_tokens);
-        params.temperature = (body.contains("temperature") && body["temperature"].is_number())
-            ? body["temperature"].get<float>() : 0.0f;
+        static const bool adaptive_default = []() {
+            const char* e = std::getenv("NEFON_DSV41_ADAPTIVE_SAMPLER");
+            return !(e && std::strcmp(e, "0") == 0);
+        }();
+        const bool has_explicit_temp = (body.contains("temperature") && body["temperature"].is_number());
+        params.temperature = has_explicit_temp ? body["temperature"].get<float>() : 0.0f;
+        params.adaptive_sampling = (!has_explicit_temp && adaptive_default);
         params.top_p = (body.contains("top_p") && body["top_p"].is_number())
             ? body["top_p"].get<float>() : 0.95f;
         params.top_k = (body.contains("top_k") && body["top_k"].is_number_integer())
             ? body["top_k"].get<int>() : 40;
+        params.min_p = (body.contains("min_p") && body["min_p"].is_number())
+            ? std::clamp(body["min_p"].get<float>(), 0.0f, 1.0f) : 0.0f;
         params.use_dspark = engine_.options().enable_dspark;
         params.harness_prefix_tokens = ep.system_prefix_tokens;
         params.started_in_thinking = in_thinking;
@@ -2003,12 +2026,19 @@ void Dsv41HttpServer::run() {
         params.max_tokens = std::clamp(
             (ab.contains("max_tokens") && ab["max_tokens"].is_number_integer()) ? ab["max_tokens"].get<int>() : cfg_.default_max_tokens,
             1, cfg_.cap_max_tokens);
-        params.temperature = (ab.contains("temperature") && ab["temperature"].is_number())
-            ? ab["temperature"].get<float>() : 0.0f;
+        static const bool adaptive_default_m = []() {
+            const char* e = std::getenv("NEFON_DSV41_ADAPTIVE_SAMPLER");
+            return !(e && std::strcmp(e, "0") == 0);
+        }();
+        const bool has_explicit_temp_m = (ab.contains("temperature") && ab["temperature"].is_number());
+        params.temperature = has_explicit_temp_m ? ab["temperature"].get<float>() : 0.0f;
+        params.adaptive_sampling = (!has_explicit_temp_m && adaptive_default_m);
         params.top_p = (ab.contains("top_p") && ab["top_p"].is_number())
             ? ab["top_p"].get<float>() : 0.95f;
         params.top_k = (ab.contains("top_k") && ab["top_k"].is_number_integer())
             ? ab["top_k"].get<int>() : 40;
+        params.min_p = (ab.contains("min_p") && ab["min_p"].is_number())
+            ? std::clamp(ab["min_p"].get<float>(), 0.0f, 1.0f) : 0.0f;
         params.use_dspark = engine_.options().enable_dspark;
         params.harness_prefix_tokens = ep.system_prefix_tokens;
         params.started_in_thinking = in_thinking;
