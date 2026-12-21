@@ -171,7 +171,7 @@ void apply_v4_effort_and_creative_policy(
     }();
     if (!no_min_think && !has_tools && !has_images && params.started_in_thinking && params.reasoning_effort >= 90) {
         if (is_creative || utxt.size() >= 85) {
-            const int target = (params.reasoning_effort >= 100) ? 320 : 180;
+            const int target = (params.reasoning_effort >= 100) ? 340 : 180;
             params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
         }
     }
@@ -949,7 +949,7 @@ void Dsv41HttpServer::batch_loop() {
         int32_t tok0 = 0;
         if (!job->think_closed && job->params.min_think_tokens > 0 && think_end_tok >= 0 && think_end_tok < vocab) {
             std::vector<float> adj = logits;
-            adj[think_end_tok] -= 5.5f;
+            adj[think_end_tok] -= 16.0f;
             tok0 = Dsv41Engine::sample_logits(adj.data(), vocab, t0, tp0, tk0, job->rng, mp0);
         } else {
             tok0 = Dsv41Engine::sample_logits(logits.data(), vocab, t0, tp0, tk0, job->rng, mp0);
@@ -1415,7 +1415,7 @@ void Dsv41HttpServer::batch_loop() {
                 think_end_tok >= 0) {
                 const float frac = static_cast<float>(job->think_tok_count) / static_cast<float>(job->params.min_think_tokens);
                 in.suppress_tok = think_end_tok;
-                in.suppress_bias = -5.5f * (1.0f - 0.55f * frac);
+                in.suppress_bias = (frac < 0.75f) ? -16.0f : (-16.0f * (1.0f - (frac - 0.75f) / 0.25f) - 2.0f);
             }
             in.rng = &job->rng;
             in.drafts.clear();

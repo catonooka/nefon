@@ -2886,8 +2886,14 @@ __global__ void k_tp4_apply_row_logit_bias(
     if (m >= M_rows) return;
     const int32_t tk = row_tok[m];
     const float b = row_bias[m];
-    if (tk >= vo && tk < vo + lv && b != 0.0f) {
-        logits_local[static_cast<size_t>(m) * lv + (tk - vo)] += b;
+    if (tk >= 0 && b != 0.0f) {
+        if (tk >= vo && tk < vo + lv) {
+            logits_local[static_cast<size_t>(m) * lv + (tk - vo)] += b;
+        }
+        // Co-suppress EOS (id=1) while holding </think> open (b < 0) to prevent premature ThinkLeakGuard bypass.
+        if (b < 0.0f && 1 >= vo && 1 < vo + lv && tk != 1) {
+            logits_local[static_cast<size_t>(m) * lv + (1 - vo)] += b;
+        }
     }
 }
 
