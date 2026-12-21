@@ -76,6 +76,75 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 
 // Down-projection: mid[m, j] = act(dot(x[m, :], A[j, :])) * (combined_scale * alpha_m)
 // Grid: (r, M), Block: 256 (8 warps)
+// Domain router gate: g[m, 0..K-1] = softmax((dot(x[m], W[k]) + b[k]) / tau)
+// Grid: (1, M), Block: 256 (8 warps)
+__global__ void k_dsv41_sidecar_moe_gate(
+    const half*  __restrict__ x,         // [M, H]
+    const half*  __restrict__ W,         // [K, H]
+    const float* __restrict__ b,         // [K] nullable
+    float* __restrict__ g_out,           // [M, K]
+    int M, int H, int K, float inv_tau
+) {
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const half* xrow = x + static_cast<size_t>(m) * H;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    __shared__ float smem[8];
+    __shared__ float s_logits[Dsv41SidecarSlot::kMaxMoeK];
+
+    for (int k = 0; k < K; ++k) {
+        const half* wrow = W + static_cast<size_t>(k) * H;
+        float acc = 0.0f;
+        if ((H & 7) == 0) {
+            const int vec_n = H >> 3;
+            const uint4* xv = reinterpret_cast<const uint4*>(xrow);
+            const uint4* wv = reinterpret_cast<const uint4*>(wrow);
+            for (int i = threadIdx.x; i < vec_n; i += blockDim.x) {
+                const uint4 x8 = __ldg(xv + i);
+                const uint4 w8 = __ldg(wv + i);
+                const half2* xh = reinterpret_cast<const half2*>(&x8);
+                const half2* wh = reinterpret_cast<const half2*>(&w8);
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    float2 xf = __half22float2(xh[u]);
+                    float2 wf = __half22float2(wh[u]);
+                    acc += xf.x * wf.x + xf.y * wf.y;
+                }
+            }
+        } else {
+            for (int i = threadIdx.x; i < H; i += blockDim.x) {
+                acc += __half2float(xrow[i]) * __half2float(wrow[i]);
+            }
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) smem[warp] = acc;
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? smem[lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0) {
+                s_logits[k] = (v + (b ? b[k] : 0.0f)) * inv_tau;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float mx = s_logits[0];
+        for (int k = 1; k < K; ++k) mx = fmaxf(mx, s_logits[k]);
+        float denom = 0.0f;
+        float ex[Dsv41SidecarSlot::kMaxMoeK];
+        for (int k = 0; k < K; ++k) {
+            ex[k] = expf(s_logits[k] - mx);
+            denom += ex[k];
+        }
+        float inv_d = 1.0f / fmaxf(denom, 1e-12f);
+        for (int k = 0; k < K; ++k) {
+            g_out[static_cast<size_t>(m) * K + k] = ex[k] * inv_d;
+        }
+    }
+}
+
 __global__ void k_dsv41_sidecar_lora_down(
     const half* __restrict__ x,          // [M, H]
     const half* __restrict__ A,          // [r, H]
@@ -84,7 +153,10 @@ __global__ void k_dsv41_sidecar_lora_down(
     float combined_scale,
     float scalar_alpha,
     const float* __restrict__ row_alphas,
-    bool use_silu
+    bool use_silu,
+    const float* __restrict__ moe_gates, // [M, moe_K] optional
+    int moe_K,
+    int moe_r_per_head
 ) {
     const int j = blockIdx.x;
     const int m = blockIdx.y;
@@ -133,7 +205,12 @@ __global__ void k_dsv41_sidecar_lora_down(
             if (use_silu) {
                 v = v / (1.0f + expf(-v));
             }
-            mid[static_cast<size_t>(m) * r + j] = v * combined_scale * a;
+            float gmul = 1.0f;
+            if (moe_gates && moe_K > 0 && moe_r_per_head > 0) {
+                const int hk = j / moe_r_per_head;
+                gmul = moe_gates[static_cast<size_t>(m) * moe_K + hk];
+            }
+            mid[static_cast<size_t>(m) * r + j] = v * combined_scale * a * gmul;
         }
     }
 }
@@ -240,16 +317,24 @@ void Dsv41SidecarSlot::release() {
                 if (ld.mlp_B)        cudaFree(ld.mlp_B);
                 if (ld.gate_bias)    cudaFree(ld.gate_bias);
                 if (ld.gate_bias_vl) cudaFree(ld.gate_bias_vl);
+                if (ld.moe_W)        cudaFree(ld.moe_W);
+                if (ld.moe_b)        cudaFree(ld.moe_b);
+                if (ld.moe_A)        cudaFree(ld.moe_A);
+                if (ld.moe_B)        cudaFree(ld.moe_B);
                 if (ld.unbound_U)    cudaFree(ld.unbound_U);
             }
         }
         if (r < static_cast<int>(d_mid_scratch.size()) && d_mid_scratch[r]) {
             cudaFree(d_mid_scratch[r]);
         }
+        if (r < static_cast<int>(d_gate_scratch.size()) && d_gate_scratch[r]) {
+            cudaFree(d_gate_scratch[r]);
+        }
     }
     cudaSetDevice(prev_dev);
     layers.clear();
     d_mid_scratch.clear();
+    d_gate_scratch.clear();
     gpus.clear();
     path.clear();
     loaded = false;
@@ -285,6 +370,7 @@ void Dsv41SidecarSlot::load(
     scratch_max_m = max_m;
     layers.assign(num_ranks, std::vector<Dsv41SidecarLayerDev>(n_layers));
     d_mid_scratch.assign(num_ranks, nullptr);
+    d_gate_scratch.assign(num_ranks, nullptr);
 
     int prev_dev = 0;
     cudaGetDevice(&prev_dev);
@@ -347,6 +433,51 @@ void Dsv41SidecarSlot::load(
                     SC_CUDA_CHECK(cudaMemcpy(ld.mlp_B, hB.data(), hB.size() * sizeof(half), cudaMemcpyHostToDevice));
                     ld.mlp_r = rk;
                     ld.mlp_scale = sc;
+                }
+                layer_has_ffn = true;
+                any_lora = true;
+            }
+
+            // 2b. Domain-Gated Multi-Head SiLU LoRA-MoE (K <= 4, K*r <= kMaxRank)
+            if (st.has_tensor(pfx + "moe_router.W") && st.has_tensor(pfx + "moe_lora.A") && st.has_tensor(pfx + "moe_lora.B")) {
+                const auto& iw = st.get_info(pfx + "moe_router.W");
+                const auto& ia = st.get_info(pfx + "moe_lora.A");
+                const auto& ib = st.get_info(pfx + "moe_lora.B");
+                const int K = (iw.shape.size() == 2) ? static_cast<int>(iw.shape[0]) : 0;
+                const int Rtot = (ia.shape.size() == 2) ? static_cast<int>(ia.shape[0]) : 0;
+                if (iw.shape.size() != 2 || ia.shape.size() != 2 || ib.shape.size() != 2 ||
+                    iw.shape[1] != H || ia.shape[1] != H || ib.shape[0] != H || ib.shape[1] != Rtot ||
+                    K <= 0 || K > kMaxMoeK || Rtot <= 0 || Rtot > kMaxRank || (Rtot % K) != 0) {
+                    throw std::runtime_error("Dsv41Sidecar: invalid shape for " + pfx + "moe_lora");
+                }
+                const int r_head = Rtot / K;
+                const float tau = read_scalar_f32(st, pfx + "moe_router.tau", 1.0f);
+                const float sc_m = read_scalar_f32(st, pfx + "moe_lora.scale", 1.0f);
+                auto hW = read_tensor_f16(st, pfx + "moe_router.W");
+                auto hA = read_tensor_f16(st, pfx + "moe_lora.A");
+                auto hB = read_tensor_f16(st, pfx + "moe_lora.B");
+                std::vector<float> hb;
+                if (st.has_tensor(pfx + "moe_router.b")) {
+                    hb = read_tensor_f32(st, pfx + "moe_router.b");
+                    if (static_cast<int>(hb.size()) != K) throw std::runtime_error("Dsv41Sidecar: invalid moe_router.b");
+                }
+                for (int r = 0; r < num_ranks; ++r) {
+                    SC_CUDA_CHECK(cudaSetDevice(gpus[r]));
+                    auto& ld = layers[r][li];
+                    SC_CUDA_CHECK(cudaMalloc(&ld.moe_W, hW.size() * sizeof(half)));
+                    SC_CUDA_CHECK(cudaMalloc(&ld.moe_A, hA.size() * sizeof(half)));
+                    SC_CUDA_CHECK(cudaMalloc(&ld.moe_B, hB.size() * sizeof(half)));
+                    SC_CUDA_CHECK(cudaMemcpy(ld.moe_W, hW.data(), hW.size() * sizeof(half), cudaMemcpyHostToDevice));
+                    SC_CUDA_CHECK(cudaMemcpy(ld.moe_A, hA.data(), hA.size() * sizeof(half), cudaMemcpyHostToDevice));
+                    SC_CUDA_CHECK(cudaMemcpy(ld.moe_B, hB.data(), hB.size() * sizeof(half), cudaMemcpyHostToDevice));
+                    if (!hb.empty()) {
+                        SC_CUDA_CHECK(cudaMalloc(&ld.moe_b, hb.size() * sizeof(float)));
+                        SC_CUDA_CHECK(cudaMemcpy(ld.moe_b, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice));
+                    }
+                    ld.moe_K = K;
+                    ld.moe_r_per_head = r_head;
+                    ld.moe_tau = (tau > 1e-4f) ? tau : 1.0f;
+                    ld.moe_scale = sc_m;
                 }
                 layer_has_ffn = true;
                 any_lora = true;
@@ -433,9 +564,39 @@ void launch_dsv41_sidecar_lora_add(
 ) {
     if (M <= 0 || r <= 0 || (!d_row_alphas && scalar_alpha <= 0.0f)) return;
     k_dsv41_sidecar_lora_down<<<dim3(r, M), 256, 0, stream>>>(
-        d_x_f16, d_A_f16, d_mid_f32, M, H, r, combined_scale, scalar_alpha, d_row_alphas, use_silu);
+        d_x_f16, d_A_f16, d_mid_f32, M, H, r, combined_scale, scalar_alpha, d_row_alphas, use_silu,
+        nullptr, 0, 0);
     k_dsv41_sidecar_lora_up<<<dim3((H + 255) / 256, M), 256, 0, stream>>>(
         d_mid_f32, d_B_f16, d_y_f32, M, H, r, scalar_alpha, d_row_alphas);
+    SC_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_dsv41_sidecar_moe_lora_add(
+    const half*  d_x_f16,
+    const half*  d_W_route_f16,
+    const float* d_b_route_f32,
+    const half*  d_A_f16,
+    const half*  d_B_f16,
+    float*       d_gate_f32,
+    float*       d_mid_f32,
+    float*       d_y_f32,
+    int M, int H, int K, int r_per_head,
+    float tau,
+    float combined_scale,
+    float scalar_alpha,
+    const float* d_row_alphas,
+    cudaStream_t stream
+) {
+    const int Rtot = K * r_per_head;
+    if (M <= 0 || H <= 0 || K <= 0 || K > Dsv41SidecarSlot::kMaxMoeK || Rtot <= 0 || Rtot > Dsv41SidecarSlot::kMaxRank) return;
+    if (d_row_alphas == nullptr && scalar_alpha <= 0.0f) return;
+    k_dsv41_sidecar_moe_gate<<<dim3(1, M), 256, 0, stream>>>(
+        d_x_f16, d_W_route_f16, d_b_route_f32, d_gate_f32, M, H, K, 1.0f / fmaxf(tau, 1e-4f));
+    k_dsv41_sidecar_lora_down<<<dim3(Rtot, M), 256, 0, stream>>>(
+        d_x_f16, d_A_f16, d_mid_f32, M, H, Rtot, combined_scale, scalar_alpha, d_row_alphas, true,
+        d_gate_f32, K, r_per_head);
+    k_dsv41_sidecar_lora_up<<<dim3((H + 255) / 256, M), 256, 0, stream>>>(
+        d_mid_f32, d_B_f16, d_y_f32, M, H, Rtot, scalar_alpha, d_row_alphas);
     SC_CUDA_CHECK(cudaPeekAtLastError());
 }
 

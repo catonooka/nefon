@@ -48,12 +48,28 @@ struct Dsv41SidecarLayerDev {
     float* gate_bias = nullptr;      // [E] F32
     float* gate_bias_vl = nullptr;   // [E] F32
 
+    // Domain-Gated Multi-Head SiLU LoRA-MoE:
+    //   g = softmax((x @ moe_W^T + moe_b) / moe_tau)   [M, K], K <= 4
+    //   y += (tp_inv * moe_scale * alpha) * sum_{k<K} g[m,k] * (silu(x @ A_k^T) @ B_k^T)
+    // Packed contiguously as moe_A [K*r, H], moe_B [H, K*r] so all K heads run in 1 fused kernel pair!
+    half*  moe_W = nullptr;          // [K, H] F16 router weights
+    float* moe_b = nullptr;          // [K] F32 router bias (optional, zeros if null)
+    half*  moe_A = nullptr;          // [K*r, H] F16
+    half*  moe_B = nullptr;          // [H, K*r] F16
+    int    moe_K = 0;
+    int    moe_r_per_head = 0;
+    float  moe_tau = 1.0f;
+    float  moe_scale = 1.0f;
+
     // Optional Unbound Activation Subspace Orthogonalization basis U [k, H] F32
     float* unbound_U = nullptr;      // [k, H] F32
     int    unbound_k = 0;
     float  unbound_scale = 1.0f;
 
-    bool has_ffn_adapter() const { return (ffn_A && ffn_B && ffn_r > 0) || (mlp_A && mlp_B && mlp_r > 0); }
+    bool has_ffn_adapter() const {
+        return (ffn_A && ffn_B && ffn_r > 0) || (mlp_A && mlp_B && mlp_r > 0) ||
+               (moe_W && moe_A && moe_B && moe_K > 0 && moe_r_per_head > 0);
+    }
     bool has_unbound_proj() const { return (unbound_U && unbound_k > 0); }
 };
 
@@ -61,6 +77,7 @@ struct Dsv41SidecarSlot {
     static constexpr int kMaxLayers = 64;
     static constexpr int kMaxRank   = 128;
     static constexpr int kMaxProjK  = 8;
+    static constexpr int kMaxMoeK   = 4;
 
     bool loaded = false;
     std::string path;
@@ -75,7 +92,8 @@ struct Dsv41SidecarSlot {
     int num_ranks = 0;
     std::vector<int> gpus;
     std::vector<std::vector<Dsv41SidecarLayerDev>> layers; // [rank][layer]
-    std::vector<float*> d_mid_scratch; // [rank], [max_M * kMaxRank] F32
+    std::vector<float*> d_mid_scratch;  // [rank], [max_M * kMaxRank] F32
+    std::vector<float*> d_gate_scratch; // [rank], [max_M * kMaxMoeK] F32
     int scratch_max_m = 0;
 
     Dsv41SidecarSlot() = default;
@@ -96,6 +114,10 @@ struct Dsv41SidecarSlot {
         if (!loaded || rank < 0 || rank >= num_ranks) return nullptr;
         return d_mid_scratch[rank];
     }
+    float* gate_scratch(int rank) const {
+        if (!loaded || rank < 0 || rank >= num_ranks || rank >= static_cast<int>(d_gate_scratch.size())) return nullptr;
+        return d_gate_scratch[rank];
+    }
 };
 
 // Apply linear or SiLU FFN LoRA:
@@ -112,6 +134,26 @@ void launch_dsv41_sidecar_lora_add(
     float scalar_alpha,           // used when d_row_alphas == nullptr
     const float* d_row_alphas,    // [M] optional per-row gate (0.0 => skip)
     bool use_silu,
+    cudaStream_t stream
+);
+
+// Apply Domain-Gated Multi-Head SiLU LoRA-MoE:
+//   g[m, 0..K-1] = softmax((x[m] @ W_route^T + b_route) / tau)
+//   y_f32[m, :] += (tp_scale * moe_scale * alpha_m) * sum_{k<K} g[m,k] * (silu(x[m] @ A_k^T) @ B_k^T)
+void launch_dsv41_sidecar_moe_lora_add(
+    const half*  d_x_f16,         // [M, H] F16
+    const half*  d_W_route_f16,   // [K, H] F16
+    const float* d_b_route_f32,   // [K] F32 (nullable)
+    const half*  d_A_f16,         // [K*r, H] F16
+    const half*  d_B_f16,         // [H, K*r] F16
+    float*       d_gate_f32,      // [M, K] F32 scratch
+    float*       d_mid_f32,       // [M, K*r] F32 scratch
+    float*       d_y_f32,         // [M, H] F32 in-place accumulate
+    int M, int H, int K, int r_per_head,
+    float tau,
+    float combined_scale,
+    float scalar_alpha,
+    const float* d_row_alphas,
     cudaStream_t stream
 );
 
