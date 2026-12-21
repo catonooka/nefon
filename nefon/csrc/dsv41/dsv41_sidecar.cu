@@ -540,6 +540,7 @@ void Dsv41SidecarSlot::load(
             for (int r = 0; r < num_ranks; ++r) {
                 SC_CUDA_CHECK(cudaSetDevice(gpus[r]));
                 SC_CUDA_CHECK(cudaMalloc(&d_mid_scratch[r], static_cast<size_t>(max_m) * kMaxRank * sizeof(float)));
+                SC_CUDA_CHECK(cudaMalloc(&d_gate_scratch[r], static_cast<size_t>(max_m) * kMaxMoeK * sizeof(float)));
             }
         }
     } catch (...) {
@@ -633,6 +634,13 @@ void apply_dsv41_sidecar_ffn(
                 d_x_f16, cl->mlp_A, cl->mlp_B, core.mid_scratch(rank), d_y_f32,
                 M, H, cl->mlp_r, tp_inv * cl->mlp_scale, 1.0f, nullptr, true, stream);
         }
+        if (cl->moe_W && cl->moe_A && cl->moe_B && cl->moe_K > 0 && cl->moe_r_per_head > 0) {
+            launch_dsv41_sidecar_moe_lora_add(
+                d_x_f16, cl->moe_W, cl->moe_b, cl->moe_A, cl->moe_B,
+                core.gate_scratch(rank), core.mid_scratch(rank), d_y_f32,
+                M, H, cl->moe_K, cl->moe_r_per_head, cl->moe_tau,
+                tp_inv * cl->moe_scale, 1.0f, nullptr, stream);
+        }
     }
     if ((d_row_alphas != nullptr || unbound_scalar_alpha > 0.0f)) {
         if (const auto* ul = unbound.layer_dev(rank, li)) {
@@ -645,6 +653,13 @@ void apply_dsv41_sidecar_ffn(
                 launch_dsv41_sidecar_lora_add(
                     d_x_f16, ul->mlp_A, ul->mlp_B, unbound.mid_scratch(rank), d_y_f32,
                     M, H, ul->mlp_r, tp_inv * ul->mlp_scale, unbound_scalar_alpha, d_row_alphas, true, stream);
+            }
+            if (ul->moe_W && ul->moe_A && ul->moe_B && ul->moe_K > 0 && ul->moe_r_per_head > 0) {
+                launch_dsv41_sidecar_moe_lora_add(
+                    d_x_f16, ul->moe_W, ul->moe_b, ul->moe_A, ul->moe_B,
+                    unbound.gate_scratch(rank), unbound.mid_scratch(rank), d_y_f32,
+                    M, H, ul->moe_K, ul->moe_r_per_head, ul->moe_tau,
+                    tp_inv * ul->moe_scale, unbound_scalar_alpha, d_row_alphas, stream);
             }
         }
     }
