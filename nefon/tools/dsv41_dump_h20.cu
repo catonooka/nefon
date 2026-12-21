@@ -29,16 +29,7 @@ static int probe_image_num_tokens(
     auto it = cache.find(src);
     if (it != cache.end()) return it->second;
 
-    std::string err_tail;
-    const std::string probe = hf::detail::run_capture_timed(
-        {"ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", src},
-        30000, &err_tail);
-    int ow = 0, oh = 0;
-    if (std::sscanf(probe.c_str(), "%dx%d", &ow, &oh) != 2 || ow <= 0 || oh <= 0) {
-        throw std::runtime_error("ffprobe failed for " + src + ": " + probe + " " + err_tail);
-    }
-    const Dsv41ImagePlan pl = Dsv41VisionEncoder::plan_resize(ow, oh, vcfg);
+    const Dsv41ImagePlan pl = Dsv41VisionEncoder::plan_image_file(src, vcfg, 30000, nullptr);
     const int ntok = pl.num_tokens();
     cache[src] = ntok;
     return ntok;
@@ -292,7 +283,12 @@ static int run_dump_h20(const std::string& model_dir, const std::string& in_tok_
     if (need_vision) {
         vision = std::make_unique<Dsv41VisionEncoder>();
         vision->load(model_dir);
-        std::printf("[DUMP_H20] Loaded Dsv41VisionEncoder (mmap-only, 0 permanent VRAM)\n");
+        if (const char* vov = std::getenv("NEFON_DSV41_VISION_OVERLAY"); vov && vov[0] != '\0') {
+            vision->set_overlay(vov);
+            std::printf("[DUMP_H20] Loaded Dsv41VisionEncoder + vision_overlay=%s\n", vov);
+        } else {
+            std::printf("[DUMP_H20] Loaded Dsv41VisionEncoder (mmap-only, 0 permanent VRAM)\n");
+        }
     }
 
     const int H = engine.weights().config().hidden_size;

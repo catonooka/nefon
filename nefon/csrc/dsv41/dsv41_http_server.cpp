@@ -1819,10 +1819,13 @@ void Dsv41HttpServer::run() {
                     if (vpath.empty()) vision_->clear_overlay();
                     else vision_->set_overlay(vpath);
                 }
-                std::lock_guard<std::mutex> lk(vision_cache_mtx_);
-                vision_lru_.clear();
-                vision_index_.clear();
-                vision_cache_bytes_ = 0;
+                {
+                    std::lock_guard<std::mutex> lk(vision_cache_mtx_);
+                    vision_lru_.clear();
+                    vision_index_.clear();
+                    vision_cache_bytes_ = 0;
+                }
+                engine_.clear_prefix_cache();
             }
         } catch (const std::exception& ex) {
             release_exclusive();

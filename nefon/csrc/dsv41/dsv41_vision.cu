@@ -560,33 +560,12 @@ Dsv41ImagePlan Dsv41VisionEncoder::plan_resize(int orig_w, int orig_h, const Dsv
     return pl;
 }
 
-Dsv41EncodedImage Dsv41VisionEncoder::encode_image(
-    const std::string& source,
-    const VisualSourcePolicy& policy,
-    const std::vector<int>& candidate_gpus,
-    int timeout_ms
-) const {
-    if (!loaded_) throw std::runtime_error("Dsv41VisionEncoder: not loaded");
-    const std::string kind = hf::detail::classify_source(source, policy);
-    TempFileGuard tmp;
-    std::string input_path = source;
-    if (kind == "data") {
-        const size_t comma = source.find(',');
-        if (comma == std::string::npos) throw VisualSourceError("malformed data URI", "missing comma");
-        const std::string hdr = source.substr(0, comma);
-        if (hdr.find(";base64") == std::string::npos) throw VisualSourceError("data URI must be base64", hdr);
-        const std::string raw = b64_decode(source.substr(comma + 1));
-        if (raw.empty()) throw VisualSourceError("empty data URI payload", "0 bytes");
-        const std::string fmt = hf::detail::sniff_media_format(raw);
-        if (fmt.empty()) throw VisualSourceError("unrecognised image format", "sniff failed");
-        static std::atomic<uint64_t> seq{0};
-        tmp.path = "/tmp/nefon_dsv41_img_" + std::to_string(getpid()) + "_" + std::to_string(++seq) + "." + fmt;
-        std::ofstream ofs(tmp.path, std::ios::binary);
-        ofs.write(raw.data(), static_cast<std::streamsize>(raw.size()));
-        ofs.close();
-        input_path = tmp.path;
-    }
-
+Dsv41ImagePlan Dsv41VisionEncoder::plan_image_file(
+    const std::string& input_path,
+    const Dsv41VisionConfig& cfg,
+    int timeout_ms,
+    std::string* out_scale_flags
+) {
     std::string err_tail;
     const std::string probe = hf::detail::run_capture_timed(
         {"ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -601,7 +580,7 @@ Dsv41EncodedImage Dsv41VisionEncoder::encode_image(
     // Smooth 3D/photo renders keep native crisp pixels (no artificial upscale blur), while
     // dense small-font text screenshots (terminals, stacktraces, tables, code) with high 1px stroke
     // density get sharp Lanczos Super-Res (min_pixels=900k) so tiny digits/IPs/PIDs stay legible.
-    Dsv41VisionConfig eff_cfg = cfg_;
+    Dsv41VisionConfig eff_cfg = cfg;
     std::string scale_flags = "bicubic";
     static const bool enable_smart_ocr = []() {
         const char* no = std::getenv("NEFON_DSV41_NO_SMART_OCR_RESIZE");
@@ -640,8 +619,40 @@ Dsv41EncodedImage Dsv41VisionEncoder::encode_image(
             }
         }
     }
+    if (out_scale_flags) *out_scale_flags = scale_flags;
+    return plan_resize(ow, oh, eff_cfg);
+}
 
-    const Dsv41ImagePlan pl = plan_resize(ow, oh, eff_cfg);
+Dsv41EncodedImage Dsv41VisionEncoder::encode_image(
+    const std::string& source,
+    const VisualSourcePolicy& policy,
+    const std::vector<int>& candidate_gpus,
+    int timeout_ms
+) const {
+    if (!loaded_) throw std::runtime_error("Dsv41VisionEncoder: not loaded");
+    const std::string kind = hf::detail::classify_source(source, policy);
+    TempFileGuard tmp;
+    std::string input_path = source;
+    if (kind == "data") {
+        const size_t comma = source.find(',');
+        if (comma == std::string::npos) throw VisualSourceError("malformed data URI", "missing comma");
+        const std::string hdr = source.substr(0, comma);
+        if (hdr.find(";base64") == std::string::npos) throw VisualSourceError("data URI must be base64", hdr);
+        const std::string raw = b64_decode(source.substr(comma + 1));
+        if (raw.empty()) throw VisualSourceError("empty data URI payload", "0 bytes");
+        const std::string fmt = hf::detail::sniff_media_format(raw);
+        if (fmt.empty()) throw VisualSourceError("unrecognised image format", "sniff failed");
+        static std::atomic<uint64_t> seq{0};
+        tmp.path = "/tmp/nefon_dsv41_img_" + std::to_string(getpid()) + "_" + std::to_string(++seq) + "." + fmt;
+        std::ofstream ofs(tmp.path, std::ios::binary);
+        ofs.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+        ofs.close();
+        input_path = tmp.path;
+    }
+
+    std::string err_tail;
+    std::string scale_flags = "bicubic";
+    const Dsv41ImagePlan pl = plan_image_file(input_path, cfg_, timeout_ms, &scale_flags);
     const std::string vf = "scale=" + std::to_string(pl.resize_w) + ":" + std::to_string(pl.resize_h) +
                            ":flags=" + scale_flags + ",pad=" + std::to_string(pl.best_w) + ":" + std::to_string(pl.best_h) +
                            ":" + std::to_string(pl.left) + ":" + std::to_string(pl.top) + ":color=0x7f7f7f";
