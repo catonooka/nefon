@@ -156,12 +156,25 @@ void apply_v4_effort_and_creative_policy(
     params.reasoning_effort = parse_request_effort_pct(req_body);
     const std::string utxt = extract_last_user_text_for_intent(req_body);
     const bool is_creative = detect_creative_intent(utxt);
+    const bool is_strict_or_code = [&]() {
+        std::string lo;
+        lo.reserve(utxt.size());
+        for (unsigned char c : utxt) lo.push_back(static_cast<char>(std::tolower(c)));
+        static const char* kStrict[] = {
+            "lục bát", "đường luật", "song thất", "thất ngôn", "sonnet",
+            "python", "webaudio", "web audio", "html", "javascript", ".wav", "wav ", "code", "script"
+        };
+        for (const char* k : kStrict) {
+            if (lo.find(k) != std::string::npos) return true;
+        }
+        return false;
+    }();
 
     static const bool no_creative_samp = []() {
         const char* e = std::getenv("NEFON_DSV41_NO_CREATIVE_SAMPLER");
         return (e && std::strcmp(e, "1") == 0);
     }();
-    if (!no_creative_samp && !has_tools && !has_images && !has_explicit_temp && is_creative) {
+    if (!no_creative_samp && !has_tools && !has_images && !has_explicit_temp && is_creative && !is_strict_or_code) {
         params.creative_post_think = true;
     }
 
@@ -183,8 +196,10 @@ void apply_v4_effort_and_creative_policy(
     if (!no_think_res && params.started_in_thinking && params.think_budget_tokens == 0 && params.max_tokens >= 512) {
         if (!has_tools && !has_images && params.reasoning_effort <= 25) {
             params.think_budget_tokens = 260;
+        } else if (is_creative && !has_tools && !has_images) {
+            params.think_budget_tokens = std::min(2200, std::max(512, (params.max_tokens * 3) / 5));
         } else {
-            params.think_budget_tokens = std::max(512, (params.max_tokens * 4) / 5);
+            params.think_budget_tokens = std::min(4096, std::max(512, (params.max_tokens * 3) / 4));
         }
     }
 }
@@ -923,7 +938,7 @@ void Dsv41HttpServer::batch_loop() {
         tk = job.params.top_k;
         mp = job.params.min_p;
         if (job.params.creative_post_think && job.think_closed && !job.dsml_tracker.in_calls && !job.params.adaptive_sampling) {
-            t = 0.70f; tp = 0.94f; tk = 64; mp = 0.045f;
+            t = 0.58f; tp = 0.92f; tk = 64; mp = 0.055f;
             return;
         }
         if (!job.params.adaptive_sampling) return;
