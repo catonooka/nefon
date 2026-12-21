@@ -174,6 +174,7 @@ public:
         post_ring_.clear();
         post_tail_text_.clear();
         in_dsml_call_ = false;
+        in_song_chorus_ = false;
         cur_clause_.clear();
         clause_ring_.clear();
         clause_counts_.clear();
@@ -238,8 +239,8 @@ public:
         update_dsml_state(piece);
         post_ring_.push_back(tok);
         if (post_ring_.size() > kPostRingCap) post_ring_.pop_front();
-        const int min_reps = in_dsml_call_ ? kDsmlMinRepeats : kPostMinRepeats;
-        const size_t min_span = in_dsml_call_ ? kDsmlMinContigToks : kPostMinContigToks;
+        const int min_reps = (in_dsml_call_ || in_song_chorus_) ? kDsmlMinRepeats : kPostMinRepeats;
+        const size_t min_span = in_dsml_call_ ? kDsmlMinContigToks : (in_song_chorus_ ? 256 : kPostMinContigToks);
         if (post_ring_.size() >= min_span && has_contiguous_period_loop(min_reps, min_span)) {
             tail_loop_triggered_ = true;
             return Action::ForceStop;
@@ -282,6 +283,7 @@ private:
     std::deque<int32_t> post_ring_;
     std::string post_tail_text_;
     bool in_dsml_call_ = false;
+    bool in_song_chorus_ = false;
 
     std::string cur_clause_;
     std::deque<std::string> clause_ring_;
@@ -420,6 +422,10 @@ private:
     }
 
     void update_dsml_state(const std::string& piece) {
+        if (piece.find("Chorus") != std::string::npos || piece.find("CHORUS") != std::string::npos ||
+            piece.find("khúc") != std::string::npos || piece.find("KHÚC") != std::string::npos) {
+            in_song_chorus_ = true;
+        }
         if (piece.empty()) return;
         post_tail_text_.append(piece);
         if (post_tail_text_.size() > 160) {

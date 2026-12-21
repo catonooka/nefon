@@ -2878,19 +2878,39 @@ __global__ void k_tp4_row_max_and_filter_v2(
     }
 }
 
+__global__ void k_tp4_apply_row_logit_bias(
+    float* __restrict__ logits_local, int M_rows, int lv, int vo,
+    const int32_t* __restrict__ row_tok, const float* __restrict__ row_bias
+) {
+    const int m = threadIdx.x;
+    if (m >= M_rows) return;
+    const int32_t tk = row_tok[m];
+    const float b = row_bias[m];
+    if (tk >= vo && tk < vo + lv && b != 0.0f) {
+        logits_local[static_cast<size_t>(m) * lv + (tk - vo)] += b;
+    }
+}
+
 void Dsv41Engine::compute_head_sample_ragged_tp4(
     int M_rows, int B,
     const int32_t* slot_off, const int32_t* slot_len,
     const float* slot_temp, const float* slot_top_p, const int* slot_top_k,
     const float* slot_min_p,
     uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
-    std::vector<int32_t>& out_toks
+    std::vector<int32_t>& out_toks,
+    const int32_t* slot_sup_tok, const float* slot_sup_bias
 ) {
     out_toks.assign(M_rows, -1);
     if (M_rows <= 0 || B <= 0 || M_rows > 32) return;
 
-    bool all_greedy = true;
-    for (int b = 0; b < B; ++b) {
+    bool any_sup = false;
+    if (slot_sup_tok && slot_sup_bias) {
+        for (int b = 0; b < B; ++b) {
+            if (slot_sup_tok[b] >= 0 && std::fabs(slot_sup_bias[b]) > 1e-6f) { any_sup = true; break; }
+        }
+    }
+    bool all_greedy = !any_sup;
+    for (int b = 0; b < B && all_greedy; ++b) {
         if (slot_temp[b] > 1e-6f) { all_greedy = false; break; }
     }
     if (all_greedy) {
@@ -2905,6 +2925,8 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
         float rmax[32];
         int32_t rarg[32];
         float delta[32];
+        int32_t sup_tok[32];
+        float sup_bias[32];
     };
     static std::mutex s_scr32_mu;
     static RankScratch32* h_pin32[4] = {};
@@ -2927,8 +2949,21 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
         const float dval = (slot_temp[b] <= 1e-6f) ? 0.0f : std::max(18.0f * slot_temp[b], 12.0f);
         for (int lt = 0; lt < slot_len[b]; ++lt) h_delta[slot_off[b] + lt] = dval;
     }
+    int32_t h_sup_tok[32];
+    float h_sup_bias[32];
+    for (int m = 0; m < M_rows; ++m) { h_sup_tok[m] = -1; h_sup_bias[m] = 0.0f; }
+    if (any_sup) {
+        for (int b = 0; b < B; ++b) {
+            for (int lt = 0; lt < slot_len[b]; ++lt) {
+                h_sup_tok[slot_off[b] + lt] = slot_sup_tok[b];
+                h_sup_bias[slot_off[b] + lt] = slot_sup_bias[b];
+            }
+        }
+    }
     for (int r = 0; r < 4; ++r) {
         std::memcpy(h_pin32[r]->delta, h_delta, static_cast<size_t>(M_rows) * sizeof(float));
+        std::memcpy(h_pin32[r]->sup_tok, h_sup_tok, static_cast<size_t>(M_rows) * sizeof(int32_t));
+        std::memcpy(h_pin32[r]->sup_bias, h_sup_bias, static_cast<size_t>(M_rows) * sizeof(float));
     }
 
     run_tp4_parallel([&](int r) {
@@ -2940,6 +2975,11 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
                                     M_rows, cfg.hidden_size, cfg.hc_mult, nullptr, gb.x_f16, s);
         launch_exl3_linear(gb.x_f16, ws_[r].exl3_scratch, weights_.tp_lm_head(r), gb.d_logits_local, nullptr, M_rows, s);
         HF_CUDA_CHECK(cudaMemcpyAsync(d_scr32[r]->delta, h_pin32[r]->delta, static_cast<size_t>(M_rows) * sizeof(float), cudaMemcpyHostToDevice, s));
+        if (any_sup) {
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_scr32[r]->sup_tok, h_pin32[r]->sup_tok, static_cast<size_t>(M_rows) * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_scr32[r]->sup_bias, h_pin32[r]->sup_bias, static_cast<size_t>(M_rows) * sizeof(float), cudaMemcpyHostToDevice, s));
+            k_tp4_apply_row_logit_bias<<<1, M_rows, 0, s>>>(gb.d_logits_local, M_rows, lv, vo, d_scr32[r]->sup_tok, d_scr32[r]->sup_bias);
+        }
         k_tp4_row_max_and_filter_v2<<<M_rows, 256, 0, s>>>(
             gb.d_logits_local, M_rows, lv, vo, d_scr32[r]->delta, kCap,
             d_scr32[r]->cands, d_scr32[r]->cnt, d_scr32[r]->rmax, d_scr32[r]->rarg);
@@ -4416,6 +4456,9 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     float slot_top_p[kMaxBatchSlots] = {};
     int slot_top_k[kMaxBatchSlots] = {};
     float slot_min_p[kMaxBatchSlots] = {};
+    int32_t slot_sup_tok[kMaxBatchSlots];
+    float slot_sup_bias[kMaxBatchSlots] = {};
+    for (int i = 0; i < kMaxBatchSlots; ++i) slot_sup_tok[i] = -1;
     bool any_unbound_dec = false;
     float h_dec_alphas[32] = {};
     uint64_t* slot_rng[kMaxBatchSlots] = {};
@@ -4444,6 +4487,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         slot_top_p[b] = inputs[b].top_p;
         slot_top_k[b] = inputs[b].top_k;
         slot_min_p[b] = inputs[b].min_p;
+        slot_sup_tok[b] = inputs[b].suppress_tok;
+        slot_sup_bias[b] = inputs[b].suppress_bias;
         slot_rng[b] = inputs[b].rng;
         slot_drafts[b] = (K_b > 0) ? inputs[b].drafts.data() : nullptr;
 
@@ -4872,7 +4917,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     // 7. Mixed-temperature GPU top-K / argmax sampling across all M_tot rows (0 full-logit D2H!)
     std::vector<int32_t> sampled;
     compute_head_sample_ragged_tp4(
-        M_tot, B, slot_off, slot_len, slot_temp, slot_top_p, slot_top_k, slot_min_p, slot_rng, slot_drafts, sampled);
+        M_tot, B, slot_off, slot_len, slot_temp, slot_top_p, slot_top_k, slot_min_p, slot_rng, slot_drafts, sampled,
+        slot_sup_tok, slot_sup_bias);
 
     // 8. Per-slot lossless verification + determine keep_n[b] = 1 + accepted[b]
     int32_t keep_n[kDsv41RaggedMaxSlots] = {};

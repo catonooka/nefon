@@ -88,6 +88,103 @@ int budget_tokens_to_effort(int budget) {
     return 100;
 }
 
+std::string extract_last_user_text_for_intent(const ojson& body) {
+    if (!body.contains("messages") || !body["messages"].is_array()) return {};
+    const auto& msgs = body["messages"];
+    for (int i = static_cast<int>(msgs.size()) - 1; i >= 0; --i) {
+        const auto& m = msgs[static_cast<size_t>(i)];
+        if (!m.is_object() || m.value("role", "") != "user") continue;
+        if (!m.contains("content")) return {};
+        if (m["content"].is_string()) return m["content"].get<std::string>();
+        if (m["content"].is_array()) {
+            std::string acc;
+            for (const auto& b : m["content"]) {
+                if (b.is_object() && b.value("type", "") == "text" && b.contains("text") && b["text"].is_string()) {
+                    acc += b["text"].get<std::string>() + " ";
+                }
+            }
+            return acc;
+        }
+        return {};
+    }
+    return {};
+}
+
+int parse_request_effort_pct(const ojson& body) {
+    int eff = 75;
+    if (body.contains("thinking") && body["thinking"].is_object()) {
+        const auto& th = body["thinking"];
+        if (th.contains("budget_tokens") && th["budget_tokens"].is_number_integer()) {
+            eff = budget_tokens_to_effort(th["budget_tokens"].get<int>());
+        }
+    }
+    if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+        const auto& kw = body["chat_template_kwargs"];
+        if (kw.contains("reasoning_effort") && !kw["reasoning_effort"].is_null()) {
+            if (kw["reasoning_effort"].is_number_integer()) eff = std::clamp(kw["reasoning_effort"].get<int>(), 1, 100);
+            else if (kw["reasoning_effort"].is_string()) eff = Dsv41Tokenizer::parse_reasoning_effort(kw["reasoning_effort"].get<std::string>(), nullptr);
+        }
+    }
+    if (body.contains("reasoning_effort") && !body["reasoning_effort"].is_null()) {
+        if (body["reasoning_effort"].is_number_integer()) eff = std::clamp(body["reasoning_effort"].get<int>(), 1, 100);
+        else if (body["reasoning_effort"].is_string()) eff = Dsv41Tokenizer::parse_reasoning_effort(body["reasoning_effort"].get<std::string>(), nullptr);
+    }
+    return eff;
+}
+
+bool detect_creative_intent(const std::string& raw) {
+    if (raw.empty()) return false;
+    std::string lo;
+    lo.reserve(raw.size());
+    for (unsigned char c : raw) lo.push_back(static_cast<char>(std::tolower(c)));
+    static const char* kCues[] = {
+        "làm thơ", "bài thơ", "lục bát", "đường luật", "thơ tự do", "song thất", "viết thơ",
+        "sáng tác", "bài hát", "ca khúc", "làm nhạc", "viết nhạc", "hòa âm", "phối khí",
+        "truyện ngắn", "viết truyện", "kể chuyện", "kể cho tôi một câu chuyện", "tiểu thuyết",
+        "sonnet", "poem", "poetry", "lyrics", "short story", "write a story", "write a song",
+        "compose a", "ballad", "indie folk", "neo-soul", "cinematic anthem"
+    };
+    for (const char* k : kCues) {
+        if (lo.find(k) != std::string::npos) return true;
+    }
+    return false;
+}
+
+void apply_v4_effort_and_creative_policy(
+    const ojson& req_body, bool has_tools, bool has_images, bool has_explicit_temp, Dsv41GenParams& params
+) {
+    params.reasoning_effort = parse_request_effort_pct(req_body);
+    const std::string utxt = extract_last_user_text_for_intent(req_body);
+    const bool is_creative = detect_creative_intent(utxt);
+
+    static const bool no_creative_samp = []() {
+        const char* e = std::getenv("NEFON_DSV41_NO_CREATIVE_SAMPLER");
+        return (e && std::strcmp(e, "1") == 0);
+    }();
+    if (!no_creative_samp && !has_tools && !has_images && !has_explicit_temp && is_creative) {
+        params.creative_post_think = true;
+    }
+
+    static const bool no_min_think = []() {
+        const char* e = std::getenv("NEFON_DSV41_NO_MIN_THINK");
+        return (e && std::strcmp(e, "1") == 0);
+    }();
+    if (!no_min_think && !has_tools && !has_images && params.started_in_thinking && params.reasoning_effort >= 90) {
+        if (is_creative || utxt.size() >= 85) {
+            const int target = (params.reasoning_effort >= 100) ? 320 : 180;
+            params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
+        }
+    }
+
+    static const bool no_think_res = []() {
+        const char* e = std::getenv("NEFON_DSV41_NO_THINK_RESERVE");
+        return (e && std::strcmp(e, "1") == 0);
+    }();
+    if (!no_think_res && params.started_in_thinking && params.think_budget_tokens == 0 && params.max_tokens >= 512) {
+        params.think_budget_tokens = std::max(512, (params.max_tokens * 4) / 5);
+    }
+}
+
 Dsv41EncodedPrompt encode_openai_request(
     const Dsv41Tokenizer& tok,
     const ojson& body,
@@ -819,6 +916,10 @@ void Dsv41HttpServer::batch_loop() {
         tp = job.params.top_p;
         tk = job.params.top_k;
         mp = job.params.min_p;
+        if (job.params.creative_post_think && job.think_closed && !job.dsml_tracker.in_calls && !job.params.adaptive_sampling) {
+            t = 0.70f; tp = 0.94f; tk = 64; mp = 0.045f;
+            return;
+        }
         if (!job.params.adaptive_sampling) return;
         if (job.dsml_tracker.in_calls) {
             t = 0.08f; tp = 0.95f; tk = 20; mp = 0.08f;
@@ -841,12 +942,26 @@ void Dsv41HttpServer::batch_loop() {
         float t0 = 0.0f, tp0 = 0.95f, mp0 = 0.0f; int tk0 = 40;
         resolve_phase_sampling(*job, t0, tp0, tk0, mp0);
         job->rng = 0x9E3779B97F4A7C15ULL;
-        if (t0 > 1e-6f || job->params.adaptive_sampling) {
+        if (t0 > 1e-6f || job->params.adaptive_sampling || job->params.creative_post_think) {
             job->rng ^= static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count())
                       * 0xBF58476D1CE4E5B9ULL + static_cast<uint64_t>(job->prompt_ids.size()) + static_cast<uint64_t>(s) * 1315423911ULL;
         }
-        const int32_t tok0 = Dsv41Engine::sample_logits(
-            logits.data(), vocab, t0, tp0, tk0, job->rng, mp0);
+        int32_t tok0 = 0;
+        if (!job->think_closed && job->params.min_think_tokens > 0 && think_end_tok >= 0 && think_end_tok < vocab) {
+            std::vector<float> adj = logits;
+            adj[think_end_tok] -= 5.5f;
+            tok0 = Dsv41Engine::sample_logits(adj.data(), vocab, t0, tp0, tk0, job->rng, mp0);
+        } else {
+            tok0 = Dsv41Engine::sample_logits(logits.data(), vocab, t0, tp0, tk0, job->rng, mp0);
+        }
+        if (!job->think_closed && tok0 == eos_id && think_end_tok >= 0) {
+            tok0 = think_end_tok;
+            job->think_closed = true;
+        }
+        if (!job->think_closed) {
+            if (tok0 == think_end_tok) job->think_closed = true;
+            else ++job->think_tok_count;
+        }
         job->res.gen_ids.push_back(tok0);
         if (job->params.on_token && !job->params.on_token(tok0)) {
             const bool clean = job->params.clean_stop && job->params.clean_stop->load(std::memory_order_acquire);
@@ -1292,6 +1407,16 @@ void Dsv41HttpServer::batch_loop() {
             in.slot = s;
             in.cur_tok = job->cur_tok;
             resolve_phase_sampling(*job, in.temperature, in.top_p, in.top_k, in.min_p);
+            in.suppress_tok = -1;
+            in.suppress_bias = 0.0f;
+            if (!job->think_closed && job->params.min_think_tokens > 0 &&
+                job->think_tok_count < job->params.min_think_tokens &&
+                !job->pending_force_think_close && !job->loop_guard.think_loop_triggered() &&
+                think_end_tok >= 0) {
+                const float frac = static_cast<float>(job->think_tok_count) / static_cast<float>(job->params.min_think_tokens);
+                in.suppress_tok = think_end_tok;
+                in.suppress_bias = -5.5f * (1.0f - 0.55f * frac);
+            }
             in.rng = &job->rng;
             in.drafts.clear();
             in.confs.clear();
@@ -1422,12 +1547,20 @@ void Dsv41HttpServer::batch_loop() {
                     job->pending_force_think_close = false;
                 }
                 if (!job->think_closed) {
-                    if (nxt == think_end_tok) {
+                    if (nxt == eos_id && think_end_tok >= 0 &&
+                        static_cast<int>(job->res.gen_ids.size()) + 16 < job->params.max_tokens) {
+                        // Online Draft-Leak Guard: NEVER allow <eos> inside unclosed <think> (prevents empty answer!)
+                        nxt = think_end_tok;
                         job->think_closed = true;
                         job->loop_guard.mark_think_closed();
-                    } else if (job->use_think_budget) {
+                        std::fprintf(stderr, "[nefon-serve] ThinkLeakGuard: intercepted EOS inside <think> at gen_toks=%zu -> forced </think>\n",
+                                     job->res.gen_ids.size());
+                    } else if (nxt == think_end_tok) {
+                        job->think_closed = true;
+                        job->loop_guard.mark_think_closed();
+                    } else {
                         ++job->think_tok_count;
-                        if (ei + 1 == n_em && job->think_tok_count >= job->params.think_budget_tokens) {
+                        if (job->use_think_budget && ei + 1 == n_em && job->think_tok_count >= job->params.think_budget_tokens) {
                             const std::string pc = tok_.decode_token(nxt);
                             const bool boundary = (pc.find('\n') != std::string::npos || pc.find('.') != std::string::npos ||
                                                    job->think_tok_count >= job->params.think_budget_tokens + 32);
@@ -1911,6 +2044,8 @@ void Dsv41HttpServer::run() {
             if (body.contains("loop_guard") && body["loop_guard"].is_boolean()) {
                 params.enable_loop_guard = body["loop_guard"].get<bool>();
             }
+            const bool has_tools_o = body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
+            apply_v4_effort_and_creative_policy(body, has_tools_o, !ep.image_sources.empty(), has_explicit_temp, params);
         }
         const Dsv41ToolLoopState tool_loop_state =
             (params.enable_loop_guard && Dsv41LoopGuard::default_enabled() && body.contains("messages"))
@@ -2271,6 +2406,8 @@ void Dsv41HttpServer::run() {
             if (ab.contains("loop_guard") && ab["loop_guard"].is_boolean()) {
                 params.enable_loop_guard = ab["loop_guard"].get<bool>();
             }
+            const bool has_tools_m = ob.contains("tools") && ob["tools"].is_array() && !ob["tools"].empty();
+            apply_v4_effort_and_creative_policy(ob, has_tools_m, !ep.image_sources.empty(), has_explicit_temp_m, params);
         }
         const Dsv41ToolLoopState tool_loop_state =
             (params.enable_loop_guard && Dsv41LoopGuard::default_enabled() && ob.contains("messages"))

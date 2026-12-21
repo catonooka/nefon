@@ -61,7 +61,10 @@ struct Dsv41GenParams {
     std::function<bool(int32_t token_id)> on_token;
     const std::atomic<bool>* should_yield = nullptr; // optional: return finish_reason="yield" after current step (keeps KV intact)
     const std::atomic<bool>* clean_stop = nullptr;   // optional: set by on_token on clean DSML fast-stop (preserves prefix cache)
-    int think_budget_tokens = 0;                     // opt-in soft think-budget governor (0 = unlimited, KL=0 untouched)
+    int think_budget_tokens = 0;                     // soft think-budget ceiling (auto 80% reserve when >=512)
+    int reasoning_effort = 75;                       // 1..100 parsed reasoning effort
+    int min_think_tokens = 0;                        // soft </think> logit floor for xhigh/max deep/creative prompts
+    bool creative_post_think = false;                // auto creative T=0.70, min_p=0.045 AFTER </think> on poetry/music/story
     bool started_in_thinking = false;                // true if generation prompt ends inside <think>
     bool enable_loop_guard = true;                   // Dsv41LoopGuard (also gated by NEFON_DSV41_LOOP_GUARD!=0)
     std::shared_ptr<const DsmlTrieDrafter> dsml_drafter; // optional compiled per-request DSML Token-ID Trie drafter
@@ -264,6 +267,8 @@ public:
         float top_p = 1.0f;
         int top_k = 0;
         float min_p = 0.0f;
+        int32_t suppress_tok = -1;                   // optional token ID to softly bias (e.g. </think>)
+        float suppress_bias = 0.0f;                  // additive logit bias (negative suppresses)
         uint64_t* rng = nullptr;
         std::vector<int32_t> drafts;
         std::vector<float> confs;
@@ -500,7 +505,8 @@ private:
         const float* slot_temp, const float* slot_top_p, const int* slot_top_k,
         const float* slot_min_p,
         uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
-        std::vector<int32_t>& out_toks);
+        std::vector<int32_t>& out_toks,
+        const int32_t* slot_sup_tok = nullptr, const float* slot_sup_bias = nullptr);
     void dspark_seed_ragged_tp4(const int32_t keep_n[kDsv41RaggedMaxSlots], int M, int B, const int* slots, const int* pos0_arr);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
