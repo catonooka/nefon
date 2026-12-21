@@ -170,8 +170,8 @@ void apply_v4_effort_and_creative_policy(
         return (e && std::strcmp(e, "1") == 0);
     }();
     if (!no_min_think && !has_tools && !has_images && params.started_in_thinking && params.reasoning_effort >= 90) {
-        if (is_creative || utxt.size() >= 85) {
-            const int target = (params.reasoning_effort >= 100) ? 340 : 180;
+        if (is_creative || utxt.size() >= 145) {
+            const int target = (params.reasoning_effort >= 100) ? 500 : 200;
             params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
         }
     }
@@ -181,7 +181,11 @@ void apply_v4_effort_and_creative_policy(
         return (e && std::strcmp(e, "1") == 0);
     }();
     if (!no_think_res && params.started_in_thinking && params.think_budget_tokens == 0 && params.max_tokens >= 512) {
-        params.think_budget_tokens = std::max(512, (params.max_tokens * 4) / 5);
+        if (!has_tools && !has_images && params.reasoning_effort <= 25) {
+            params.think_budget_tokens = 260;
+        } else {
+            params.think_budget_tokens = std::max(512, (params.max_tokens * 4) / 5);
+        }
     }
 }
 
@@ -736,6 +740,7 @@ struct Dsv41HttpServer::BatchJob {
     bool use_think_budget = false;
     bool think_closed = true;
     int think_tok_count = 0;
+    int post_think_tok_count = 0;
     Dsv41LoopGuard loop_guard;
     bool pending_force_think_close = false;
     bool spec_inited = false;
@@ -885,6 +890,7 @@ void Dsv41HttpServer::batch_loop() {
         job.use_think_budget = (job.params.think_budget_tokens > 0 && job.params.started_in_thinking && think_end_tok >= 0);
         job.think_closed = !job.params.started_in_thinking;
         job.think_tok_count = 0;
+        job.post_think_tok_count = 0;
         job.pending_force_think_close = false;
         job.loop_guard.init(job.params.enable_loop_guard && Dsv41LoopGuard::default_enabled(),
                             job.params.started_in_thinking, think_end_tok);
@@ -1415,7 +1421,19 @@ void Dsv41HttpServer::batch_loop() {
                 think_end_tok >= 0) {
                 const float frac = static_cast<float>(job->think_tok_count) / static_cast<float>(job->params.min_think_tokens);
                 in.suppress_tok = think_end_tok;
-                in.suppress_bias = (frac < 0.75f) ? -16.0f : (-16.0f * (1.0f - (frac - 0.75f) / 0.25f) - 2.0f);
+                in.suppress_bias = (frac < 0.85f) ? -16.0f : (-16.0f * (1.0f - (frac - 0.85f) / 0.15f) - 2.0f);
+            } else if (!job->think_closed && job->params.started_in_thinking &&
+                       job->params.reasoning_effort <= 25 && job->params.min_think_tokens == 0 &&
+                       job->params.think_budget_tokens > 0 && job->params.think_budget_tokens <= 300 &&
+                       job->think_tok_count >= 140 && think_end_tok >= 0) {
+                const float ramp = std::min(1.0f, static_cast<float>(job->think_tok_count - 140) / 100.0f);
+                in.suppress_tok = think_end_tok;
+                in.suppress_bias = 2.0f + 10.0f * ramp;
+            } else if (job->think_closed && job->params.min_think_tokens > 0 &&
+                       job->post_think_tok_count < 24 && eos_id >= 0) {
+                // Prevent immediate stub/empty EOS right after closing deep <think>
+                in.suppress_tok = eos_id;
+                in.suppress_bias = -12.0f;
             }
             in.rng = &job->rng;
             in.drafts.clear();
@@ -1546,7 +1564,9 @@ void Dsv41HttpServer::batch_loop() {
                     job->think_closed = true;
                     job->pending_force_think_close = false;
                 }
-                if (!job->think_closed) {
+                if (job->think_closed) {
+                    ++job->post_think_tok_count;
+                } else {
                     if (nxt == eos_id && think_end_tok >= 0 &&
                         static_cast<int>(job->res.gen_ids.size()) + 16 < job->params.max_tokens) {
                         // Online Draft-Leak Guard: NEVER allow <eos> inside unclosed <think> (prevents empty answer!)
