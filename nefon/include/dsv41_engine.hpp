@@ -33,7 +33,7 @@ struct Dsv41EngineOptions {
     int attn_tile_t = 512;
     int moe_slice_t = 1024;
     size_t vram_reserve_bytes = 2432ULL << 20;
-    size_t lru_safety_margin_bytes = 512ULL << 20;
+    size_t lru_safety_margin_bytes = 800ULL << 20;  // Reserve headroom for 366 MiB KV pool + BF16 sidecars + concurrent VisionEncoder/cuBLAS
     bool enable_dspark = true;
     float dspark_conf_threshold = 0.35f;
     bool enable_photon = true;
