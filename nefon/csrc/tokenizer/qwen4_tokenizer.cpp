@@ -27,6 +27,27 @@ static constexpr const char* QWEN4_PAT_STR =
     "|\\s+(?!\\S)"
     "|\\s+";
 
+// Exact Tekken-num3 BPE pre-tokenization regex from llama-vocab.cpp:464 (Spec §3.8)
+static constexpr const char* TEKKEN_NUM3_PAT_STR =
+    "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+"
+    "|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*"
+    "|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))"
+    "|\\p{N}{1,2}"
+    "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*"
+    "|\\s*[\\r\\n]+"
+    "|\\s+(?!\\S)"
+    "|\\s+";
+
+// Legacy Tekken pre-tokenization regex (single-digit numbers)
+static constexpr const char* TEKKEN_PAT_STR =
+    "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+"
+    "|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*"
+    "|\\p{N}"
+    "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*"
+    "|\\s*[\\r\\n]+"
+    "|\\s+(?!\\S)"
+    "|\\s+";
+
 static std::string base64_decode(std::string_view in) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -239,11 +260,26 @@ void Qwen4Tokenizer::load_from_gguf(const GgufLoader& gguf) {
     decoder_.clear();
     is_special_.clear();
     specials_.clear();
+    pre_type_ = gguf.get_string("tokenizer.ggml.pre", "");
+    bos_id_ = -1;
+    eot_id_ = -1;
+    im_start_id_ = -1;
+    im_end_id_ = -1;
+    eos_id_ = -1;
+    think_o_id_ = -1;
+    think_c_id_ = -1;
+
+    const char* pat = QWEN4_PAT_STR;
+    if (pre_type_ == "tekken-num3") {
+        pat = TEKKEN_NUM3_PAT_STR;
+    } else if (pre_type_ == "tekken" || pre_type_ == "pixtral") {
+        pat = TEKKEN_PAT_STR;
+    }
 
     int errcode = 0;
     PCRE2_SIZE erroff = 0;
     regex_ = pcre2_compile(
-        reinterpret_cast<PCRE2_SPTR>(QWEN4_PAT_STR),
+        reinterpret_cast<PCRE2_SPTR>(pat),
         PCRE2_ZERO_TERMINATED,
         PCRE2_UTF | PCRE2_UCP,
         &errcode, &erroff, nullptr);
@@ -275,8 +311,10 @@ void Qwen4Tokenizer::load_from_gguf(const GgufLoader& gguf) {
             if (tokens[id] == "<|endoftext|>") eot_id_ = id;
             else if (tokens[id] == "<|im_start|>") im_start_id_ = id;
             else if (tokens[id] == "<|im_end|>") { im_end_id_ = id; eos_id_ = id; }
-            else if (tokens[id] == "<think>") think_o_id_ = id;
-            else if (tokens[id] == "</think>") think_c_id_ = id;
+            else if (tokens[id] == "<s>" && bos_id_ < 0) bos_id_ = id;
+            else if (tokens[id] == "</s>" && eos_id_ < 0) eos_id_ = id;
+            else if (tokens[id] == "<think>" || tokens[id] == "[THINK]") think_o_id_ = id;
+            else if (tokens[id] == "</think>" || tokens[id] == "[/THINK]") think_c_id_ = id;
         } else {
             std::string raw = decode_gpt2_byte_unicode(tokens[id]);
             encoder_[raw] = id;
@@ -285,14 +323,17 @@ void Qwen4Tokenizer::load_from_gguf(const GgufLoader& gguf) {
         }
     }
 
+    const int64_t g_bos = gguf.get_int("tokenizer.ggml.bos_token_id", -1);
+    if (g_bos >= 0) bos_id_ = g_bos;
     const int64_t g_eos = gguf.get_int("tokenizer.ggml.eos_token_id", -1);
     if (g_eos >= 0) eos_id_ = g_eos;
+    if (eot_id_ < 0 && eos_id_ >= 0) eot_id_ = eos_id_;
 
     std::sort(specials_.begin(), specials_.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 
-    std::fprintf(stderr, "[Tokenizer] Loaded %d base BPE tokens + %zu special tokens from GGUF (eos=%lld)\n",
-                 base_count, specials_.size(), (long long)eos_id_);
+    std::fprintf(stderr, "[Tokenizer] Loaded %d base BPE tokens + %zu special tokens from GGUF (pre=%s, bos=%lld, eos=%lld)\n",
+                 base_count, specials_.size(), pre_type_.c_str(), (long long)bos_id_, (long long)eos_id_);
 }
 
 void Qwen4Tokenizer::bpe_encode_piece(std::string_view piece, std::vector<int64_t>& out) const {

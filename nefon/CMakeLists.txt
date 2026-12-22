@@ -100,6 +100,7 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
+    csrc/nemochonk/nemochonk_chat.cpp
 )
 
 set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
@@ -291,6 +292,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_config_and_cache PRIVATE nefon_core)
     add_test(NAME nemochonk_config_and_cache COMMAND test_nemochonk_config_and_cache)
     set_tests_properties(nemochonk_config_and_cache PROPERTIES LABELS "gpu")
+    # NemoChonk tekken-num3 tokenizer + Mistral v15 chat encoder + GaaD-lite (CPU, 0 MiB VRAM).
+    add_executable(test_nemochonk_tokenizer_chat tests/test_nemochonk_tokenizer_chat.cpp)
+    target_link_libraries(test_nemochonk_tokenizer_chat PRIVATE nefon_core)
+    add_test(NAME nemochonk_tokenizer_chat COMMAND test_nemochonk_tokenizer_chat)
     # Standalone PCIe roofline & single-CUDA-Graph Zipf-85% micro-benchmark (not registered in CTest).
     add_executable(bench_chonk_moe_cache tests/bench_chonk_moe_cache.cu)
     target_link_libraries(bench_chonk_moe_cache PRIVATE nefon_core)

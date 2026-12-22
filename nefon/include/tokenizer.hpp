@@ -52,20 +52,22 @@ public:
     std::string decode(const std::vector<int64_t>& ids, bool skip_special_tokens = false) const;
     std::string decode_one(int64_t id, bool skip_special_tokens = false) const;
 
-    int64_t eos_token_id() const { return eos_id_; }       // <|im_end|> = 248046
+    int64_t bos_token_id() const { return bos_id_; }
+    int64_t eos_token_id() const { return eos_id_; }       // <|im_end|> = 248046 (or </s> = 2)
     int64_t eot_token_id() const { return eot_id_; }       // <|endoftext|> = 248044
     int64_t im_start_id()  const { return im_start_id_; }  // 248045
     int64_t im_end_id()    const { return im_end_id_; }    // 248046
-    int64_t think_open_id()  const { return think_o_id_; } // 248068
-    int64_t think_close_id() const { return think_c_id_; } // 248069
+    int64_t think_open_id()  const { return think_o_id_; } // 248068 (or [THINK] = 34)
+    int64_t think_close_id() const { return think_c_id_; } // 248069 (or [/THINK] = 35)
     int vocab_size() const { return vocab_size_; }
+    const std::string& pre_type() const { return pre_type_; }
 
     // Look up a special token's ID by its literal string (e.g. "<|image_pad|>").
     // Returns -1 when the token is not present in tokenizer_config.json.
     int64_t special_token_id(std::string_view name) const;
 
     bool is_stop_token(int64_t id) const {
-        return id == im_end_id_ || id == eot_id_;
+        return id == eos_id_ || id == im_end_id_ || id == eot_id_;
     }
 
     // BPE-encode a single pre-tokenized piece (no special-token handling).
@@ -82,8 +84,10 @@ public:
     std::vector<std::pair<std::string, int32_t>> specials_;
     pcre2_code_8* regex_ = nullptr;
     bool regex_jit_ = false;
+    std::string pre_type_;
 
     int vocab_size_ = 248320;
+    int64_t bos_id_ = -1;
     int64_t eot_id_ = 248044;
     int64_t im_start_id_ = 248045;
     int64_t im_end_id_ = 248046;
