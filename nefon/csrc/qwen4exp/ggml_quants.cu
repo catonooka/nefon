@@ -53,6 +53,37 @@ __host__ __device__ __forceinline__ float bf16_bits_to_f32(uint16_t b) {
 #endif
 }
 
+// Doubled E2M1 lookup table for GGML_TYPE_MXFP4 (type 39; matches ggml-common.h kvalues_fp4).
+// Uses L1-cached __device__ const on device (matching d_kvalues_iq4nl) to avoid divergent
+// constant-cache replay serialization across threads on CUDA and AMD RDNA3 HIP.
+[[maybe_unused]] constexpr int8_t h_kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12
+};
+
+[[maybe_unused]] static __device__ const int8_t d_kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12
+};
+
+// Exact E8M0 -> FP32 * 0.5f (matches ggml-impl.h ggml_e8m0_to_fp32(e) * 0.5f).
+__host__ __device__ __forceinline__ float e8m0_to_fp32_half(uint8_t e) {
+    const uint32_t bits = (e == 0) ? 0x00400000u : (static_cast<uint32_t>(e) << 23);
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __uint_as_float(bits) * 0.5f;
+#else
+    float f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f * 0.5f;
+#endif
+}
+
+__device__ __forceinline__ float relu_clamp16_sqr_device(float z) {
+    float c = 16.0f * tanhf(z * 0.0625f);
+    c = fmaxf(c, 0.0f);
+    return c * c;
+}
+
 __host__ __device__ __forceinline__ uint16_t load_u16(const uint8_t* p) {
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__x86_64__)
     uint16_t v;
@@ -98,6 +129,7 @@ __host__ __device__ __forceinline__ uint32_t ksigns_parity(uint32_t x7) {
 template <uint32_t TYPE>
 __host__ __device__ __forceinline__ void dequant_group32(const uint8_t* __restrict__ row, int g32, float out[32]) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const auto* tbl_mxfp4  = d_kvalues_mxfp4;
     const auto* tbl_iq4nl  = d_kvalues_iq4nl;
     const auto* tbl_iq2xxs = d_iq2xxs_grid;
     const auto* tbl_iq2xs  = d_iq2xs_grid;
@@ -105,6 +137,7 @@ __host__ __device__ __forceinline__ void dequant_group32(const uint8_t* __restri
     const auto* tbl_iq3xxs = d_iq3xxs_grid;
     const auto* tbl_iq3s   = d_iq3s_grid;
 #else
+    const auto* tbl_mxfp4  = h_kvalues_mxfp4;
     const auto* tbl_iq4nl  = h_kvalues_iq4nl;
     const auto* tbl_iq2xxs = h_iq2xxs_grid;
     const auto* tbl_iq2xs  = h_iq2xs_grid;
@@ -125,6 +158,15 @@ __host__ __device__ __forceinline__ void dequant_group32(const uint8_t* __restri
         const uint8_t* p = row + size_t(g32) * 64;
         #pragma unroll
         for (int j = 0; j < 32; ++j) out[j] = bf16_bits_to_f32(load_u16(p + j * 2));
+    } else if constexpr (TYPE == uint32_t(GgmlType::MXFP4)) {
+        const uint8_t* b = row + size_t(g32) * 17;
+        const float d = e8m0_to_fp32_half(b[0]);
+        const uint8_t* qs = b + 1;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            out[j]      = d * float(tbl_mxfp4[qs[j] & 0x0Fu]);
+            out[j + 16] = d * float(tbl_mxfp4[qs[j] >> 4]);
+        }
     } else if constexpr (TYPE == uint32_t(GgmlType::Q4_0)) {
         const uint8_t* b = row + size_t(g32) * 18;
         const float d = fp16_bits_to_f32(load_u16(b));
@@ -449,6 +491,7 @@ __host__ __device__ __forceinline__ float dot4_u32_signed(uint32_t g, uint32_t s
 template <uint32_t TYPE>
 __host__ __device__ __forceinline__ float dot_group32(const uint8_t* __restrict__ row, int g32, const float* __restrict__ x32) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const auto* tbl_mxfp4  = d_kvalues_mxfp4;
     const auto* tbl_iq4nl  = d_kvalues_iq4nl;
     const auto* tbl_iq2xxs = d_iq2xxs_grid;
     const auto* tbl_iq2xs  = d_iq2xs_grid;
@@ -456,6 +499,7 @@ __host__ __device__ __forceinline__ float dot_group32(const uint8_t* __restrict_
     const auto* tbl_iq3xxs = d_iq3xxs_grid;
     const auto* tbl_iq3s   = d_iq3s_grid;
 #else
+    const auto* tbl_mxfp4  = h_kvalues_mxfp4;
     const auto* tbl_iq4nl  = h_kvalues_iq4nl;
     const auto* tbl_iq2xxs = h_iq2xxs_grid;
     const auto* tbl_iq2xs  = h_iq2xs_grid;
@@ -464,7 +508,28 @@ __host__ __device__ __forceinline__ float dot_group32(const uint8_t* __restrict_
     const auto* tbl_iq3s   = h_iq3s_grid;
 #endif
 
-    if constexpr (TYPE == uint32_t(GgmlType::Q2_0)) {
+    if constexpr (TYPE == uint32_t(GgmlType::MXFP4)) {
+        const uint8_t* b = row + size_t(g32) * 17;
+        const float d = e8m0_to_fp32_half(b[0]);
+        const uint8_t* qs = b + 1;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint8_t q0 = qs[4 * k + 0], q1 = qs[4 * k + 1];
+            const uint8_t q2 = qs[4 * k + 2], q3 = qs[4 * k + 3];
+            const float4 xlo = load_f4(x32 + k * 4);
+            const float4 xhi = load_f4(x32 + 16 + k * 4);
+            acc = fmaf(float(tbl_mxfp4[q0 & 0x0Fu]), xlo.x,
+                  fmaf(float(tbl_mxfp4[q1 & 0x0Fu]), xlo.y,
+                  fmaf(float(tbl_mxfp4[q2 & 0x0Fu]), xlo.z,
+                  fmaf(float(tbl_mxfp4[q3 & 0x0Fu]), xlo.w,
+                  fmaf(float(tbl_mxfp4[q0 >> 4]), xhi.x,
+                  fmaf(float(tbl_mxfp4[q1 >> 4]), xhi.y,
+                  fmaf(float(tbl_mxfp4[q2 >> 4]), xhi.z,
+                  fmaf(float(tbl_mxfp4[q3 >> 4]), xhi.w, acc))))))));
+        }
+        return d * acc;
+    } else if constexpr (TYPE == uint32_t(GgmlType::Q2_0)) {
         const uint8_t* b = row + size_t(g32 >> 1) * 18;
         const float d = fp16_bits_to_f32(load_u16(b));
         const uint8_t* qs = b + 2 + ((g32 & 1) ? 8 : 0);
@@ -823,7 +888,7 @@ __host__ __device__ __forceinline__ float dot_group32(const uint8_t* __restrict_
 }
 
 // ============================================================================
-// Runtime Type Dispatch Macro (covers all 19 GGML quant types cleanly)
+// Runtime Type Dispatch Macro (covers all 20 GGML quant types cleanly)
 // ============================================================================
 #define DISPATCH_GGML_TYPE(TYPE_VAR, FN, ...)                                    \
     do {                                                                         \
@@ -831,6 +896,7 @@ __host__ __device__ __forceinline__ float dot_group32(const uint8_t* __restrict_
             case uint32_t(GgmlType::F32):     FN<uint32_t(GgmlType::F32)>(__VA_ARGS__); break;     \
             case uint32_t(GgmlType::F16):     FN<uint32_t(GgmlType::F16)>(__VA_ARGS__); break;     \
             case uint32_t(GgmlType::BF16):    FN<uint32_t(GgmlType::BF16)>(__VA_ARGS__); break;    \
+            case uint32_t(GgmlType::MXFP4):   FN<uint32_t(GgmlType::MXFP4)>(__VA_ARGS__); break;   \
             case uint32_t(GgmlType::Q4_0):    FN<uint32_t(GgmlType::Q4_0)>(__VA_ARGS__); break;    \
             case uint32_t(GgmlType::Q5_0):    FN<uint32_t(GgmlType::Q5_0)>(__VA_ARGS__); break;    \
             case uint32_t(GgmlType::Q8_0):    FN<uint32_t(GgmlType::Q8_0)>(__VA_ARGS__); break;    \
@@ -1392,6 +1458,20 @@ void ggml_moe_proj_m1_kernel(
     if (lane == 0) out[e * FF + row] = acc;
 }
 
+__global__ __launch_bounds__(256)
+void relu_clamp16_sqr_f32_kernel(
+    float* __restrict__ values,
+    int num_active, int FF,
+    const int32_t* __restrict__ d_num_active)
+{
+    int n_act = d_num_active ? *d_num_active : num_active;
+    n_act = n_act < 0 ? 0 : (n_act > num_active ? num_active : n_act);
+    const size_t active = size_t(n_act) * size_t(FF);
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= active) return;
+    values[idx] = relu_clamp16_sqr_device(values[idx]);
+}
+
 template <uint32_t TYPE>
 __global__ __launch_bounds__(128)
 void ggml_moe_up_mul_silu_m1_kernel(
@@ -1463,7 +1543,8 @@ void ggml_moe_down_accum_m1_hw_kernel(
     int num_active, int H, int FF, size_t rbytes, bool add_to_y,
     const int32_t* __restrict__ d_num_active)
 {
-    const int n_act = d_num_active ? *d_num_active : num_active;
+    int n_act = d_num_active ? *d_num_active : num_active;
+    n_act = n_act < 0 ? 0 : (n_act > num_active ? num_active : n_act);
     if (n_act <= 0 && add_to_y) return;
     const int hw   = threadIdx.x >> 4; // 0..7
     const int lane = threadIdx.x & 15; // 0..15
@@ -2181,6 +2262,16 @@ void silu_mul_bf16_kernel(
 }
 
 __global__ __launch_bounds__(256)
+void relu_clamp16_sqr_bf16_kernel(
+    __nv_bfloat16* __restrict__ values, size_t n)
+{
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float z = __bfloat162float(values[idx]);
+    values[idx] = __float2bfloat16(relu_clamp16_sqr_device(z));
+}
+
+__global__ __launch_bounds__(256)
 void scatter_weighted_add_bf16_to_f32_kernel(
     const __nv_bfloat16* __restrict__ src,
     const int32_t* __restrict__ tok_idx,
@@ -2797,6 +2888,42 @@ void launch_ggml_moe_down_accum_m1(
                        d_down_ptrs, d_weights, inter_f32, y_out_f32, num_active, H, FF, add_to_y, d_num_active, stream);
 }
 
+void launch_ggml_moe_up_relu2_m1(
+    uint32_t up_type,
+    const void* const* d_up_ptrs,
+    const float* d_x,
+    float* d_inter,
+    int K_active, int FF, int D_in,
+    cudaStream_t stream,
+    const int32_t* d_num_active)
+{
+    if (K_active <= 0 || FF <= 0 || D_in <= 0) return;
+    DISPATCH_GGML_TYPE(up_type, launch_moe_gate_only_impl,
+                       d_up_ptrs, d_x, d_inter, K_active, D_in, FF, d_num_active, stream);
+    const size_t max_n = size_t(K_active) * size_t(FF);
+    const int blocks = int((max_n + 255) / 256);
+    relu_clamp16_sqr_f32_kernel<<<blocks, 256, 0, stream>>>(
+        d_inter, K_active, FF, d_num_active);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_ggml_moe_down_weighted_m1(
+    uint32_t down_type,
+    const void* const* d_down_ptrs,
+    const float* d_inter,
+    const float* d_weights,
+    float* d_out,
+    int K_active, int D_out, int FF,
+    bool accum_into_out,
+    cudaStream_t stream,
+    const int32_t* d_num_active)
+{
+    if (K_active <= 0 || D_out <= 0 || FF <= 0) return;
+    DISPATCH_GGML_TYPE(down_type, launch_moe_down_impl,
+                       d_down_ptrs, d_weights, d_inter, d_out, K_active, D_out, FF,
+                       accum_into_out, d_num_active, stream);
+}
+
 void launch_ggml_moe_expert_multi_m(
     uint32_t gate_type, const void* gate_dev,
     uint32_t up_type,   const void* up_dev,
@@ -2870,6 +2997,80 @@ void launch_ggml_moe_expert_multi_m(
     // 5. Weighted scatter-add into y_out_f32[tok_idx[t], :]
     scatter_weighted_add_bf16_to_f32_kernel<<<int((x_n + 255) / 256), 256, 0, stream>>>(
         x_g, d_tok_idx, d_tok_weight, y_out_f32, cnt, H);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+void launch_ggml_moe_expert_multi_m_relu2(
+    uint32_t up_type, const void* d_up,
+    uint32_t down_type, const void* d_down,
+    const float* d_x_all, float* d_out_all,
+    const int32_t* d_tok_indices, const float* d_tok_weights,
+    int num_toks, int D, int FF,
+    __nv_bfloat16* d_bf16_scratch, float* d_f32_scratch,
+    cublasHandle_t cublas, cudaStream_t stream)
+{
+    if (num_toks <= 0 || D <= 0 || FF <= 0) return;
+
+    // Direct-quant FP32 path for small token counts. The FP32 scratch holds
+    // the raw up projection until the activation has been applied in place.
+    if (num_toks <= 8) {
+        DISPATCH_GGML_TYPE(up_type, launch_moe_proj_small_impl,
+                           d_up, d_x_all, d_tok_indices, d_f32_scratch,
+                           num_toks, D, FF, false, stream);
+        const size_t n = size_t(num_toks) * size_t(FF);
+        relu_clamp16_sqr_f32_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(
+            d_f32_scratch, num_toks, FF, nullptr);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+        DISPATCH_GGML_TYPE(down_type, launch_moe_down_scatter_small_impl,
+                           d_down, d_f32_scratch, d_tok_indices, d_tok_weights,
+                           d_out_all, num_toks, D, FF, stream);
+        return;
+    }
+
+    // BF16 cuBLAS path. Scratch layout:
+    //   x_bf16 [num_toks, D] (reused for the down output)
+    //   up_bf16 [num_toks, FF]
+    //   w_buf [D * FF] (reused for up and down weights)
+    __nv_bfloat16* x_bf16 = d_bf16_scratch;
+    __nv_bfloat16* up_bf16 = x_bf16 + size_t(num_toks) * size_t(D);
+    __nv_bfloat16* w_buf = up_bf16 + size_t(num_toks) * size_t(FF);
+
+    cublasStatus_t st = cublasSetStream(cublas, stream);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("launch_ggml_moe_expert_multi_m_relu2: cublasSetStream failed");
+    }
+
+    const size_t x_n = size_t(num_toks) * size_t(D);
+    gather_rows_f32_to_bf16_kernel<<<int((x_n + 255) / 256), 256, 0, stream>>>(
+        d_x_all, d_tok_indices, x_bf16, num_toks, D);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    const float alpha = 1.0f, beta = 0.0f;
+    launch_ggml_dequant_bf16(up_type, d_up, w_buf, FF, D, stream);
+    st = cublasGemmEx(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N, FF, num_toks, D, &alpha,
+        w_buf, CUDA_R_16BF, D, x_bf16, CUDA_R_16BF, D, &beta,
+        up_bf16, CUDA_R_16BF, FF, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("launch_ggml_moe_expert_multi_m_relu2: up GEMM failed");
+    }
+
+    const size_t f_n = size_t(num_toks) * size_t(FF);
+    relu_clamp16_sqr_bf16_kernel<<<int((f_n + 255) / 256), 256, 0, stream>>>(
+        up_bf16, f_n);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+
+    launch_ggml_dequant_bf16(down_type, d_down, w_buf, D, FF, stream);
+    st = cublasGemmEx(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, num_toks, FF, &alpha,
+        w_buf, CUDA_R_16BF, FF, up_bf16, CUDA_R_16BF, FF, &beta,
+        x_bf16, CUDA_R_16BF, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("launch_ggml_moe_expert_multi_m_relu2: down GEMM failed");
+    }
+
+    scatter_weighted_add_bf16_to_f32_kernel<<<int((x_n + 255) / 256), 256, 0, stream>>>(
+        x_bf16, d_tok_indices, d_tok_weights, d_out_all, num_toks, D);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
