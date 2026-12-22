@@ -278,6 +278,7 @@ bool MappedHostExpertStore::init(int device_id, const MappedExpertLayout& layout
     uint8_t* slab_u8 = static_cast<uint8_t*>(region_.ptr);
     bool reg_ok = true;
     for (const auto& [off, len] : chunks) {
+        if (len == 0) continue;  // absent tensors (notably gate_bytes == 0) own no registration
         void* chunk_ptr = slab_u8 + off;
         cudaError_t reg = cudaHostRegister(
             chunk_ptr, len, cudaHostRegisterMapped | cudaHostRegisterPortable);
@@ -365,8 +366,9 @@ void MappedHostExpertStore::release() {
 const uint8_t* MappedHostExpertStore::host_expert_ptr(int layer, int expert,
                                                       MoeTensorKind kind) const {
     if (!initialized() || !valid_layer(layer) || expert < 0 ||
-        expert >= layout_.num_experts || !valid_kind(kind)) {
-        return nullptr;
+        expert >= layout_.num_experts || !valid_kind(kind) ||
+        layout_.layer_bytes(layer, kind) == 0) {
+        return nullptr;  // an absent tensor has no host or device address
     }
     return static_cast<const uint8_t*>(region_.ptr) + offset_of(layer, expert, kind);
 }
@@ -380,7 +382,7 @@ const uint8_t* MappedHostExpertStore::device_expert_ptr(int layer, int expert,
                                                         MoeTensorKind kind) const {
     if (!zero_copy_mapped_ || d_slab_ == nullptr) return nullptr;
     if (!valid_layer(layer) || expert < 0 || expert >= layout_.num_experts ||
-        !valid_kind(kind)) {
+        !valid_kind(kind) || layout_.layer_bytes(layer, kind) == 0) {
         return nullptr;
     }
     return d_slab_ + offset_of(layer, expert, kind);
@@ -388,7 +390,10 @@ const uint8_t* MappedHostExpertStore::device_expert_ptr(int layer, int expert,
 
 const uint8_t* MappedHostExpertStore::device_layer_base(int layer, MoeTensorKind kind) const {
     if (!zero_copy_mapped_ || d_slab_ == nullptr) return nullptr;
-    if (!valid_layer(layer) || !valid_kind(kind)) return nullptr;
+    if (!valid_layer(layer) || !valid_kind(kind) ||
+        layout_.layer_bytes(layer, kind) == 0) {
+        return nullptr;  // zero-sized tensors must never alias the next tensor
+    }
     return d_slab_ + offset_of(layer, 0, kind);
 }
 

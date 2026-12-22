@@ -19,6 +19,7 @@ enum class ModelArch : uint8_t {
     Inkling2_Loop = 1,
     Qwen4Exp      = 2,
     DeepSeekV41   = 3,
+    NemoChonk     = 4,
 };
 
 // If `model_path` is a directory containing a GGUF checkpoint (ignoring dspark/mmproj auxiliary GGUFs),
@@ -73,6 +74,9 @@ inline ModelArch detect_model_arch(const std::string& model_path) {
         const std::string arch = GgufLoader::peek_architecture(resolved);
         if (arch == "qwen4exp") {
             return ModelArch::Qwen4Exp;
+        }
+        if (arch == "nemochonk") {
+            return ModelArch::NemoChonk;
         }
         return ModelArch::Inkling2_Loop;
     }

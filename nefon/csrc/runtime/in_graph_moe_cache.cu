@@ -166,6 +166,12 @@ void launch_moe_cache_fill_tensor(
         const MoeCacheFill* d_fills, const int32_t* d_n_fills,
         size_t host_stride, size_t bank_stride, size_t copy_bytes,
         int fill_ctas, cudaStream_t stream) {
+    // Zero-sized tensors have no source or destination allocation. Do not turn
+    // their null pointers into kernel arguments (or alias another tensor's bank).
+    if (copy_bytes == 0 || d_host_layer_bases == nullptr || d_bank == nullptr ||
+        d_fills == nullptr || d_n_fills == nullptr) {
+        return;
+    }
     if (fill_ctas <= 0) fill_ctas = 4;  // empirical PCIe Gen4 sweet spot (plan: 4 CTAs)
     const int threads = 256;
     moe_cache_fill_ldcs_kernel<<<fill_ctas, threads, 0, stream>>>(
@@ -198,11 +204,14 @@ void launch_moe_cache_fill_split_join(
     const size_t copy_u_bytes  = (layer_id >= 0) ? L.layer_bytes(layer_id, MoeTensorKind::Up)    : L.bytes(MoeTensorKind::Up);
     const size_t copy_d_bytes  = (layer_id >= 0) ? L.layer_bytes(layer_id, MoeTensorKind::Down)  : L.bytes(MoeTensorKind::Down);
 
-    // 1. fill(Gate) + fill(Up) -> record ev_gu_done.
-    launch_moe_cache_fill_tensor(d_gate_bases, d_bank_gate, d_fills, d_n_fills,
-                                 host_g_stride,
-                                 L.stride(MoeTensorKind::Gate),
-                                 copy_g_bytes, fill_ctas, stream_fill);
+    // 1. fill(Gate) + fill(Up) -> record ev_gu_done. An absent gate is a
+    // completed no-op, not a zero-byte copy through an aliased non-null base.
+    if (copy_g_bytes > 0) {
+        launch_moe_cache_fill_tensor(d_gate_bases, d_bank_gate, d_fills, d_n_fills,
+                                     host_g_stride,
+                                     L.stride(MoeTensorKind::Gate),
+                                     copy_g_bytes, fill_ctas, stream_fill);
+    }
     launch_moe_cache_fill_tensor(d_up_bases, d_bank_up, d_fills, d_n_fills,
                                  host_u_stride,
                                  L.stride(MoeTensorKind::Up),
@@ -770,9 +779,11 @@ void InGraphMoeCache::init(const MoeCacheConfig& cfg,
                 ") < required (" + std::to_string(need) + ")");
         }
         uint8_t* base = static_cast<uint8_t*>(vram_bank_base);
-        d_bank_gate_  = base;
-        d_bank_up_    = base + g_sz;
-        d_bank_down_  = base + g_sz + u_sz;
+        // g_sz == 0 means the tensor kind is absent. Keep its bank as null rather
+        // than exposing base, which would alias the first Up slot.
+        d_bank_gate_  = (g_sz > 0) ? base : nullptr;
+        d_bank_up_    = (u_sz > 0) ? base + g_sz : nullptr;
+        d_bank_down_  = (d_sz > 0) ? base + g_sz + u_sz : nullptr;
     }
 
     // Policy state (zero runtime cudaMalloc after init()).
@@ -918,7 +929,8 @@ void InGraphMoeCache::launch_assign(int layer_id, const int32_t* d_topk_ids,
 
 void InGraphMoeCache::launch_fill_async(cudaStream_t compute_stream, int layer_id) {
     (void)compute_stream;
-    if (!store_ || !d_bank_gate_) return;
+    // Gate is optional for NemoChonk; Up/Down are the required MoE payload banks.
+    if (!store_ || !d_bank_up_ || !d_bank_down_) return;
     HF_CUDA_CHECK(cudaStreamWaitEvent(stream_fill_, ev_assign_done_, 0));
     launch_moe_cache_fill_split_join(
         *store_,
@@ -1008,7 +1020,7 @@ void InGraphMoeCache::end_prefill_borrow(cudaStream_t stream) {
 void InGraphMoeCache::stream_prefill_layer(int layer_id,
         const int32_t* h_unique_experts, int n_unique,
         const PrefillWaveCallback& cb, cudaStream_t compute_stream) {
-    if (!store_ || !d_bank_gate_ || n_unique <= 0 || !cb.run_wave) return;
+    if (!store_ || !d_bank_up_ || !d_bank_down_ || n_unique <= 0 || !cb.run_wave) return;
     const int N = cfg_.num_slots;
     const int E = cfg_.num_experts;
     const int borrow = borrow_slots_ > 0 ? borrow_slots_ : (N / 3);
@@ -1056,9 +1068,12 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
             const int e = head_hits[i + w];
             exp_ids[w] = e;
             const int slot = h_map[e];
-            g_ptrs[w] = d_gate + static_cast<size_t>(slot) * gs;
-            u_ptrs[w] = d_up   + static_cast<size_t>(slot) * us;
-            d_ptrs[w] = d_down + static_cast<size_t>(slot) * ds;
+            const size_t gb = lay.layer_bytes(layer_id, hf::MoeTensorKind::Gate);
+            const size_t ub = lay.layer_bytes(layer_id, hf::MoeTensorKind::Up);
+            const size_t db = lay.layer_bytes(layer_id, hf::MoeTensorKind::Down);
+            g_ptrs[w] = (gb > 0 && d_gate) ? d_gate + static_cast<size_t>(slot) * gs : nullptr;
+            u_ptrs[w] = (ub > 0 && d_up) ? d_up + static_cast<size_t>(slot) * us : nullptr;
+            d_ptrs[w] = (db > 0 && d_down) ? d_down + static_cast<size_t>(slot) * ds : nullptr;
         }
         cb.run_wave(exp_ids, g_ptrs, u_ptrs, d_ptrs, count, nullptr, compute_stream);
     }
@@ -1088,15 +1103,21 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
             const size_t gb = lay.layer_bytes(layer_id, hf::MoeTensorKind::Gate);
             const size_t ub = lay.layer_bytes(layer_id, hf::MoeTensorKind::Up);
             const size_t db = lay.layer_bytes(layer_id, hf::MoeTensorKind::Down);
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_gate + static_cast<size_t>(slot) * gs,
-                                          hg, gb, cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_up + static_cast<size_t>(slot) * us,
-                                          hu, ub, cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_down + static_cast<size_t>(slot) * ds,
-                                          hd, db, cudaMemcpyHostToDevice, compute_stream));
-            g_ptrs[w] = d_gate + static_cast<size_t>(slot) * gs;
-            u_ptrs[w] = d_up   + static_cast<size_t>(slot) * us;
-            d_ptrs[w] = d_down + static_cast<size_t>(slot) * ds;
+            if (gb > 0 && hg && d_gate) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_gate + static_cast<size_t>(slot) * gs,
+                                              hg, gb, cudaMemcpyHostToDevice, compute_stream));
+            }
+            if (ub > 0 && hu && d_up) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_up + static_cast<size_t>(slot) * us,
+                                              hu, ub, cudaMemcpyHostToDevice, compute_stream));
+            }
+            if (db > 0 && hd && d_down) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_down + static_cast<size_t>(slot) * ds,
+                                              hd, db, cudaMemcpyHostToDevice, compute_stream));
+            }
+            g_ptrs[w] = (gb > 0 && d_gate) ? d_gate + static_cast<size_t>(slot) * gs : nullptr;
+            u_ptrs[w] = (ub > 0 && d_up) ? d_up + static_cast<size_t>(slot) * us : nullptr;
+            d_ptrs[w] = (db > 0 && d_down) ? d_down + static_cast<size_t>(slot) * ds : nullptr;
         }
 
         HF_CUDA_CHECK(cudaEventRecord(ev_down_done_, compute_stream));
