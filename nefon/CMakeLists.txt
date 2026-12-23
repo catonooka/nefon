@@ -199,6 +199,7 @@ if(BUILD_TESTING)
             tests/test_qwen4exp_moe_cache_parity.cu
             tests/test_nemochonk_config_and_cache.cu
             tests/test_nemochonk_hc_ffn.cu
+            tests/test_nemochonk_gdp3.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -304,6 +305,12 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_hc_ffn PRIVATE nefon_core)
     add_test(NAME nemochonk_hc_ffn COMMAND test_nemochonk_hc_ffn)
     set_tests_properties(nemochonk_hc_ffn PROPERTIES LABELS "gpu")
+    # NemoChonk native rectangular GDP3 kernels, rollback history and graph replay
+    # (GPU, synthetic tensors, < 24 MiB VRAM).
+    add_executable(test_nemochonk_gdp3 tests/test_nemochonk_gdp3.cu)
+    target_link_libraries(test_nemochonk_gdp3 PRIVATE nefon_core)
+    add_test(NAME nemochonk_gdp3 COMMAND test_nemochonk_gdp3)
+    set_tests_properties(nemochonk_gdp3 PROPERTIES LABELS "gpu")
     # Standalone PCIe roofline & single-CUDA-Graph Zipf-85% micro-benchmark (not registered in CTest).
     add_executable(bench_chonk_moe_cache tests/bench_chonk_moe_cache.cu)
     target_link_libraries(bench_chonk_moe_cache PRIVATE nefon_core)
