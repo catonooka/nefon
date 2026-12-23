@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 namespace hf::nemochonk {
@@ -74,5 +75,57 @@ void launch_gdp3_rollback(
     float* d_state, const float* d_state_hist,
     float* d_conv_state, const float* d_conv_hist, int accept_idx,
     size_t state_floats, size_t conv_floats, cudaStream_t stream);
+
+// NemoChonk NoPE multi-query attention and Lightning Indexer.
+// INT8 rows contain 256 signed codes followed by one FP32 row scale.
+// KVarN uses the existing 128-token packed tile layout; the remaining tail is
+// staged as two BF16 tiles and compacted asynchronously by the append launch.
+enum class NemoChonkKvMode { INT8, KVARN_K4V4, KVARN_K4V2 };
+
+struct NemoChonkKvCache {
+    void* k = nullptr;                 // INT8 [capacity, D + 1] rows
+    void* v = nullptr;                 // INT8 [capacity, D + 1] rows
+    uint8_t* packed = nullptr;         // KVarN packed full tiles
+    __nv_bfloat16* tail_k = nullptr;   // two staged BF16 K tiles
+    __nv_bfloat16* tail_v = nullptr;   // two staged BF16 V tiles
+    float* rot_scratch = nullptr;      // two [128, D] FP32 rotation workspaces
+    int32_t* state = nullptr;          // number of compacted KVarN tiles
+    int capacity_tokens = 0;
+    int staging_tiles = 2;
+};
+
+void launch_mqa_append_kv(
+    const float* d_k, const float* d_v, NemoChonkKvCache cache,
+    int M, int D, NemoChonkKvMode mode, int past_len, cudaStream_t stream);
+void launch_mqa_append_kv(
+    const float* d_k, const float* d_v, NemoChonkKvCache cache,
+    int M, int D, NemoChonkKvMode mode, const int32_t* d_past_len, cudaStream_t stream);
+
+void launch_mqa_nope_attend(
+    const float* d_q, float* d_out, NemoChonkKvCache cache, const int32_t* d_topk_idx,
+    int M, int N_q, int D, int top_k, NemoChonkKvMode mode,
+    int past_len, cudaStream_t stream);
+void launch_mqa_nope_attend(
+    const float* d_q, float* d_out, NemoChonkKvCache cache, const int32_t* d_topk_idx,
+    int M, int N_q, int D, int top_k, NemoChonkKvMode mode,
+    const int32_t* d_past_len, cudaStream_t stream);
+
+void launch_indexer_write_k(
+    const float* d_k_idx_f32, __half* d_k_cache,
+    int M, int past_len, int D_idx, cudaStream_t stream);
+void launch_indexer_write_k(
+    const float* d_k_idx_f32, __half* d_k_cache,
+    int M, const int32_t* d_past_len, int D_idx, cudaStream_t stream);
+
+void launch_indexer_score_and_topk(
+    const float* d_q_idx, const float* d_w_idx, const __half* d_k_cache,
+    int32_t* d_topk_idx, float* d_scores,
+    int M, int past_len, int D_idx, int H_idx, int top_k, cudaStream_t stream);
+void launch_indexer_score_and_topk(
+    const float* d_q_idx, const float* d_w_idx, const __half* d_k_cache,
+    int32_t* d_topk_idx, float* d_scores,
+    int M, const int32_t* d_past_len, int D_idx, int H_idx, int top_k, cudaStream_t stream);
+
+void launch_mqa_advance_past_len(int32_t* d_past_len, int M, cudaStream_t stream);
 
 } // namespace hf::nemochonk

@@ -86,6 +86,7 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_engine.cu
     csrc/qwen4exp/qwen4exp_draft.cu
     csrc/nemochonk/nemochonk_kernels.cu
+    csrc/nemochonk/nemochonk_mqa_indexer.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -311,6 +312,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_gdp3 PRIVATE nefon_core)
     add_test(NAME nemochonk_gdp3 COMMAND test_nemochonk_gdp3)
     set_tests_properties(nemochonk_gdp3 PROPERTIES LABELS "gpu")
+    # NemoChonk dense/sparse NoPE MQA + causal Lightning Indexer (GPU, < 32 MiB VRAM).
+    add_executable(test_nemochonk_mqa_indexer tests/test_nemochonk_mqa_indexer.cu)
+    target_link_libraries(test_nemochonk_mqa_indexer PRIVATE nefon_core)
+    add_test(NAME nemochonk_mqa_indexer COMMAND test_nemochonk_mqa_indexer)
+    set_tests_properties(nemochonk_mqa_indexer PROPERTIES LABELS "gpu")
     # Standalone PCIe roofline & single-CUDA-Graph Zipf-85% micro-benchmark (not registered in CTest).
     add_executable(bench_chonk_moe_cache tests/bench_chonk_moe_cache.cu)
     target_link_libraries(bench_chonk_moe_cache PRIVATE nefon_core)
@@ -406,6 +412,7 @@ if(BUILD_TESTING)
         set_source_files_properties(tests/test_inkling2_moe.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_inkling2_engine.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_kvarn_kv.cu PROPERTIES LANGUAGE HIP)
+        set_source_files_properties(tests/test_nemochonk_mqa_indexer.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_ggml_quants.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_mxfp4_quants.cu PROPERTIES LANGUAGE HIP)
         set_source_files_properties(tests/test_qwen4exp_draft.cu PROPERTIES LANGUAGE HIP)
