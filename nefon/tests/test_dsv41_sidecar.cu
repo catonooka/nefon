@@ -169,6 +169,69 @@ int main() {
         cudaFree(d_W); cudaFree(d_mb); cudaFree(d_mA); cudaFree(d_mB); cudaFree(d_gate); cudaFree(d_ym);
     }
 
+    // Test 6: 4-Head Domain-Gated SiLU LoRA-MoE (K=4, r=24 => Rtot=96 <= kMaxRank=128) parity vs FP64 reference
+    {
+        const int K = 4, r_h = 24, Rtot = K * r_h;
+        const float tau = 0.25f, sc_m = 1.0f;
+        std::vector<half> h_W(K * H), h_mA(Rtot * H), h_mB(H * Rtot);
+        std::vector<float> h_mb = {0.10f, -0.20f, 0.05f, 0.30f};
+        for (size_t i = 0; i < h_W.size(); ++i)  h_W[i]  = __float2half_rn(0.025f * std::sin(0.007f * i + 0.5f));
+        for (size_t i = 0; i < h_mA.size(); ++i) h_mA[i] = __float2half_rn(0.04f * std::cos(0.009f * i - 0.3f));
+        for (size_t i = 0; i < h_mB.size(); ++i) h_mB[i] = __float2half_rn(0.03f * std::sin(0.011f * i + 0.2f));
+
+        half *d_W = nullptr, *d_mA = nullptr, *d_mB = nullptr;
+        float *d_mb = nullptr, *d_gate = nullptr, *d_mid4 = nullptr, *d_ym = nullptr;
+        cudaMalloc(&d_W, h_W.size() * sizeof(half));
+        cudaMalloc(&d_mb, h_mb.size() * sizeof(float));
+        cudaMalloc(&d_mA, h_mA.size() * sizeof(half));
+        cudaMalloc(&d_mB, h_mB.size() * sizeof(half));
+        cudaMalloc(&d_gate, M * K * sizeof(float));
+        cudaMalloc(&d_mid4, M * Rtot * sizeof(float));
+        cudaMalloc(&d_ym, M * H * sizeof(float));
+        cudaMemcpy(d_W, h_W.data(), h_W.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_mb, h_mb.data(), h_mb.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_mA, h_mA.data(), h_mA.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_mB, h_mB.data(), h_mB.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemset(d_ym, 0, M * H * sizeof(float));
+
+        launch_dsv41_sidecar_moe_lora_add(d_x, d_W, d_mb, d_mA, d_mB, d_gate, d_mid4, d_ym,
+                                          M, H, K, r_h, tau, sc_m, 1.0f, nullptr, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<float> got_m(M * H);
+        cudaMemcpy(got_m.data(), d_ym, M * H * sizeof(float), cudaMemcpyDeviceToHost);
+
+        double max_err_m = 0.0;
+        for (int m = 0; m < M; ++m) {
+            double logits[4], mx = -1e30;
+            for (int kk = 0; kk < K; ++kk) {
+                double dot = 0.0;
+                for (int i = 0; i < H; ++i) dot += (double)__half2float(h_x[m * H + i]) * (double)__half2float(h_W[kk * H + i]);
+                logits[kk] = (dot + h_mb[kk]) / tau;
+                mx = std::max(mx, logits[kk]);
+            }
+            double ex[4], sm = 0.0;
+            for (int kk = 0; kk < K; ++kk) { ex[kk] = std::exp(logits[kk] - mx); sm += ex[kk]; }
+            double g[4];
+            for (int kk = 0; kk < K; ++kk) g[kk] = ex[kk] / sm;
+
+            std::vector<double> mid_ref(Rtot, 0.0);
+            for (int j = 0; j < Rtot; ++j) {
+                double dot = 0.0;
+                for (int i = 0; i < H; ++i) dot += (double)__half2float(h_x[m * H + i]) * (double)__half2float(h_mA[j * H + i]);
+                double act = dot / (1.0 + std::exp(-dot));
+                mid_ref[j] = act * g[j / r_h] * sc_m;
+            }
+            for (int i = 0; i < H; ++i) {
+                double ref = 0.0;
+                for (int j = 0; j < Rtot; ++j) ref += mid_ref[j] * (double)__half2float(h_mB[i * Rtot + j]);
+                max_err_m = std::max(max_err_m, std::fabs(got_m[m * H + i] - ref));
+            }
+        }
+        std::printf("[test_dsv41_sidecar] 4-Head LoRA-MoE (K=4, r=24) max_err=%.3e\n", max_err_m);
+        check(max_err_m < 1e-4, "4-Head Domain-Gated LoRA-MoE (K=4, r=24) matches FP64 reference (<1e-4)");
+        cudaFree(d_W); cudaFree(d_mb); cudaFree(d_mA); cudaFree(d_mB); cudaFree(d_gate); cudaFree(d_mid4); cudaFree(d_ym);
+    }
+
     cudaFree(d_x); cudaFree(d_A); cudaFree(d_B); cudaFree(d_mid); cudaFree(d_y); cudaFree(d_a);
     cudaFree(d_U); cudaFree(d_h);
     return g_fail ? 1 : 0;
