@@ -85,6 +85,7 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_moe.cu
     csrc/qwen4exp/qwen4exp_engine.cu
     csrc/qwen4exp/qwen4exp_draft.cu
+    csrc/nemochonk/nemochonk_kernels.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -197,6 +198,7 @@ if(BUILD_TESTING)
             tests/test_hyperfold_moe_cache_fit.cu tests/bench_chonk_moe_cache.cu
             tests/test_qwen4exp_moe_cache_parity.cu
             tests/test_nemochonk_config_and_cache.cu
+            tests/test_nemochonk_hc_ffn.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -296,6 +298,12 @@ if(BUILD_TESTING)
     add_executable(test_nemochonk_tokenizer_chat tests/test_nemochonk_tokenizer_chat.cpp)
     target_link_libraries(test_nemochonk_tokenizer_chat PRIVATE nefon_core)
     add_test(NAME nemochonk_tokenizer_chat COMMAND test_nemochonk_tokenizer_chat)
+    # NemoChonk Hyper-Connections / activation / norm kernels + CUDA Graph replay
+    # (GPU, synthetic tensors, < 12 MiB VRAM).
+    add_executable(test_nemochonk_hc_ffn tests/test_nemochonk_hc_ffn.cu)
+    target_link_libraries(test_nemochonk_hc_ffn PRIVATE nefon_core)
+    add_test(NAME nemochonk_hc_ffn COMMAND test_nemochonk_hc_ffn)
+    set_tests_properties(nemochonk_hc_ffn PROPERTIES LABELS "gpu")
     # Standalone PCIe roofline & single-CUDA-Graph Zipf-85% micro-benchmark (not registered in CTest).
     add_executable(bench_chonk_moe_cache tests/bench_chonk_moe_cache.cu)
     target_link_libraries(bench_chonk_moe_cache PRIVATE nefon_core)
