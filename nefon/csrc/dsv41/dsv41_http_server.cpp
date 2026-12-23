@@ -156,18 +156,43 @@ void apply_v4_effort_and_creative_policy(
     params.reasoning_effort = parse_request_effort_pct(req_body);
     const std::string utxt = extract_last_user_text_for_intent(req_body);
     const bool is_creative = detect_creative_intent(utxt);
-    const bool is_strict_or_code = [&]() {
-        std::string lo;
-        lo.reserve(utxt.size());
-        for (unsigned char c : utxt) lo.push_back(static_cast<char>(std::tolower(c)));
-        static const char* kStrict[] = {
-            "lục bát", "đường luật", "song thất", "thất ngôn", "sonnet",
-            "python", "webaudio", "web audio", "html", "javascript", ".wav", "wav ", "code", "script"
-        };
-        for (const char* k : kStrict) {
-            if (lo.find(k) != std::string::npos) return true;
+    std::string lo_u;
+    lo_u.reserve(utxt.size());
+    for (unsigned char c : utxt) lo_u.push_back(static_cast<char>(std::tolower(c)));
+
+    auto has_any_cue = [&](const char* const* cues, size_t n) -> bool {
+        for (size_t i = 0; i < n; ++i) {
+            if (lo_u.find(cues[i]) != std::string::npos) return true;
         }
         return false;
+    };
+
+    static const char* const kStrict[] = {
+        "lục bát", "đường luật", "song thất", "thất ngôn", "sonnet",
+        "python", "webaudio", "web audio", "html", "javascript", ".wav", "wav ", "code", "script"
+    };
+    const bool is_strict_or_code = has_any_cue(kStrict, sizeof(kStrict) / sizeof(kStrict[0]));
+
+    static const char* const kSpatialOrGame[] = {
+        "3d", "three.js", "three.module", "webgl", "shader", "mesh", "aabb", "scene", "building",
+        "house", "bridge", "pagoda", "lighthouse", "physics", "gravity", "collision", "overhang",
+        "raylib", "ebiten", "g3n", "golang", "game", "kiến trúc", "không gian", "vật lý", "ngôi nhà",
+        "cầu ", "mái ", "tầng ", "lơ lửng", "xuyên khối", "typography", "font", "finalize", "hoàn thiện",
+        "polish", "rã rời", "hud"
+    };
+    const bool is_spatial_or_game = has_any_cue(kSpatialOrGame, sizeof(kSpatialOrGame) / sizeof(kSpatialOrGame[0]));
+
+    static const char* const kVisualCritique[] = {
+        "critic", "critique", "audit", "inspect", "defect", "review", "forensic", "structural",
+        "kiểm tra", "giám định", "soi", "đánh giá", "lỗi", "render", "screenshot", "3d", "ui", "hud"
+    };
+    const bool is_visual_critique = has_images && has_any_cue(kVisualCritique, sizeof(kVisualCritique) / sizeof(kVisualCritique[0]));
+
+    // Only apply tool-mode deep thinking when the latest message is an actual user request (never slow down tool-result echo turns)
+    const bool last_is_user = [&]() {
+        if (!req_body.contains("messages") || !req_body["messages"].is_array() || req_body["messages"].empty()) return false;
+        const auto& last = req_body["messages"].back();
+        return last.is_object() && last.value("role", "") == "user";
     }();
 
     static const bool no_creative_samp = []() {
@@ -182,9 +207,19 @@ void apply_v4_effort_and_creative_policy(
         const char* e = std::getenv("NEFON_DSV41_NO_MIN_THINK");
         return (e && std::strcmp(e, "1") == 0);
     }();
-    if (!no_min_think && !has_tools && !has_images && params.started_in_thinking && params.reasoning_effort >= 90) {
-        if (is_creative || utxt.size() >= 145) {
-            const int target = (params.reasoning_effort >= 100) ? 500 : 200;
+    if (!no_min_think && params.started_in_thinking) {
+        if (!has_tools && !has_images && params.reasoning_effort >= 90) {
+            if (is_creative || is_spatial_or_game || utxt.size() >= 145) {
+                const int target = (params.reasoning_effort >= 100) ? 500 : 200;
+                params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
+            }
+        } else if (is_visual_critique && params.reasoning_effort >= 75) {
+            // V5 Visual-Structural Forensics Deep-Think (even when has_tools=true in dsh!)
+            const int target = (params.reasoning_effort >= 95) ? 340 : 260;
+            params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
+        } else if (has_tools && last_is_user && !has_images && is_spatial_or_game && params.reasoning_effort >= 90 && utxt.size() >= 120) {
+            // V5 Architectural / 3D / Physics / Go-Game / Finalize Deep-Think inside dsh (zero slowdown on simple bash/read-file!)
+            const int target = (params.reasoning_effort >= 100) ? 380 : 240;
             params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
         }
     }
@@ -196,6 +231,9 @@ void apply_v4_effort_and_creative_policy(
     if (!no_think_res && params.started_in_thinking && params.think_budget_tokens == 0 && params.max_tokens >= 512) {
         if (!has_tools && !has_images && params.reasoning_effort <= 25) {
             params.think_budget_tokens = 260;
+        } else if ((is_spatial_or_game || is_strict_or_code) && !has_images) {
+            // Reserve >= 60% of budget (e.g. >= 6,192 toks on 8K) so Three.js / Go game code NEVER truncates mid-file!
+            params.think_budget_tokens = std::min(2000, std::max(512, (params.max_tokens * 2) / 5));
         } else if (is_creative && !has_tools && !has_images) {
             params.think_budget_tokens = std::min(2200, std::max(512, (params.max_tokens * 3) / 5));
         } else {
