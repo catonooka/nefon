@@ -87,6 +87,7 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_draft.cu
     csrc/nemochonk/nemochonk_kernels.cu
     csrc/nemochonk/nemochonk_mqa_indexer.cu
+    csrc/nemochonk/nemochonk_moe.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -199,6 +200,7 @@ if(BUILD_TESTING)
             tests/test_hyperfold_moe_cache_fit.cu tests/bench_chonk_moe_cache.cu
             tests/test_qwen4exp_moe_cache_parity.cu
             tests/test_nemochonk_config_and_cache.cu
+            tests/test_nemochonk_moe_pool.cu
             tests/test_nemochonk_hc_ffn.cu
             tests/test_nemochonk_gdp3.cu
             PROPERTIES LANGUAGE HIP)
@@ -296,6 +298,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_config_and_cache PRIVATE nefon_core)
     add_test(NAME nemochonk_config_and_cache COMMAND test_nemochonk_config_and_cache)
     set_tests_properties(nemochonk_config_and_cache PROPERTIES LABELS "gpu")
+    # NemoChonk heterogeneous two-matrix MoE pool + cache/graph parity (GPU, < 48 MiB VRAM).
+    add_executable(test_nemochonk_moe_pool tests/test_nemochonk_moe_pool.cu)
+    target_link_libraries(test_nemochonk_moe_pool PRIVATE nefon_core)
+    add_test(NAME nemochonk_moe_pool COMMAND test_nemochonk_moe_pool)
+    set_tests_properties(nemochonk_moe_pool PROPERTIES LABELS "gpu")
     # NemoChonk tekken-num3 tokenizer + Mistral v15 chat encoder + GaaD-lite (CPU, 0 MiB VRAM).
     add_executable(test_nemochonk_tokenizer_chat tests/test_nemochonk_tokenizer_chat.cpp)
     target_link_libraries(test_nemochonk_tokenizer_chat PRIVATE nefon_core)
