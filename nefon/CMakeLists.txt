@@ -88,6 +88,8 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_kernels.cu
     csrc/nemochonk/nemochonk_mqa_indexer.cu
     csrc/nemochonk/nemochonk_moe.cu
+    csrc/nemochonk/nemochonk_engine.cu
+    csrc/nemochonk/nemochonk_engine_device.cu
 )
 
 set(NEFON_HOST_SOURCES
@@ -200,6 +202,7 @@ if(BUILD_TESTING)
             tests/test_hyperfold_moe_cache_fit.cu tests/bench_chonk_moe_cache.cu
             tests/test_qwen4exp_moe_cache_parity.cu
             tests/test_nemochonk_config_and_cache.cu
+            tests/test_nemochonk_engine_synthetic.cu
             tests/test_nemochonk_moe_pool.cu
             tests/test_nemochonk_hc_ffn.cu
             tests/test_nemochonk_gdp3.cu
@@ -298,6 +301,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_config_and_cache PRIVATE nefon_core)
     add_test(NAME nemochonk_config_and_cache COMMAND test_nemochonk_config_and_cache)
     set_tests_properties(nemochonk_config_and_cache PROPERTIES LABELS "gpu")
+    # NemoChonk end-to-end synthetic GGUF engine: prefill/decode/cache/graph.
+    add_executable(test_nemochonk_engine_synthetic tests/test_nemochonk_engine_synthetic.cu)
+    target_link_libraries(test_nemochonk_engine_synthetic PRIVATE nefon_core)
+    add_test(NAME nemochonk_engine_synthetic COMMAND test_nemochonk_engine_synthetic)
+    set_tests_properties(nemochonk_engine_synthetic PROPERTIES LABELS "gpu")
     # NemoChonk heterogeneous two-matrix MoE pool + cache/graph parity (GPU, < 48 MiB VRAM).
     add_executable(test_nemochonk_moe_pool tests/test_nemochonk_moe_pool.cu)
     target_link_libraries(test_nemochonk_moe_pool PRIVATE nefon_core)
