@@ -5,12 +5,38 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <cstdint>
+#include <cstdlib>
 
+#include "nontemporal_load.cuh"
 #include "hyperfold_config.hpp"
 #include "kvarn_kv.cuh"
 #include "model_weights.cuh"
 
 namespace hf {
+
+// Cached opt-in for streaming weight loads (NEFON_HIP_NONTEMPORAL_W, default 0).
+// Optional NEFON_HIP_NONTEMPORAL_MAX_M (default 7, clamped [1, 8]) caps M.
+// nt_override is a test hook: -1 = env + max-M rule, 0 = force cached, 1 = force NT.
+inline bool nefon_nontemporal_weight_loads(int M, int nt_override = -1) {
+    if (M > 8) return false;
+    if (nt_override >= 0) return nt_override != 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    static const bool enabled = []() {
+        const char* s = std::getenv("NEFON_HIP_NONTEMPORAL_W");
+        return s != nullptr && std::atoi(s) != 0;
+    }();
+    static const int max_m = []() {
+        const char* s = std::getenv("NEFON_HIP_NONTEMPORAL_MAX_M");
+        if (!s || !*s) return 7;
+        int v = std::atoi(s);
+        return v < 1 ? 1 : (v > 8 ? 8 : v);
+    }();
+    return enabled && M <= max_m;
+#else
+    (void)M;
+    return false;
+#endif
+}
 
 struct PhotonGdnLayerGate;
 struct QsaPhotonCoarseHooks;
@@ -135,7 +161,8 @@ void launch_exl3_linear_decode(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 void launch_exl3_linear_full_decode(
@@ -157,7 +184,8 @@ void launch_exl3_linear(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 // Regime B (M >= 32) Smem-staged 142-TFLOPS EXL3 mul1 Prefill GEMM with fused WHT-128 + svh epilogue.
@@ -224,7 +252,8 @@ void launch_exl3_linear_prerotated(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 // Fused multi-projection 6-bpw EXL3 linear sharing the same input x (M <= 8, count in 2..4).
@@ -249,7 +278,8 @@ void launch_exl3_multi_linear_6bit(
     void* scratch,
     const Exl3MultiProj6& spec,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 // Additive k-bit (4, 5, 6) multi-projection launcher (delegates 6-bit directly to launch_exl3_multi_linear_6bit).
@@ -357,7 +387,8 @@ void launch_moe_decode_verify(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int fuse_override = -1,
-    cublasHandle_t cublas = nullptr
+    cublasHandle_t cublas = nullptr,
+    int nt_override = -1
 );
 
 // General MoE forward (handles any M >= 1; chunks M > 8 into verified micro-batches until M2 Regime B)
@@ -372,7 +403,8 @@ void launch_moe_forward(
     cudaEvent_t ev_fork = nullptr,
     cudaEvent_t ev_join = nullptr,
     int fuse_override = -1,
-    cublasHandle_t cublas = nullptr
+    cublasHandle_t cublas = nullptr,
+    int nt_override = -1
 );
 
 // Test-only: runs M=1 Router GEMV + Top-8 epilogue (fuse_override: -1=env, 0=baseline, 1=fused).
@@ -417,7 +449,8 @@ void launch_gated_residual_mix(
     void* scratch,
     cublasHandle_t cublas,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int nt_override = -1
 );
 
 void launch_gated_residual_apply(
