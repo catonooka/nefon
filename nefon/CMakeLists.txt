@@ -203,6 +203,7 @@ if(BUILD_TESTING)
             tests/test_qwen4exp_moe_cache_parity.cu
             tests/test_nemochonk_config_and_cache.cu
             tests/test_nemochonk_engine_synthetic.cu
+            tests/test_nemochonk_prefix_photon.cu
             tests/test_nemochonk_moe_pool.cu
             tests/test_nemochonk_hc_ffn.cu
             tests/test_nemochonk_gdp3.cu
@@ -306,6 +307,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_engine_synthetic PRIVATE nefon_core)
     add_test(NAME nemochonk_engine_synthetic COMMAND test_nemochonk_engine_synthetic)
     set_tests_properties(nemochonk_engine_synthetic PROPERTIES LABELS "gpu")
+    # NemoChonk synthetic three-tier prefix/session/PHOTON state (CPU path, < 48 MiB VRAM).
+    add_executable(test_nemochonk_prefix_photon tests/test_nemochonk_prefix_photon.cu)
+    target_link_libraries(test_nemochonk_prefix_photon PRIVATE nefon_core)
+    add_test(NAME nemochonk_prefix_photon COMMAND test_nemochonk_prefix_photon)
+    set_tests_properties(nemochonk_prefix_photon PROPERTIES LABELS "gpu" TIMEOUT 300)
     # NemoChonk heterogeneous two-matrix MoE pool + cache/graph parity (GPU, < 48 MiB VRAM).
     add_executable(test_nemochonk_moe_pool tests/test_nemochonk_moe_pool.cu)
     target_link_libraries(test_nemochonk_moe_pool PRIVATE nefon_core)

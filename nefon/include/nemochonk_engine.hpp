@@ -23,6 +23,24 @@ struct NemoChonkEngineOptions {
     int moe_cache_capacity = 32;
     int encoder_layers = 0;
     int encoder_experts = 0;
+
+    // Task 9 stateful execution is opt-in.  The CPU state path is used whenever
+    // a snapshot/cache/session/PHOTON mode needs access to the recurrent state;
+    // force_cpu is also useful for deterministic synthetic reference runs.
+    bool force_cpu = false;
+    int prefix_cache_slots = 0;
+    size_t prefix_cache_mib = 0;
+    std::string prefix_spill_dir;
+    std::string ssd_kv_dir;  // compatibility alias for prefix_spill_dir
+    uint64_t prefix_spill_gb = 0;
+    std::string session_resume_dir;
+    uint64_t tenant_salt = 0;
+    uint64_t tenant_salt_hi = 0;
+
+    int photon_c = 1;
+    int photon_threshold = 0;
+    int photon_front_exact = 4;
+    int photon_tail_exact = 4;
 };
 
 struct NemoChonkEngineStats {
@@ -37,6 +55,15 @@ struct NemoChonkEngineStats {
     uint64_t cache_misses = 0;
     uint64_t prefix_hits = 0;
     uint64_t prefix_misses = 0;
+    uint64_t prefix_cache_hits = 0;
+    uint64_t prefix_cache_misses = 0;
+    uint64_t prefix_l3_hits = 0;
+    uint64_t prefix_l3_spills = 0;
+    uint64_t reused_tokens = 0;
+    uint64_t session_resume_hits = 0;
+    uint64_t session_resume_misses = 0;
+    uint64_t photon_compressed_tokens = 0;
+    size_t mqa_kv_len = 0;
     size_t vram_bytes = 0;
 };
 
@@ -65,6 +92,11 @@ public:
     const Stats& stats() const;
     int64_t seq_len() const;
     bool loaded() const;
+
+    void set_tenant_salt(uint64_t salt, uint64_t salt_hi = 0);
+    bool save_session(const std::string& dir = {});
+    bool restore_session(const std::string& dir = {});
+    bool load_session(const std::string& dir = {}) { return restore_session(dir); }
     const std::vector<float>& logits_cpu() const;
     const std::vector<float>& last_hidden_normed_device() const;
 
