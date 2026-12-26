@@ -154,7 +154,9 @@ void launch_dsv41_sidecar_moe_lora_add(
     float combined_scale,
     float scalar_alpha,
     const float* d_row_alphas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool mask_head3_all = false,
+    uint32_t mask_head3_row_bits = 0u
 );
 
 // Apply Runtime Unbound Activation Subspace Orthogonalization on h [M, hc, H]:
@@ -179,7 +181,9 @@ void apply_dsv41_sidecar_ffn(
     int M, int H, float tp_inv,
     float unbound_scalar_alpha,
     const float* d_row_alphas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool core_mask_head3_all = false,
+    uint32_t core_mask_head3_row_bits = 0u
 );
 
 // Helper: apply Unbound (Slot 1) orthogonal projection on h [M, hc, H] after FFN hc_post.

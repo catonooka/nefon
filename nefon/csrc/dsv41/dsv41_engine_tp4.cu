@@ -2560,7 +2560,10 @@ void Dsv41Engine::run_layer_range_tp4(
             }
 
             if (core_sidecar_.loaded || (unbound_sidecar_.loaded && solo_ub_alpha > 0.0f)) {
-                apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, b.x_f16, b.y_f32, T, H, 0.25f, solo_ub_alpha, nullptr, s);
+                const bool solo_vl_iso = has_vis_toks_ ||
+                    (active_slot_ >= 0 && active_slot_ < kMaxBatchSlots && slot_has_vision_[active_slot_] != 0);
+                apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, b.x_f16, b.y_f32, T, H, 0.25f,
+                                        solo_ub_alpha, nullptr, s, solo_vl_iso, 0u);
             }
             if (T <= Dsv41Tp4Comm::kMaxTokensFast) {
                 tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.h, b.f_post, b.f_comb, T, hc, s);
@@ -3668,6 +3671,16 @@ float Dsv41Engine::slot_unbound_alpha(int slot) const {
     return slot_unbound_alpha_[slot];
 }
 
+void Dsv41Engine::set_slot_has_vision(int slot, bool has_vis) {
+    if (slot < 0 || slot >= kMaxBatchSlots) return;
+    slot_has_vision_[slot] = has_vis ? 1u : 0u;
+}
+
+bool Dsv41Engine::slot_has_vision(int slot) const {
+    if (slot < 0 || slot >= kMaxBatchSlots) return false;
+    return slot_has_vision_[slot] != 0u;
+}
+
 void Dsv41Engine::reload_sidecar_tp4(
     bool update_core, const std::string& core_path,
     bool update_unbound, const std::string& unbound_path
@@ -4618,6 +4631,16 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     if (cur_flat_moe != last_flat_moe_) { invalidate_tp4_graphs(); last_flat_moe_ = cur_flat_moe; }
     const bool cap_taps = opts_.enable_dspark && weights_.num_mtp_layers() == 3 && tap_cap_ >= M_tot;
 
+    uint32_t vl_row_mask = 0u;
+    for (int b = 0; b < B; ++b) {
+        if (slot_has_vision_[slots_arr[b]] != 0u) {
+            for (int lt = 0; lt < slot_len[b]; ++lt) {
+                const int m = slot_off[b] + lt;
+                if (m < 32) vl_row_mask |= (1u << m);
+            }
+        }
+    }
+
     // 6. Parallel 4-GPU 40-layer ragged speculative forward
     run_tp4_parallel([&](int r) {
         auto& gb = gb_[r];
@@ -4920,7 +4943,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             }
             if (core_sidecar_.loaded || (any_unbound_dec && unbound_sidecar_.loaded)) {
                 apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, gb.x_f16, gb.y_f32, M_pad, H, 0.25f,
-                                        0.0f, (any_unbound_dec && unbound_sidecar_.loaded) ? gb.d_row_alphas : nullptr, s);
+                                        0.0f, (any_unbound_dec && unbound_sidecar_.loaded) ? gb.d_row_alphas : nullptr, s,
+                                        false, vl_row_mask);
             }
             tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_pad, hc, s);
             if (any_unbound_dec && unbound_sidecar_.loaded) {

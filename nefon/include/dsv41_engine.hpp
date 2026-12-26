@@ -231,6 +231,8 @@ public:
     void set_active_slot(int slot);
     void set_slot_unbound_alpha(int slot, float alpha);
     float slot_unbound_alpha(int slot) const;
+    void set_slot_has_vision(int slot, bool has_vis);
+    bool slot_has_vision(int slot) const;
     struct SidecarStatus {
         uint64_t epoch = 0;
         std::string core_path;
@@ -580,6 +582,7 @@ private:
     Dsv41SidecarSlot unbound_sidecar_;
     uint64_t sidecar_epoch_ = 0;
     float    slot_unbound_alpha_[kMaxBatchSlots] = {};
+    uint8_t  slot_has_vision_[kMaxBatchSlots] = {};
     uint64_t slot_mode_salt_[kMaxBatchSlots] = {};
     uint64_t live_slot_kv_salt_[kMaxBatchSlots] = {};
     static uint64_t compute_mode_salt(uint64_t epoch, float unbound_alpha);

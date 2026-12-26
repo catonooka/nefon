@@ -229,6 +229,45 @@ int main() {
         }
         std::printf("[test_dsv41_sidecar] 4-Head LoRA-MoE (K=4, r=24) max_err=%.3e\n", max_err_m);
         check(max_err_m < 1e-4, "4-Head Domain-Gated LoRA-MoE (K=4, r=24) matches FP64 reference (<1e-4)");
+
+        // Test 7: 4-Head LoRA-MoE Vision-Isolated Head-3 Per-Row Masking (even rows drop Head 3, odd rows keep K=4)
+        const uint32_t vl_bits = 0x55555555u; // rows 0, 2, ... masked to K_eff=3
+        cudaMemset(d_ym, 0, M * H * sizeof(float));
+        launch_dsv41_sidecar_moe_lora_add(d_x, d_W, d_mb, d_mA, d_mB, d_gate, d_mid4, d_ym,
+                                          M, H, K, r_h, tau, sc_m, 1.0f, nullptr, 0, false, vl_bits);
+        cudaDeviceSynchronize();
+        cudaMemcpy(got_m.data(), d_ym, M * H * sizeof(float), cudaMemcpyDeviceToHost);
+
+        double max_err_vl = 0.0;
+        for (int m = 0; m < M; ++m) {
+            const int Ke = (((vl_bits >> m) & 1u) != 0u) ? 3 : 4;
+            double logits[4] = {}, mx = -1e30;
+            for (int kk = 0; kk < Ke; ++kk) {
+                double dot = 0.0;
+                for (int i = 0; i < H; ++i) dot += (double)__half2float(h_x[m * H + i]) * (double)__half2float(h_W[kk * H + i]);
+                logits[kk] = (dot + h_mb[kk]) / tau;
+                mx = std::max(mx, logits[kk]);
+            }
+            double ex[4] = {}, sm = 0.0;
+            for (int kk = 0; kk < Ke; ++kk) { ex[kk] = std::exp(logits[kk] - mx); sm += ex[kk]; }
+            double g[4] = {};
+            for (int kk = 0; kk < Ke; ++kk) g[kk] = ex[kk] / sm;
+
+            std::vector<double> mid_ref(Rtot, 0.0);
+            for (int j = 0; j < Rtot; ++j) {
+                double dot = 0.0;
+                for (int i = 0; i < H; ++i) dot += (double)__half2float(h_x[m * H + i]) * (double)__half2float(h_mA[j * H + i]);
+                double act = dot / (1.0 + std::exp(-dot));
+                mid_ref[j] = act * g[j / r_h] * sc_m;
+            }
+            for (int i = 0; i < H; ++i) {
+                double ref = 0.0;
+                for (int j = 0; j < Rtot; ++j) ref += mid_ref[j] * (double)__half2float(h_mB[i * Rtot + j]);
+                max_err_vl = std::max(max_err_vl, std::fabs(got_m[m * H + i] - ref));
+            }
+        }
+        std::printf("[test_dsv41_sidecar] 4-Head LoRA-MoE Vision-Isolated Head-3 Mask max_err=%.3e\n", max_err_vl);
+        check(max_err_vl < 1e-4, "4-Head LoRA-MoE per-row Vision Head-3 isolation matches FP64 reference (<1e-4)");
         cudaFree(d_W); cudaFree(d_mb); cudaFree(d_mA); cudaFree(d_mB); cudaFree(d_gate); cudaFree(d_mid4); cudaFree(d_ym);
     }
 

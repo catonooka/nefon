@@ -922,6 +922,7 @@ void Dsv41HttpServer::batch_loop() {
             try { engine_.save_slot_prefix_cache(s); } catch (...) {}
         }
         job->finish(reason, err);
+        engine_.set_slot_has_vision(s, false);
         active[s].reset();
         --active_cnt;
         active_batch_.store(active_cnt, std::memory_order_relaxed);
@@ -1101,11 +1102,19 @@ void Dsv41HttpServer::batch_loop() {
             }
 
             // Fast solo path: 0 active, still 1 pending after coalesce window, and uncached <= 8192 -> native generate()
+            // Skip solo path whenever V4/V5 decode governors (min_think, effort-elasticity, post-think EOS guard,
+            // creative post-think sampler) or multimodal Head-3 vision isolation are active so solo == batched 100%!
             if (active_cnt == 0 && pending_.size() == 1 && exclusive_waiters_ == 0 && !batch_stop_) {
                 const auto& cand = pending_.front();
+                const bool needs_batch_governor =
+                    !cand->ov_pos.empty() ||
+                    (cand->params.min_think_tokens > 0) ||
+                    cand->params.creative_post_think ||
+                    (cand->params.started_in_thinking &&
+                     (cand->params.reasoning_effort <= 25 || cand->params.reasoning_effort >= 75));
                 const size_t pfx = engine_.prefix_match_len(cand->prompt_ids);
                 const size_t uncached = (cand->prompt_ids.size() > pfx) ? (cand->prompt_ids.size() - pfx) : 0;
-                if (uncached <= static_cast<size_t>(full_pf_chunk)) {
+                if (!needs_batch_governor && uncached <= static_cast<size_t>(full_pf_chunk)) {
                     solo_job = std::move(pending_.front());
                     pending_.pop_front();
                     yield_flag_.store(false, std::memory_order_release);
@@ -1189,6 +1198,7 @@ void Dsv41HttpServer::batch_loop() {
             next_job->slot = free_s;
             next_job->pf_start = std::chrono::steady_clock::now();
             engine_.set_slot_unbound_alpha(free_s, next_job->params.unbound_alpha);
+            engine_.set_slot_has_vision(free_s, !next_job->ov_pos.empty());
 
             // Multimodal jobs use prefill_for_batch_slot directly (handles embed overrides + image spans)
             if (!next_job->ov_pos.empty()) {

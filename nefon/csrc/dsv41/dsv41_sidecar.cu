@@ -83,17 +83,21 @@ __global__ void k_dsv41_sidecar_moe_gate(
     const half*  __restrict__ W,         // [K, H]
     const float* __restrict__ b,         // [K] nullable
     float* __restrict__ g_out,           // [M, K]
-    int M, int H, int K, float inv_tau
+    int M, int H, int K, float inv_tau,
+    bool mask_head3_all,
+    uint32_t mask_head3_row_bits
 ) {
     const int m = blockIdx.y;
     if (m >= M) return;
+    const bool drop_h3 = (K == 4) && (mask_head3_all || (m < 32 && (((mask_head3_row_bits >> m) & 1u) != 0u)));
+    const int K_eff = drop_h3 ? 3 : K;
     const half* xrow = x + static_cast<size_t>(m) * H;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     __shared__ float smem[8];
     __shared__ float s_logits[Dsv41SidecarSlot::kMaxMoeK];
 
-    for (int k = 0; k < K; ++k) {
+    for (int k = 0; k < K_eff; ++k) {
         const half* wrow = W + static_cast<size_t>(k) * H;
         float acc = 0.0f;
         if ((H & 7) == 0) {
@@ -131,16 +135,19 @@ __global__ void k_dsv41_sidecar_moe_gate(
     }
     if (threadIdx.x == 0) {
         float mx = s_logits[0];
-        for (int k = 1; k < K; ++k) mx = fmaxf(mx, s_logits[k]);
+        for (int k = 1; k < K_eff; ++k) mx = fmaxf(mx, s_logits[k]);
         float denom = 0.0f;
         float ex[Dsv41SidecarSlot::kMaxMoeK];
-        for (int k = 0; k < K; ++k) {
+        for (int k = 0; k < K_eff; ++k) {
             ex[k] = expf(s_logits[k] - mx);
             denom += ex[k];
         }
         float inv_d = 1.0f / fmaxf(denom, 1e-12f);
-        for (int k = 0; k < K; ++k) {
+        for (int k = 0; k < K_eff; ++k) {
             g_out[static_cast<size_t>(m) * K + k] = ex[k] * inv_d;
+        }
+        for (int k = K_eff; k < K; ++k) {
+            g_out[static_cast<size_t>(m) * K + k] = 0.0f;
         }
     }
 }
@@ -586,13 +593,16 @@ void launch_dsv41_sidecar_moe_lora_add(
     float combined_scale,
     float scalar_alpha,
     const float* d_row_alphas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool mask_head3_all,
+    uint32_t mask_head3_row_bits
 ) {
     const int Rtot = K * r_per_head;
     if (M <= 0 || H <= 0 || K <= 0 || K > Dsv41SidecarSlot::kMaxMoeK || Rtot <= 0 || Rtot > Dsv41SidecarSlot::kMaxRank) return;
     if (d_row_alphas == nullptr && scalar_alpha <= 0.0f) return;
     k_dsv41_sidecar_moe_gate<<<dim3(1, M), 256, 0, stream>>>(
-        d_x_f16, d_W_route_f16, d_b_route_f32, d_gate_f32, M, H, K, 1.0f / fmaxf(tau, 1e-4f));
+        d_x_f16, d_W_route_f16, d_b_route_f32, d_gate_f32, M, H, K, 1.0f / fmaxf(tau, 1e-4f),
+        mask_head3_all, mask_head3_row_bits);
     k_dsv41_sidecar_lora_down<<<dim3(Rtot, M), 256, 0, stream>>>(
         d_x_f16, d_A_f16, d_mid_f32, M, H, Rtot, combined_scale, scalar_alpha, d_row_alphas, true,
         d_gate_f32, K, r_per_head);
@@ -621,7 +631,9 @@ void apply_dsv41_sidecar_ffn(
     int M, int H, float tp_inv,
     float unbound_scalar_alpha,
     const float* d_row_alphas,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool core_mask_head3_all,
+    uint32_t core_mask_head3_row_bits
 ) {
     if (const auto* cl = core.layer_dev(rank, li)) {
         if (cl->ffn_A && cl->ffn_B && cl->ffn_r > 0) {
@@ -639,7 +651,8 @@ void apply_dsv41_sidecar_ffn(
                 d_x_f16, cl->moe_W, cl->moe_b, cl->moe_A, cl->moe_B,
                 core.gate_scratch(rank), core.mid_scratch(rank), d_y_f32,
                 M, H, cl->moe_K, cl->moe_r_per_head, cl->moe_tau,
-                tp_inv * cl->moe_scale, 1.0f, nullptr, stream);
+                tp_inv * cl->moe_scale, 1.0f, nullptr, stream,
+                core_mask_head3_all, core_mask_head3_row_bits);
         }
     }
     if ((d_row_alphas != nullptr || unbound_scalar_alpha > 0.0f)) {
