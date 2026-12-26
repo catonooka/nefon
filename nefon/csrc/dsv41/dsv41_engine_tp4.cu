@@ -3675,26 +3675,36 @@ void Dsv41Engine::reload_sidecar_tp4(
     if (!weights_.is_tp()) throw std::runtime_error("reload_sidecar_tp4 requires TP4 engine");
     const auto& cfg = weights_.config();
     const int T_act = std::max(8, opts_.prefill_chunk);
+    const bool core_changed = update_core && (core_path != core_sidecar_.path);
+    const bool ub_changed   = update_unbound && (unbound_path != unbound_sidecar_.path);
     flush_engram_prefetch();
+    if (core_changed || ub_changed) {
+        // Destroy all captured CUDA graphs BEFORE freeing old sidecar device pointers!
+        invalidate_tp4_graphs();
+    }
     for (int r = 0; r < 4; ++r) {
         HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
         HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].compute_stream));
         HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].copy_stream));
+        if (core_changed || ub_changed) {
+            HF_CUDA_CHECK(cudaDeviceSynchronize());
+        }
     }
-    if (update_core) {
+    if (core_changed) {
         if (core_path.empty()) core_sidecar_.release();
         else core_sidecar_.load(core_path, weights_.gpus(), cfg.num_hidden_layers, cfg.hidden_size, cfg.n_routed_experts, T_act);
     }
-    if (update_unbound) {
+    if (ub_changed) {
         if (unbound_path.empty()) unbound_sidecar_.release();
         else unbound_sidecar_.load(unbound_path, weights_.gpus(), cfg.num_hidden_layers, cfg.hidden_size, cfg.n_routed_experts, T_act);
     }
-    ++sidecar_epoch_;
-    invalidate_tp4_graphs();
-    for (int s = 0; s < kMaxBatchSlots; ++s) {
-        slot_mode_salt_[s] = compute_mode_salt(sidecar_epoch_, slot_unbound_alpha_[s]);
+    if (core_changed || ub_changed) {
+        ++sidecar_epoch_;
+        for (int s = 0; s < kMaxBatchSlots; ++s) {
+            slot_mode_salt_[s] = compute_mode_salt(sidecar_epoch_, slot_unbound_alpha_[s]);
+        }
     }
-    if (update_core) {
+    if (core_changed) {
         // Core weight change invalidates all previously cached prefix snapshots/KV.
         clear_prefix_cache();
         for (int s = 0; s < kMaxBatchSlots; ++s) live_slot_kv_salt_[s] = ~0ULL;

@@ -213,9 +213,10 @@ void apply_v4_effort_and_creative_policy(
                 const int target = (params.reasoning_effort >= 100) ? 500 : 200;
                 params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
             }
-        } else if (is_visual_critique && params.reasoning_effort >= 75) {
-            // V5 Visual-Structural Forensics Deep-Think (even when has_tools=true in dsh!)
-            const int target = (params.reasoning_effort >= 95) ? 340 : 260;
+        } else if (is_visual_critique && params.reasoning_effort >= 95) {
+            // V5 Visual-Structural Forensics Deep-Think at max effort (even when has_tools=true in dsh!);
+            // high-effort single-defect audits (G9B/G2) complete naturally without ForceCloseThink loops.
+            const int target = 340;
             params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
         } else if (has_tools && last_is_user && !has_images && is_spatial_or_game && params.reasoning_effort >= 90 && utxt.size() >= 120) {
             // V5 Architectural / 3D / Physics / Go-Game / Finalize Deep-Think inside dsh (zero slowdown on simple bash/read-file!)
