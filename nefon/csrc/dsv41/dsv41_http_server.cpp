@@ -203,6 +203,19 @@ void apply_v4_effort_and_creative_policy(
         params.creative_post_think = true;
     }
 
+    // Detect Vietnamese UTF-8 (Latin Extended Additional U+1EA0..U+1EF9: 0xE1 0xBA/0xBB) where 1 char ~ 0.9 BPE tok
+    const bool is_vi_utf8 = [&]() {
+        int vi_hits = 0;
+        for (size_t i = 0; i + 1 < utxt.size(); ++i) {
+            const unsigned char b0 = static_cast<unsigned char>(utxt[i]);
+            const unsigned char b1 = static_cast<unsigned char>(utxt[i + 1]);
+            if (b0 == 0xE1 && (b1 == 0xBA || b1 == 0xBB)) {
+                if (++vi_hits >= 3) return true;
+            }
+        }
+        return false;
+    }();
+
     static const bool no_min_think = []() {
         const char* e = std::getenv("NEFON_DSV41_NO_MIN_THINK");
         return (e && std::strcmp(e, "1") == 0);
@@ -216,11 +229,11 @@ void apply_v4_effort_and_creative_policy(
         } else if (is_visual_critique && params.reasoning_effort >= 95) {
             // V5 Visual-Structural Forensics Deep-Think at max effort (even when has_tools=true in dsh!);
             // high-effort single-defect audits (G9B/G2) complete naturally without ForceCloseThink loops.
-            const int target = 340;
+            const int target = is_vi_utf8 ? 640 : 340;
             params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
         } else if (has_tools && last_is_user && !has_images && is_spatial_or_game && params.reasoning_effort >= 90 && utxt.size() >= 120) {
             // V5 Architectural / 3D / Physics / Go-Game / Finalize Deep-Think inside dsh (zero slowdown on simple bash/read-file!)
-            const int target = (params.reasoning_effort >= 100) ? 380 : 240;
+            const int target = (params.reasoning_effort >= 100) ? (is_vi_utf8 ? 700 : 380) : (is_vi_utf8 ? 420 : 240);
             params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
         }
     }
@@ -234,7 +247,8 @@ void apply_v4_effort_and_creative_policy(
             params.think_budget_tokens = 260;
         } else if ((is_spatial_or_game || is_strict_or_code) && !has_images) {
             // Reserve >= 80-89% of budget (e.g. >= 7,292 toks on 8K, >= 3,277 on 4K) so Three.js / Go / HTML NEVER truncate!
-            params.think_budget_tokens = std::min(900, std::max(512, params.max_tokens / 5));
+            const int base_tb = std::min(900, std::max(512, params.max_tokens / 5));
+            params.think_budget_tokens = std::max(base_tb, params.min_think_tokens + 180);
         } else if (is_creative && !has_tools && !has_images) {
             params.think_budget_tokens = std::min(2200, std::max(512, (params.max_tokens * 3) / 5));
         } else {
