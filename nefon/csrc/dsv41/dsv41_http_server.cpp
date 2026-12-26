@@ -233,8 +233,8 @@ void apply_v4_effort_and_creative_policy(
         if (!has_tools && !has_images && params.reasoning_effort <= 25) {
             params.think_budget_tokens = 260;
         } else if ((is_spatial_or_game || is_strict_or_code) && !has_images) {
-            // Reserve >= 60% of budget (e.g. >= 6,192 toks on 8K) so Three.js / Go game code NEVER truncates mid-file!
-            params.think_budget_tokens = std::min(2000, std::max(512, (params.max_tokens * 2) / 5));
+            // Reserve >= 80-89% of budget (e.g. >= 7,292 toks on 8K, >= 3,277 on 4K) so Three.js / Go / HTML NEVER truncate!
+            params.think_budget_tokens = std::min(900, std::max(512, params.max_tokens / 5));
         } else if (is_creative && !has_tools && !has_images) {
             params.think_budget_tokens = std::min(2200, std::max(512, (params.max_tokens * 3) / 5));
         } else {
@@ -1009,7 +1009,7 @@ void Dsv41HttpServer::batch_loop() {
         int32_t tok0 = 0;
         if (!job->think_closed && job->params.min_think_tokens > 0 && think_end_tok >= 0 && think_end_tok < vocab) {
             std::vector<float> adj = logits;
-            adj[think_end_tok] -= 16.0f;
+            adj[think_end_tok] -= 32.0f;
             tok0 = Dsv41Engine::sample_logits(adj.data(), vocab, t0, tp0, tk0, job->rng, mp0);
         } else {
             tok0 = Dsv41Engine::sample_logits(logits.data(), vocab, t0, tp0, tk0, job->rng, mp0);
@@ -1475,7 +1475,7 @@ void Dsv41HttpServer::batch_loop() {
                 think_end_tok >= 0) {
                 const float frac = static_cast<float>(job->think_tok_count) / static_cast<float>(job->params.min_think_tokens);
                 in.suppress_tok = think_end_tok;
-                in.suppress_bias = (frac < 0.85f) ? -16.0f : (-16.0f * (1.0f - (frac - 0.85f) / 0.15f) - 2.0f);
+                in.suppress_bias = (frac < 0.85f) ? -32.0f : (-30.0f * (1.0f - (frac - 0.85f) / 0.15f) - 2.0f);
             } else if (!job->think_closed && job->params.started_in_thinking &&
                        job->params.reasoning_effort <= 25 && job->params.min_think_tokens == 0 &&
                        job->params.think_budget_tokens > 0 && job->params.think_budget_tokens <= 300 &&
@@ -1483,11 +1483,12 @@ void Dsv41HttpServer::batch_loop() {
                 const float ramp = std::min(1.0f, static_cast<float>(job->think_tok_count - 140) / 100.0f);
                 in.suppress_tok = think_end_tok;
                 in.suppress_bias = 2.0f + 10.0f * ramp;
-            } else if (job->think_closed && job->params.min_think_tokens > 0 &&
+            } else if (job->think_closed && job->params.started_in_thinking &&
+                       (job->params.min_think_tokens > 0 || job->params.reasoning_effort >= 75) &&
                        job->post_think_tok_count < 24 && eos_id >= 0) {
-                // Prevent immediate stub/empty EOS right after closing deep <think>
+                // Prevent immediate stub/empty EOS right after closing <think> at high/max effort (keep low effort crisp!)
                 in.suppress_tok = eos_id;
-                in.suppress_bias = -12.0f;
+                in.suppress_bias = -32.0f;
             }
             in.rng = &job->rng;
             in.drafts.clear();
