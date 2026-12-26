@@ -1509,10 +1509,17 @@ void Dsv41HttpServer::batch_loop() {
                 in.suppress_bias = 2.0f + 10.0f * ramp;
             } else if (job->think_closed && job->params.started_in_thinking &&
                        (job->params.min_think_tokens > 0 || job->params.reasoning_effort >= 75) &&
-                       job->post_think_tok_count < 24 && eos_id >= 0) {
-                // Prevent immediate stub/empty EOS right after closing <think> at high/max effort (keep low effort crisp!)
-                in.suppress_tok = eos_id;
-                in.suppress_bias = -32.0f;
+                       eos_id >= 0) {
+                // Prevent empty EOS right after </think> without forcing 24-tok continuation past short valid answers
+                // like "VERDICT: CLEAN" (4 toks), "FINAL: 2.00" (5 toks), or "\boxed{42}" (4 toks)!
+                const bool is_vis = engine_.slot_has_vision(s);
+                const int eos_grace = (!is_vis && job->params.min_think_tokens > 0 &&
+                                       job->params.reasoning_effort >= 100 && job->params.max_tokens >= 2048)
+                                      ? 16 : 3;
+                if (job->post_think_tok_count < eos_grace) {
+                    in.suppress_tok = eos_id;
+                    in.suppress_bias = -32.0f;
+                }
             }
             in.rng = &job->rng;
             in.drafts.clear();
