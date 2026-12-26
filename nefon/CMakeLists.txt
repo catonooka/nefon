@@ -345,6 +345,11 @@ if(BUILD_TESTING)
     target_include_directories(test_think_budget PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME think_budget COMMAND test_think_budget)
 
+    # CPU-only: EVICT-lite MTP cost-utility planner (header-only, no GPU needed).
+    add_executable(test_evict_mtp tests/test_evict_mtp.cpp)
+    target_include_directories(test_evict_mtp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME evict_mtp COMMAND test_evict_mtp)
+
     # CPU-only: LSA pre-RoPE NEOX inverse rotation roundtrip.
     add_executable(test_lsa_rope_utils tests/test_lsa_rope_utils.cpp)
     target_include_directories(test_lsa_rope_utils PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
