@@ -27,6 +27,18 @@ public:
     void reset();
     void forward(int64_t token, bool allow_graph,
                  std::vector<float>& logits, std::vector<float>& hidden);
+    bool export_state(std::vector<std::vector<float>>& gdp_conv,
+                      std::vector<std::vector<float>>& gdp_state,
+                      std::vector<std::vector<float>>& mqa_k,
+                      std::vector<std::vector<float>>& mqa_v,
+                      std::vector<std::vector<float>>& mqa_ik,
+                      int64_t& out_kv_len) const;
+    bool import_state(const std::vector<std::vector<float>>& gdp_conv,
+                      const std::vector<std::vector<float>>& gdp_state,
+                      const std::vector<std::vector<float>>& mqa_k,
+                      const std::vector<std::vector<float>>& mqa_v,
+                      const std::vector<std::vector<float>>& mqa_ik,
+                      int64_t kv_len);
 
     int64_t seq_len() const;
     size_t vram_bytes() const;

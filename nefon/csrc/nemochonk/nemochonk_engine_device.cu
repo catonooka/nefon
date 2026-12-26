@@ -753,6 +753,8 @@ struct NemoChonkSmallDevice::Impl {
     DeviceTensorDesc* descs = nullptr;
     DeviceRuntime* runtime = nullptr;
     DeviceRuntime host_runtime;
+    std::vector<DeviceGdpState> host_gdp;
+    std::vector<DeviceMqaState> host_mqa;
     float* state_blob = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
 
@@ -1009,6 +1011,8 @@ bool NemoChonkSmallDevice::init(const GgufLoader& loader,
                                   cudaMemcpyHostToDevice, impl_->stream));
     HF_CUDA_CHECK(cudaMemcpyAsync(impl_->runtime, host_runtime, sizeof(DeviceRuntime),
                                   cudaMemcpyHostToDevice, impl_->stream));
+    impl_->host_gdp = std::move(host_gdp);
+    impl_->host_mqa = std::move(host_mqa);
     impl_->ready = true;
     impl_->reset_state();
     impl_->arena.freeze();
@@ -1021,6 +1025,138 @@ void NemoChonkSmallDevice::forward(int64_t token, bool allow_graph,
                                    std::vector<float>& logits,
                                    std::vector<float>& hidden) {
     impl_->forward(token, allow_graph, logits, hidden);
+}
+
+bool NemoChonkSmallDevice::export_state(
+        std::vector<std::vector<float>>& gdp_conv,
+        std::vector<std::vector<float>>& gdp_state,
+        std::vector<std::vector<float>>& mqa_k,
+        std::vector<std::vector<float>>& mqa_v,
+        std::vector<std::vector<float>>& mqa_ik,
+        int64_t& out_kv_len) const {
+    if (!impl_->ready) return false;
+    int seq = 0;
+    HF_CUDA_CHECK(cudaMemcpyAsync(&seq, impl_->host_runtime.seq, sizeof(seq),
+                                  cudaMemcpyDeviceToHost, impl_->stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
+    if (seq < 0 || seq > impl_->max_seq) return false;
+    const auto& cfg = impl_->cfg;
+    const size_t n_layers = static_cast<size_t>(cfg.num_layers);
+    gdp_conv.assign(n_layers, {});
+    gdp_state.assign(n_layers, {});
+    mqa_k.assign(n_layers, {});
+    mqa_v.assign(n_layers, {});
+    mqa_ik.assign(n_layers, {});
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        if (cfg.layers[l].has_gdp3) {
+            const size_t conv_n = static_cast<size_t>(cfg.gdp3_conv_state_len()) *
+                                  static_cast<size_t>(cfg.gdp3_conv_channels());
+            const size_t state_n = static_cast<size_t>(cfg.ssm_groups) *
+                                   static_cast<size_t>(cfg.gdp3_value_per_head()) *
+                                   static_cast<size_t>(cfg.ssm_key_size);
+            gdp_conv[l].resize(conv_n);
+            gdp_state[l].resize(state_n);
+            if (conv_n) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(gdp_conv[l].data(), impl_->host_gdp[l].conv,
+                                              conv_n * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream));
+            }
+            if (state_n) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(gdp_state[l].data(), impl_->host_gdp[l].state,
+                                              state_n * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream));
+            }
+        } else if (cfg.layers[l].has_mqa) {
+            const size_t nkv = static_cast<size_t>(cfg.layers[l].n_head_kv);
+            const size_t kn = static_cast<size_t>(seq) * nkv * static_cast<size_t>(cfg.attention_key_length);
+            const size_t vn = static_cast<size_t>(seq) * nkv * static_cast<size_t>(cfg.attention_value_length);
+            const size_t in = static_cast<size_t>(seq) * static_cast<size_t>(cfg.indexer_key_length);
+            mqa_k[l].resize(kn);
+            mqa_v[l].resize(vn);
+            mqa_ik[l].resize(in);
+            if (kn) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(mqa_k[l].data(), impl_->host_mqa[l].k,
+                                              kn * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream));
+            }
+            if (vn) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(mqa_v[l].data(), impl_->host_mqa[l].v,
+                                              vn * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream));
+            }
+            if (in) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(mqa_ik[l].data(), impl_->host_mqa[l].ik,
+                                              in * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream));
+            }
+        }
+    }
+    HF_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
+    out_kv_len = seq;
+    return true;
+}
+
+bool NemoChonkSmallDevice::import_state(
+        const std::vector<std::vector<float>>& gdp_conv,
+        const std::vector<std::vector<float>>& gdp_state,
+        const std::vector<std::vector<float>>& mqa_k,
+        const std::vector<std::vector<float>>& mqa_v,
+        const std::vector<std::vector<float>>& mqa_ik,
+        int64_t kv_len) {
+    if (!impl_->ready || kv_len < 0 || kv_len > impl_->max_seq) return false;
+    const auto& cfg = impl_->cfg;
+    const size_t n_layers = static_cast<size_t>(cfg.num_layers);
+    if (gdp_conv.size() != n_layers || gdp_state.size() != n_layers ||
+        mqa_k.size() != n_layers || mqa_v.size() != n_layers || mqa_ik.size() != n_layers) {
+        return false;
+    }
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        if (cfg.layers[l].has_gdp3) {
+            const size_t conv_n = static_cast<size_t>(cfg.gdp3_conv_state_len()) *
+                                  static_cast<size_t>(cfg.gdp3_conv_channels());
+            const size_t state_n = static_cast<size_t>(cfg.ssm_groups) *
+                                   static_cast<size_t>(cfg.gdp3_value_per_head()) *
+                                   static_cast<size_t>(cfg.ssm_key_size);
+            if (gdp_conv[l].size() != conv_n || gdp_state[l].size() != state_n) return false;
+        } else if (cfg.layers[l].has_mqa) {
+            const size_t nkv = static_cast<size_t>(cfg.layers[l].n_head_kv);
+            const size_t kn = static_cast<size_t>(kv_len) * nkv * static_cast<size_t>(cfg.attention_key_length);
+            const size_t vn = static_cast<size_t>(kv_len) * nkv * static_cast<size_t>(cfg.attention_value_length);
+            const size_t in = static_cast<size_t>(kv_len) * static_cast<size_t>(cfg.indexer_key_length);
+            if (mqa_k[l].size() != kn || mqa_v[l].size() != vn || mqa_ik[l].size() != in) return false;
+        }
+    }
+    HF_CUDA_CHECK(cudaMemsetAsync(impl_->state_blob, 0, impl_->state_bytes, impl_->stream));
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        if (cfg.layers[l].has_gdp3) {
+            if (!gdp_conv[l].empty()) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(impl_->host_gdp[l].conv, gdp_conv[l].data(),
+                                              gdp_conv[l].size() * sizeof(float),
+                                              cudaMemcpyHostToDevice, impl_->stream));
+            }
+            if (!gdp_state[l].empty()) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(impl_->host_gdp[l].state, gdp_state[l].data(),
+                                              gdp_state[l].size() * sizeof(float),
+                                              cudaMemcpyHostToDevice, impl_->stream));
+            }
+        } else if (cfg.layers[l].has_mqa) {
+            if (!mqa_k[l].empty()) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(impl_->host_mqa[l].k, mqa_k[l].data(),
+                                              mqa_k[l].size() * sizeof(float),
+                                              cudaMemcpyHostToDevice, impl_->stream));
+            }
+            if (!mqa_v[l].empty()) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(impl_->host_mqa[l].v, mqa_v[l].data(),
+                                              mqa_v[l].size() * sizeof(float),
+                                              cudaMemcpyHostToDevice, impl_->stream));
+            }
+            if (!mqa_ik[l].empty()) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(impl_->host_mqa[l].ik, mqa_ik[l].data(),
+                                              mqa_ik[l].size() * sizeof(float),
+                                              cudaMemcpyHostToDevice, impl_->stream));
+            }
+        }
+    }
+    const int seq32 = static_cast<int>(kv_len);
+    HF_CUDA_CHECK(cudaMemcpyAsync(impl_->host_runtime.seq, &seq32, sizeof(seq32),
+                                  cudaMemcpyHostToDevice, impl_->stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
+    return true;
 }
 
 int64_t NemoChonkSmallDevice::seq_len() const {

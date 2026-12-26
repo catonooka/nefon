@@ -161,11 +161,36 @@ struct NemoChonkEngine::Impl {
             h ^= v;
             h *= 1099511628211ULL;
         };
+        auto mix_f32 = [&](float f) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, sizeof(bits));
+            mix(bits);
+        };
         mix(static_cast<uint64_t>(cfg.num_layers));
         mix(static_cast<uint64_t>(cfg.hidden_size));
         mix(static_cast<uint64_t>(cfg.vocab_size));
         mix(static_cast<uint64_t>(cfg.hc_streams));
         mix(static_cast<uint64_t>(cfg.num_experts));
+        mix(static_cast<uint64_t>(cfg.top_k));
+        mix(static_cast<uint64_t>(cfg.moe_latent_size));
+        mix(static_cast<uint64_t>(cfg.ssm_groups));
+        mix(static_cast<uint64_t>(cfg.ssm_key_size));
+        mix(static_cast<uint64_t>(cfg.ssm_inner_size));
+        mix(static_cast<uint64_t>(cfg.ssm_conv_kernel));
+        mix(static_cast<uint64_t>(cfg.ssm_householder_count));
+        mix(static_cast<uint64_t>(cfg.attention_query_heads));
+        mix(static_cast<uint64_t>(cfg.attention_key_length));
+        mix(static_cast<uint64_t>(cfg.attention_value_length));
+        mix(static_cast<uint64_t>(cfg.indexer_heads));
+        mix(static_cast<uint64_t>(cfg.indexer_key_length));
+        mix(static_cast<uint64_t>(cfg.indexer_top_k));
+        mix(static_cast<uint64_t>(cfg.expert_weights_norm));
+        mix(static_cast<uint64_t>(cfg.router_bias_on_logits));
+        mix_f32(cfg.rms_norm_eps);
+        mix_f32(cfg.indexer_norm_eps);
+        mix_f32(cfg.relu_clamp);
+        mix_f32(cfg.expert_weights_scale);
+        mix_f32(cfg.ssm_decay_min);
         for (const auto& layer : cfg.layers) {
             mix(uint64_t(layer.has_mqa) | (uint64_t(layer.has_gdp3) << 1) |
                 (uint64_t(layer.has_dense_ffn) << 2) | (uint64_t(layer.has_moe) << 3));
@@ -177,13 +202,30 @@ struct NemoChonkEngine::Impl {
 
     Snapshot capture_snapshot() const {
         Snapshot s;
-        s.gdp = gdp;
-        s.mqa = mqa;
+        if (small_ready && small_device) {
+            std::vector<std::vector<float>> gdp_conv, gdp_state, mqa_k, mqa_v, mqa_ik;
+            int64_t exported_kv_len = 0;
+            if (small_device->export_state(gdp_conv, gdp_state, mqa_k, mqa_v, mqa_ik, exported_kv_len)) {
+                s.gdp.resize(static_cast<size_t>(cfg.num_layers));
+                s.mqa.resize(static_cast<size_t>(cfg.num_layers));
+                for (int l = 0; l < cfg.num_layers; ++l) {
+                    s.gdp[l].conv = std::move(gdp_conv[l]);
+                    s.gdp[l].state = std::move(gdp_state[l]);
+                    s.mqa[l].k = std::move(mqa_k[l]);
+                    s.mqa[l].v = std::move(mqa_v[l]);
+                    s.mqa[l].indexer_k = std::move(mqa_ik[l]);
+                }
+                s.kv_len = exported_kv_len;
+            }
+        } else {
+            s.gdp = gdp;
+            s.mqa = mqa;
+            s.kv_len = state_kv_len;
+        }
         s.tokens = tokens;
         s.logits = logits;
         s.hidden = hidden;
         s.sequence = sequence;
-        s.kv_len = state_kv_len;
         s.photon_compressed = photon_compressed;
         s.photon_front = photon_front;
         s.photon_tail = photon_tail;
@@ -284,12 +326,21 @@ struct NemoChonkEngine::Impl {
 
     bool restore_snapshot(const Snapshot& s) {
         if (!validate_snapshot(s)) return false;
-        if (small_ready) {
-            small_device->reset();
-            small_ready = false;
-            small_device.reset();
-            stats.vram_bytes = 0;
+        bool imported_to_device = false;
+        if (small_device && !options.force_cpu && !s.photon_compressed) {
+            std::vector<std::vector<float>> gdp_conv(cfg.num_layers), gdp_state(cfg.num_layers),
+                mqa_k(cfg.num_layers), mqa_v(cfg.num_layers), mqa_ik(cfg.num_layers);
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                gdp_conv[l] = s.gdp[l].conv;
+                gdp_state[l] = s.gdp[l].state;
+                mqa_k[l] = s.mqa[l].k;
+                mqa_v[l] = s.mqa[l].v;
+                mqa_ik[l] = s.mqa[l].indexer_k;
+            }
+            imported_to_device = small_device->import_state(
+                gdp_conv, gdp_state, mqa_k, mqa_v, mqa_ik, s.kv_len);
         }
+        small_ready = imported_to_device;
         gdp = s.gdp;
         mqa = s.mqa;
         tokens = s.tokens;
@@ -301,12 +352,14 @@ struct NemoChonkEngine::Impl {
         photon_front = s.photon_front;
         photon_tail = s.photon_tail;
         photon_c = s.photon_c;
+        update_kv_len();
         return true;
     }
 
     void fresh_state() {
         sequence = 0;
         state_kv_len = 0;
+        stats.mqa_kv_len = 0;
         photon_compressed = false;
         photon_front = 0;
         photon_tail = 0;
@@ -325,7 +378,12 @@ struct NemoChonkEngine::Impl {
                            static_cast<size_t>(cfg.gdp3_value_per_head()) *
                            static_cast<size_t>(cfg.ssm_key_size), 0.0f);
         }
-        if (small_ready && small_device) small_device->reset();
+        if (small_device && !options.force_cpu) {
+            small_device->reset();
+            small_ready = true;
+        } else {
+            small_ready = false;
+        }
     }
 
     const GgufTensorInfo& info(const std::string& name) const {
@@ -737,6 +795,7 @@ struct NemoChonkEngine::Impl {
     }
 
     int64_t current_kv_len() const {
+        if (small_ready) return state_kv_len;
         int64_t result = 0;
         bool has_mqa = false;
         for (int l = 0; l < cfg.num_layers; ++l) {
@@ -818,32 +877,47 @@ struct NemoChonkEngine::Impl {
         update_kv_len();
     }
 
-    bool stateful_requested() const {
-        return options.force_cpu || options.prefix_cache_slots > 0 ||
-               !options.session_resume_dir.empty() ||
-               (options.photon_c > 1 && options.photon_threshold > 0);
+    bool cache_enabled() const {
+        return options.prefix_cache_slots > 0 || options.prefix_cache_mib > 0;
     }
-    bool cache_enabled() const { return options.prefix_cache_slots > 0 && !small_ready; }
     bool photon_requested() const { return options.photon_c > 1 && options.photon_threshold > 0; }
+    bool photon_applicable(const std::vector<int64_t>& input) const {
+        const int n = static_cast<int>(input.size());
+        if (!photon_requested() || n < options.photon_threshold) return false;
+        if (cfg.num_layers < 3 || cfg.layers[0].has_mqa || cfg.layers[1].has_mqa) return false;
+        const int c = options.photon_c;
+        const int front = std::max(0, std::min(n, options.photon_front_exact));
+        int tail = std::max(0, std::min(n - front, options.photon_tail_exact));
+        if (c <= 1 || tail <= 0 || n - front - tail < c) return false;
+        int middle = (n - tail) - front;
+        const int remainder = middle % c;
+        middle -= remainder;
+        tail += remainder;
+        const int pooled_count = middle / c;
+        return pooled_count > 0 && middle > 0 && tail > 0;
+    }
 
     Hash128 tenant_salt_hash() const { return Hash128{options.tenant_salt_hi, options.tenant_salt}; }
 
     Hash128 prefix_hash(const std::vector<int64_t>& values, size_t count) const {
         if (count == 0) return Hash128{};
         const Hash128 salt = tenant_salt_hash();
+        const size_t pinned = static_cast<size_t>(std::max(0, options.kvgov_pinned_prefix));
         Hash128 hash{};
         size_t offset = 0;
         while (offset < count) {
             const int n = static_cast<int>(std::min<size_t>(2048, count - offset));
+            const size_t block_end = offset + static_cast<size_t>(n);
             Hash128 parent = hash;
-            // KVGov boundary: the salt crosses the first pinned-prefix block;
-            // a zero salt is exactly the ordinary BLAKE3-128 chain.
-            if (offset == 0 && !salt.is_zero()) {
+            // KVGov boundary salting (matching lsa_auth.hpp::blake3_128_chain_salted):
+            // blocks strictly inside [0 .. pinned) remain public; the first block
+            // crossing `pinned` (or block 0 when pinned == 0) XORs tenant_salt.
+            if (!salt.is_zero() && offset <= pinned && pinned < block_end) {
                 parent.hi ^= salt.hi;
                 parent.lo ^= salt.lo;
             }
             hash = blake3_128_chain(parent, values.data() + offset, n);
-            offset += static_cast<size_t>(n);
+            offset = block_end;
         }
         return hash;
     }
@@ -914,6 +988,36 @@ struct NemoChonkEngine::Impl {
         }
     }
 
+    size_t estimate_l3_slot_bytes() const {
+        // Stable per-model L3 state slot size, decoupled from the L2 RAM budget
+        // so changing --prefix-cache-mib never invalidates existing L3 files or
+        // bloats per-entry NVMe allocations.
+        size_t payload = 64ULL << 10;  // header + metadata headroom
+        const size_t cap_seq = static_cast<size_t>(std::min(std::max(cfg.context_length, 256), 2048));
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const auto& spec = cfg.layers[l];
+            if (spec.has_gdp3) {
+                const size_t conv_n = static_cast<size_t>(cfg.gdp3_conv_state_len()) *
+                                      static_cast<size_t>(cfg.gdp3_conv_channels());
+                const size_t state_n = static_cast<size_t>(cfg.ssm_groups) *
+                                       static_cast<size_t>(cfg.gdp3_value_per_head()) *
+                                       static_cast<size_t>(cfg.ssm_key_size);
+                payload += (conv_n + state_n) * sizeof(float);
+            }
+            if (spec.has_mqa) {
+                const size_t nkv = static_cast<size_t>(spec.n_head_kv);
+                const size_t per_tok = nkv * static_cast<size_t>(cfg.attention_key_length) +
+                                       nkv * static_cast<size_t>(cfg.attention_value_length) +
+                                       static_cast<size_t>(cfg.indexer_key_length);
+                payload += cap_seq * per_tok * sizeof(float);
+            }
+        }
+        payload += cap_seq * sizeof(int64_t);
+        payload += (static_cast<size_t>(cfg.vocab_size) + static_cast<size_t>(cfg.hidden_size)) * sizeof(float);
+        const size_t mib = (payload + (1ULL << 20) - 1) >> 20;
+        return std::max<size_t>(1ULL << 20, mib << 20);
+    }
+
     void init_prefix_cache() {
         if (spill_ready) { spill_.flush(); spill_.release(); spill_ready = false; }
         l2_cache.clear();
@@ -923,12 +1027,11 @@ struct NemoChonkEngine::Impl {
         spill_root.clear();
         index_path.clear();
         disk_payload_bytes = 0;
-        if (options.prefix_cache_slots <= 0) return;
+        if (!cache_enabled()) return;
         const std::string configured_dir = !options.prefix_spill_dir.empty()
             ? options.prefix_spill_dir : options.ssd_kv_dir;
         if (configured_dir.empty()) return;
-        const size_t mib = options.prefix_cache_mib > 0 ? options.prefix_cache_mib : 64;
-        disk_payload_bytes = std::max<size_t>(1ULL << 20, mib << 20);
+        disk_payload_bytes = estimate_l3_slot_bytes();
         spill_root = std::filesystem::path(configured_dir) /
                      ("nemochonk-" + std::to_string(fingerprint()));
         index_path = std::filesystem::path(configured_dir) /
@@ -954,6 +1057,10 @@ struct NemoChonkEngine::Impl {
 
     void write_disk_snapshot(Hash128 key, int64_t prefix_len, const Bytes& bytes) {
         if (!spill_ready || bytes.size() + 8 > disk_payload_bytes) return;
+        auto existing = disk_prefixes.find(key);
+        if (existing != disk_prefixes.end() && existing->second == prefix_len && spill_.has_state(key)) {
+            return;
+        }
         Bytes padded(disk_payload_bytes, 0);
         const uint64_t actual = bytes.size();
         std::memcpy(padded.data(), &actual, sizeof(actual));
@@ -972,6 +1079,7 @@ struct NemoChonkEngine::Impl {
 
     void cache_put_snapshot(Hash128 key, int64_t prefix_len, const Snapshot& snapshot) {
         if (!cache_enabled() || snapshot.photon_compressed || prefix_len <= 0) return;
+        if (!validate_snapshot(snapshot)) return;
         const Bytes bytes = snapshot_bytes(snapshot);
         const size_t budget = options.prefix_cache_mib > 0
             ? options.prefix_cache_mib << 20 : std::numeric_limits<size_t>::max();
@@ -988,9 +1096,10 @@ struct NemoChonkEngine::Impl {
         l2_cache.emplace(key, CacheEntry{key, prefix_len, snapshot, bytes.size()});
         l2_bytes += bytes.size();
         l2_lru.push_front(key);
-        while (!l2_lru.empty() &&
-               (l2_cache.size() > static_cast<size_t>(options.prefix_cache_slots) ||
-                l2_bytes > budget)) {
+        const size_t max_slots = options.prefix_cache_slots > 0
+            ? static_cast<size_t>(options.prefix_cache_slots)
+            : std::numeric_limits<size_t>::max();
+        while (!l2_lru.empty() && (l2_cache.size() > max_slots || l2_bytes > budget)) {
             const Hash128 victim = l2_lru.back();
             auto it = l2_cache.find(victim);
             if (it != l2_cache.end()) {
@@ -1002,13 +1111,13 @@ struct NemoChonkEngine::Impl {
         }
     }
 
-    bool restore_prefix(const std::vector<int64_t>& input, size_t& begin) {
-        if (!cache_enabled() || photon_requested()) return false;
+    bool restore_prefix(const std::vector<int64_t>& input, size_t& begin, size_t min_len = 0) {
+        if (!cache_enabled()) return false;
         std::set<int64_t, std::greater<int64_t>> lengths;
         for (const auto& item : l2_cache) lengths.insert(item.second.prefix_len);
         for (const auto& item : disk_prefixes) lengths.insert(item.second);
         for (int64_t len : lengths) {
-            if (len <= 0 || static_cast<size_t>(len) > input.size()) continue;
+            if (len <= static_cast<int64_t>(min_len) || static_cast<size_t>(len) > input.size()) continue;
             const size_t n = static_cast<size_t>(len);
             const Hash128 key = prefix_hash(input, n);
             auto lit = l2_cache.find(key);
@@ -1027,6 +1136,11 @@ struct NemoChonkEngine::Impl {
             }
             auto dit = disk_prefixes.find(key);
             if (dit == disk_prefixes.end() || dit->second != len) continue;
+            if (!spill_ready || !spill_.has_state(key)) {
+                disk_prefixes.erase(dit);
+                save_disk_index();
+                continue;
+            }
             Snapshot snapshot;
             if (!disk_read_snapshot(key, snapshot) || snapshot.tokens.size() < n ||
                 !std::equal(input.begin(), input.begin() + n, snapshot.tokens.begin())) continue;
@@ -1052,7 +1166,9 @@ struct NemoChonkEngine::Impl {
     bool save_session_impl(const std::string& dir) {
         const auto path = session_path(dir);
         if (path.empty()) return false;
-        return atomic_write_bytes(path, snapshot_bytes(capture_snapshot()));
+        const Snapshot snap = capture_snapshot();
+        if (!validate_snapshot(snap)) return false;
+        return atomic_write_bytes(path, snapshot_bytes(snap));
     }
     bool restore_session_impl(const std::string& dir) {
         const auto path = session_path(dir);
@@ -1070,21 +1186,15 @@ struct NemoChonkEngine::Impl {
     // Return 1 when the requested layout is not applicable, 0 after a
     // successful compressed prefill, and -2 when cancelled.
     int photon_prefill(const std::vector<int64_t>& input, std::atomic_bool& cancel) {
+        if (!photon_applicable(input)) return 1;
         const int n = static_cast<int>(input.size());
-        if (!photon_requested() || n < options.photon_threshold) return 1;
         for (int64_t token : input) {
             if (token < 0 || token >= cfg.vocab_size)
                 throw std::runtime_error("token outside vocabulary");
         }
-        // The first two layers are the exact GDP/Dense front-end in the
-        // NemoChonk topology.  If a different topology puts MQA there, keep
-        // the safe exact path rather than assigning it a second position.
-        if (cfg.num_layers < 3 || cfg.layers[0].has_mqa || cfg.layers[1].has_mqa) return 1;
-
         const int c = options.photon_c;
         const int front = std::max(0, std::min(n, options.photon_front_exact));
         int tail = std::max(0, std::min(n - front, options.photon_tail_exact));
-        if (c <= 1 || tail <= 0 || n - front - tail < c) return 1;
         int middle_end = n - tail;
         int middle = middle_end - front;
         const int remainder = middle % c;
@@ -1094,11 +1204,20 @@ struct NemoChonkEngine::Impl {
         const int pooled_count = middle / c;
         if (pooled_count <= 0 || middle_end <= front || tail <= 0) return 1;
 
+        // PHOTON splits execution between layers 0..1 (exact 1x) and layers
+        // 2..N-1 (1/C coarse), so run this sequence on the host layer path.
+        small_ready = false;
+
+        auto abort_clean = [&]() -> int {
+            fresh_state();
+            return -2;
+        };
+
         for (int i = 0; i < front; ++i) {
-            if (cancel.load(std::memory_order_relaxed)) return -2;
+            if (cancel.load(std::memory_order_relaxed)) return abort_clean();
             forward_token(input[i]);
         }
-        if (cancel.load(std::memory_order_relaxed)) return -2;
+        if (cancel.load(std::memory_order_relaxed)) return abort_clean();
 
         auto front_gdp = gdp;
         auto front_mqa = mqa;
@@ -1111,7 +1230,7 @@ struct NemoChonkEngine::Impl {
         std::vector<std::vector<float>> exact_middle;
         exact_middle.reserve(static_cast<size_t>(middle));
         for (int i = front; i < middle_end; ++i) {
-            if (cancel.load(std::memory_order_relaxed)) return -2;
+            if (cancel.load(std::memory_order_relaxed)) return abort_clean();
             auto streams = initial_streams(input[i]);
             forward_layer(0, streams);
             forward_layer(1, streams);
@@ -1127,29 +1246,32 @@ struct NemoChonkEngine::Impl {
         mqa = front_mqa;
         const int h = cfg.hidden_size;
         const int streams_count = cfg.hc_streams;
+        const double eps = static_cast<double>(cfg.rms_norm_eps);
         std::vector<std::vector<float>> pooled_streams;
         pooled_streams.reserve(static_cast<size_t>(pooled_count));
         for (int j = 0; j < pooled_count; ++j) {
-            if (cancel.load(std::memory_order_relaxed)) return -2;
+            if (cancel.load(std::memory_order_relaxed)) return abort_clean();
             std::vector<float> pooled(static_cast<size_t>(streams_count) * h, 0.0f);
             for (int s = 0; s < streams_count; ++s) {
-                double input_energy = 0.0;
+                double sum_rms = 0.0;
                 for (int q = 0; q < c; ++q) {
                     const auto& x = exact_middle[static_cast<size_t>(j * c + q)];
+                    double token_sq = 0.0;
                     for (int i = 0; i < h; ++i) {
                         const double v = x[static_cast<size_t>(s) * h + i];
-                        input_energy += v * v;
+                        token_sq += v * v;
                         pooled[static_cast<size_t>(s) * h + i] += static_cast<float>(v / c);
                     }
+                    sum_rms += std::sqrt(token_sq / static_cast<double>(h) + eps);
                 }
+                const double mean_rms = sum_rms / static_cast<double>(c);
                 double mean_energy = 0.0;
                 for (int i = 0; i < h; ++i) {
                     const double v = pooled[static_cast<size_t>(s) * h + i];
                     mean_energy += v * v;
                 }
-                const double input_rms = std::sqrt(input_energy / (static_cast<double>(c) * h));
-                const double mean_rms = std::sqrt(mean_energy / h);
-                const double gain = mean_rms > 1e-12 ? input_rms / mean_rms : 1.0;
+                const double cur_rms = std::sqrt(mean_energy / static_cast<double>(h) + eps);
+                const double gain = mean_rms / std::max(cur_rms, 1e-6);
                 for (int i = 0; i < h; ++i)
                     pooled[static_cast<size_t>(s) * h + i] =
                         static_cast<float>(pooled[static_cast<size_t>(s) * h + i] * gain);
@@ -1158,7 +1280,7 @@ struct NemoChonkEngine::Impl {
         }
 
         for (int j = 0; j < pooled_count; ++j) {
-            if (cancel.load(std::memory_order_relaxed)) return -2;
+            if (cancel.load(std::memory_order_relaxed)) return abort_clean();
             auto streams = pooled_streams[j];
             for (int l = 2; l < cfg.num_layers; ++l) forward_layer(l, streams);
         }
@@ -1189,7 +1311,7 @@ struct NemoChonkEngine::Impl {
         // Exact 1x tail through every layer.  Each MQA layer appends at its
         // own current length; GDP layers simply advance their recurrence.
         for (int i = middle_end; i < n; ++i) {
-            if (cancel.load(std::memory_order_relaxed)) return -2;
+            if (cancel.load(std::memory_order_relaxed)) return abort_clean();
             forward_token(input[i]);
         }
         photon_compressed = true;
@@ -1219,14 +1341,19 @@ struct NemoChonkEngine::Impl {
         if (options.encoder_experts > 0 && options.encoder_experts != cfg.num_experts)
             throw std::runtime_error("encoder_experts does not match expert_count");
         if (cfg.expert_gating_func != 2) throw std::runtime_error("only sigmoid NemoChonk routing is supported");
-        fresh_state();
         stats = {};
-        init_prefix_cache();
-        if (!stateful_requested()) {
+        if (!options.force_cpu) {
             small_device = std::make_unique<NemoChonkSmallDevice>();
-            small_ready = small_device->init(loader, cfg, options.graph_mode == NemoChonkGraphMode::Unified);
-            if (small_ready) stats.vram_bytes = small_device->vram_bytes();
+            if (small_device->init(loader, cfg, options.graph_mode == NemoChonkGraphMode::Unified)) {
+                small_ready = true;
+                stats.vram_bytes = small_device->vram_bytes();
+            } else {
+                small_device.reset();
+                small_ready = false;
+            }
         }
+        fresh_state();
+        init_prefix_cache();
         is_loaded = true;
         if (!options.session_resume_dir.empty()) restore_session_impl({});
     }
@@ -1261,11 +1388,12 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
     impl_->stats.reused_tokens = 0;
     size_t begin = 0;
     bool cache_hit = false;
-    if (impl_->photon_requested()) {
+    if (impl_->photon_applicable(input)) {
         // A compressed snapshot has a different KV position from its token
         // count.  PHOTON prefill always starts from a clean exact state.
         impl_->fresh_state();
         ++impl_->stats.prefix_misses;
+        if (impl_->cache_enabled()) ++impl_->stats.prefix_cache_misses;
         const int photon_rc = impl_->photon_prefill(input, cancel);
         if (photon_rc == 0) {
             impl_->stats.tokens_processed += input.size();
@@ -1277,11 +1405,23 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
             return photon_rc;
         }
     } else if (impl_->cache_enabled()) {
-        cache_hit = impl_->restore_prefix(input, begin);
+        size_t live_prefix_len = 0;
+        if (impl_->options.prefill_cache && !impl_->photon_compressed && !impl_->tokens.empty() &&
+            input.size() >= impl_->tokens.size() &&
+            std::equal(impl_->tokens.begin(), impl_->tokens.end(), input.begin())) {
+            live_prefix_len = impl_->tokens.size();
+        }
+        cache_hit = impl_->restore_prefix(input, begin, live_prefix_len);
         if (!cache_hit) {
-            impl_->fresh_state();
-            ++impl_->stats.prefix_cache_misses;
-            ++impl_->stats.prefix_misses;
+            if (live_prefix_len > 0) {
+                begin = live_prefix_len;
+                impl_->stats.reused_tokens = live_prefix_len;
+                ++impl_->stats.prefix_hits;
+            } else {
+                impl_->fresh_state();
+                ++impl_->stats.prefix_cache_misses;
+                ++impl_->stats.prefix_misses;
+            }
         }
     } else {
         size_t common = 0;
@@ -1291,6 +1431,7 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
                             common == impl_->tokens.size();
         if (extend) {
             begin = common;
+            impl_->stats.reused_tokens = common;
             if (common > 0) ++impl_->stats.prefix_hits;
         } else {
             impl_->fresh_state();
@@ -1302,8 +1443,8 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
         impl_->forward_token(input[i]);
         ++impl_->stats.tokens_processed;
     }
-    if (!impl_->photon_requested() && impl_->cache_enabled() && !impl_->tokens.empty() &&
-        !impl_->photon_compressed) {
+    if (impl_->cache_enabled() && !impl_->tokens.empty() && !impl_->photon_compressed &&
+        (!cache_hit || begin < input.size())) {
         const Hash128 key = impl_->prefix_hash(impl_->tokens, impl_->tokens.size());
         impl_->cache_put_snapshot(key, static_cast<int64_t>(impl_->tokens.size()), impl_->capture_snapshot());
     }

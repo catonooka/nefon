@@ -36,6 +36,7 @@ struct NemoChonkEngineOptions {
     std::string session_resume_dir;
     uint64_t tenant_salt = 0;
     uint64_t tenant_salt_hi = 0;
+    int kvgov_pinned_prefix = 0;
 
     int photon_c = 1;
     int photon_threshold = 0;
