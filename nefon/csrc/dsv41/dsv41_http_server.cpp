@@ -900,6 +900,8 @@ void Dsv41HttpServer::batch_loop() {
         decode_burst_steps = std::clamp(std::atoi(db), 1, 64);
     }
     int dec_steps_since_pf = 0;
+    uint64_t batch_dec_steps = 0;
+    uint64_t batch_prev_cm = 0;
     const char* se_env = std::getenv("NEFON_DSV41_SUFFIX_DRAFT");
     const bool allow_suffix = !(se_env && se_env[0] == '0');
 
@@ -1603,6 +1605,15 @@ void Dsv41HttpServer::batch_loop() {
         }
         const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
         ++dec_steps_since_pf;
+        ++batch_dec_steps;
+        if ((batch_dec_steps % 64ULL) == 0ULL && std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
+            uint64_t vh = 0, lh = 0, cm = 0;
+            engine_.get_moe_stats(vh, lh, cm);
+            if (cm > batch_prev_cm + 512ULL) {
+                engine_.promote_hot_experts(2);
+            }
+            batch_prev_cm = cm;
+        }
 
         for (int b = 0; b < B; ++b) {
             const int s = step_slots[b];

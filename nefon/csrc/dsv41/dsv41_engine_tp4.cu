@@ -2119,9 +2119,13 @@ void Dsv41Engine::run_layer_range_tp4(
                     ++issued_pre;
                 }
             }
-            const bool do_pg = use_pregate && max_pg > 0 && ws_[r].dev_moe_ready && ws_[r].lru.capacity >= 64 &&
+            const bool do_pg = !has_vis_toks_ && use_pregate && max_pg > 0 && ws_[r].dev_moe_ready && ws_[r].lru.capacity >= 64 &&
                                (T * cfg.num_experts_per_tok <= 64);
             const bool g_ok = use_graph && tp_graphs_[r] && li < kGraphMaxL && (T_attn >= T);
+            const float* eff_gb = (core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias)
+                ? core_sidecar_.layer_dev(r, li)->gate_bias : lw.gate_bias;
+            const float* eff_gbvl = (core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias_vl)
+                ? core_sidecar_.layer_dev(r, li)->gate_bias_vl : lw.gate_bias_vl;
             auto emit_attn_pre = [&]() {
                 launch_dsv41_hc_mix_split(b.h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
                                           cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
@@ -2131,9 +2135,9 @@ void Dsv41Engine::run_layer_range_tp4(
                 if (do_pg) {
                     // Apply a_pre * a_comb^T so pre-gate predicts in the exact Sinkhorn-mixed FFN basis (before attn_out).
                     launch_dsv41_hc_pre_comb_rmsnorm(b.h, b.a_pre, b.a_comb, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, ws_[r].moe_x_exp, s);
-                    launch_dsv41_moe_route(ws_[r].cublas, ws_[r].moe_x_exp, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
+                    launch_dsv41_moe_route(ws_[r].cublas, ws_[r].moe_x_exp, lw.gate_weight, eff_gb, cfg.routed_scaling_factor,
                                            T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, b.moe_sc, s,
-                                           lw.gate_bias_vl, has_vis_toks_ ? b.d_is_vis : nullptr);
+                                           eff_gbvl, has_vis_toks_ ? b.d_is_vis : nullptr);
                 }
                 if (g_ok) {
                     if (lw.wq_a.bits == lw.wkv.bits && (lw.wq_a.bits == 4 || lw.wq_a.bits == 5 || lw.wq_a.bits == 6)) {
@@ -2501,10 +2505,9 @@ void Dsv41Engine::run_layer_range_tp4(
                 ws_[r].flush_ptr_patches(s);
             }
             const float solo_ub_alpha = (active_slot_ >= 0 && active_slot_ < kMaxBatchSlots) ? slot_unbound_alpha_[active_slot_] : 0.0f;
-            const bool layer_has_sc_bias = (core_sidecar_.layer_dev(r, li) && (core_sidecar_.layer_dev(r, li)->gate_bias || core_sidecar_.layer_dev(r, li)->gate_bias_vl));
-            const float* eff_gb = (core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias) ? core_sidecar_.layer_dev(r, li)->gate_bias : lw.gate_bias;
-            const float* eff_gbvl = (core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias_vl) ? core_sidecar_.layer_dev(r, li)->gate_bias_vl : lw.gate_bias_vl;
-            if (g_ok && !has_vis_toks_ && !layer_has_sc_bias && dsv41_moe_dev_eligible(ws_[r], lw, false, T, cfg.num_experts_per_tok)) {
+            // Sidecar gate_bias pointers stay valid until reload_sidecar_tp4() calls invalidate_tp4_graphs(),
+            // so capturing eff_gb inside moe_pre CUDA graph is 100% safe and keeps L20..L39 graphed + async-DMA overlapped!
+            if (g_ok && !has_vis_toks_ && dsv41_moe_dev_eligible(ws_[r], lw, false, T, cfg.num_experts_per_tok)) {
                 const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
                     (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr));
                 auto& sl_pre = tp_graphs_[r]->moe_pre[li][T - 1];
@@ -2514,7 +2517,7 @@ void Dsv41Engine::run_layer_range_tp4(
                                               T, H, hc, b.f_pre, b.f_post, b.f_comb, s,
                                               reinterpret_cast<float*>(ws_[r].exl3_scratch));
                     launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, b.x_f16, s);
-                    launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
+                    launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, lw.gate_weight, eff_gb, cfg.routed_scaling_factor,
                                            T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s);
                     if (has_any_routed) {
                         // Resolve before shared expert so ev_resolve + cold-expert PCIe DMA overlap
@@ -4899,8 +4902,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             }
             const float* eff_gb_d = (core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias)
                 ? core_sidecar_.layer_dev(r, li)->gate_bias : lw.gate_bias;
-            if (g_ok && !(core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias) &&
-                dsv41_moe_dev_eligible(ws_[r], lw, false, M_pad, cfg.num_experts_per_tok)) {
+            // Sidecar gate_bias pointers are invalidated before reload via invalidate_tp4_graphs() -> safe to graph!
+            if (g_ok && dsv41_moe_dev_eligible(ws_[r], lw, false, M_pad, cfg.num_experts_per_tok)) {
                 const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
                     (lw.expert_vram_ptrs[0] != nullptr || (!lw.expert_host_ptrs.empty() && lw.expert_host_ptrs[0] != nullptr));
                 auto& sl_pre = tp_graphs_[r]->moe_pre[li][graph_bi];
@@ -4910,7 +4913,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                                               M_pad, H, hc, gb.f_pre, gb.f_post, gb.f_comb, s,
                                               reinterpret_cast<float*>(ws_[r].exl3_scratch));
                     launch_dsv41_hc_pre_rmsnorm(gb.h, gb.a_pre, lw.ffn_norm, cfg.rms_norm_eps, M_pad, H, hc, nullptr, gb.x_f16, s);
-                    launch_dsv41_moe_route(ws_[r].cublas, gb.x_f16, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
+                    launch_dsv41_moe_route(ws_[r].cublas, gb.x_f16, lw.gate_weight, eff_gb_d, cfg.routed_scaling_factor,
                                            M_pad, H, cfg.n_routed_experts, cfg.num_experts_per_tok, gb.moe_idx, gb.moe_w, gb.moe_sc, s);
                     if (has_any_routed) {
                         launch_dsv41_moe_dev_resolve(ws_[r], lw, false, 0, gb.x_f16, gb.moe_idx, gb.moe_w,
