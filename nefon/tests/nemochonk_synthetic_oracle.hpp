@@ -9,8 +9,6 @@
 #include <numeric>
 #include <limits>
 #include <cstdlib>
-#include <iostream>
-#include <iomanip>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,8 +21,10 @@ class Oracle {
     struct MqaState { std::vector<D> k, v, ik; };
     const Model& m;
     int pos = 0;
+    int dpos = 0;
     std::vector<GdpState> gs;
     std::vector<MqaState> ms;
+    std::vector<D> mtp_hidden;
 
     static D sigmoid(D x) { return D(1) / (D(1) + std::exp(-x)); }
     static D silu(D x) { return x * sigmoid(x); }
@@ -187,7 +187,7 @@ class Oracle {
 
     std::vector<D> mqa(int l, const std::vector<D>& x) {
         const std::string p = "blk." + std::to_string(l) + ".";
-        const int nq = kQueryHeads, nkv = (l == 2 || l == 4) ? 1 : 0;
+        const int nq = kQueryHeads, nkv = (l == 2 || l == 4 || l == kLayers) ? 1 : 0;
         const int dk = kKeyLength, dv = kKeyLength, di = kIndexerKeyLength, hi = kIndexerHeads;
         auto q = linear(p + "attn_q.weight", x);
         auto k = linear(p + "attn_k.weight", x);
@@ -279,7 +279,8 @@ class Oracle {
 
 public:
     std::vector<D> logits, hidden;
-    explicit Oracle(const Model& model) : m(model), gs(kLayers), ms(kLayers) {
+    const std::vector<D>& mtp_hidden_state() const { return mtp_hidden; }
+    explicit Oracle(const Model& model) : m(model), gs(kLayers), ms(kLayers + 1) {
         for (int l = 0; l < kLayers; ++l) {
             if (l == 2 || l == 4) continue;
             gs[l].conv.assign((kConv - 1) * kGDPChannels, D(0));
@@ -325,6 +326,41 @@ public:
         logits = linear("output.weight", hidden);
         ++pos;
     }
+    void reset_mtp() {
+        dpos = 0;
+        ms[kLayers] = MqaState{};
+        mtp_hidden.clear();
+    }
+
+    std::vector<D> forward_mtp(int64_t token, const std::vector<D>& trunk_hidden) {
+        const std::string p = "blk." + std::to_string(kLayers) + ".";
+        const auto& emb_t = t("token_embd.weight");
+        std::vector<D> emb(kHidden);
+        for (int i = 0; i < kHidden; ++i) emb[i] = emb_t.values[token * kHidden + i];
+        auto en = rms(emb, p + "nextn.enorm.weight", D(1e-5));
+        auto hn = rms(trunk_hidden, p + "nextn.hnorm.weight", D(1e-5));
+        std::vector<D> eh = en;
+        eh.insert(eh.end(), hn.begin(), hn.end());
+        std::vector<D> x = linear(p + "nextn.eh_proj.weight", eh);
+        const auto base = x;
+        auto cur = rms(base, p + "attn_norm.weight", D(1e-5));
+        const int saved_pos = pos;
+        pos = dpos;
+        auto attended = mqa(kLayers, cur);
+        dpos = pos + 1;
+        pos = saved_pos;
+        for (size_t i = 0; i < x.size(); ++i) x[i] += attended[i];
+        // Spec §3.7: routing uses the pre-MQA projection, while the shared
+        // expert consumes RMSNorm(residual, ffn_norm).
+        auto cur_ffn = rms(x, p + "ffn_norm.weight", D(1e-5));
+        auto routed = rms(base, p + "ffn_pre_exp_norm.weight", D(1e-5));
+        auto fo = moe(kLayers, cur_ffn, routed);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += fo[i];
+        mtp_hidden = rms(x, p + "nextn.shared_head_norm.weight", D(1e-5));
+        auto out = linear("output.weight", mtp_hidden);
+        return out;
+    }
+
     void run(const std::vector<int64_t>& tokens) { for (int64_t t : tokens) forward(t); }
 };
 

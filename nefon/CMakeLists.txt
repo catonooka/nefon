@@ -89,6 +89,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_mqa_indexer.cu
     csrc/nemochonk/nemochonk_moe.cu
     csrc/nemochonk/nemochonk_engine.cu
+    csrc/nemochonk/nemochonk_draft.cu
     csrc/nemochonk/nemochonk_engine_device.cu
 )
 
@@ -203,6 +204,7 @@ if(BUILD_TESTING)
             tests/test_qwen4exp_moe_cache_parity.cu
             tests/test_nemochonk_config_and_cache.cu
             tests/test_nemochonk_engine_synthetic.cu
+            tests/test_nemochonk_mtp_spec.cu
             tests/test_nemochonk_prefix_photon.cu
             tests/test_nemochonk_moe_pool.cu
             tests/test_nemochonk_hc_ffn.cu
@@ -307,6 +309,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_engine_synthetic PRIVATE nefon_core)
     add_test(NAME nemochonk_engine_synthetic COMMAND test_nemochonk_engine_synthetic)
     set_tests_properties(nemochonk_engine_synthetic PROPERTIES LABELS "gpu")
+    # NemoChonk native MTP/N-gram speculative decoding and lossless rollback.
+    add_executable(test_nemochonk_mtp_spec tests/test_nemochonk_mtp_spec.cu)
+    target_link_libraries(test_nemochonk_mtp_spec PRIVATE nefon_core)
+    add_test(NAME nemochonk_mtp_spec COMMAND test_nemochonk_mtp_spec)
+    set_tests_properties(nemochonk_mtp_spec PROPERTIES LABELS "gpu" TIMEOUT 300)
     # NemoChonk synthetic three-tier prefix/session/PHOTON state (CPU path, < 48 MiB VRAM).
     add_executable(test_nemochonk_prefix_photon tests/test_nemochonk_prefix_photon.cu)
     target_link_libraries(test_nemochonk_prefix_photon PRIVATE nefon_core)

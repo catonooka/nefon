@@ -2,6 +2,7 @@
 
 #include "arena_allocator.cuh"
 #include "ggml_quants.cuh"
+#include "nemochonk_kernels.cuh"
 
 #include <cuda_runtime.h>
 
@@ -758,10 +759,104 @@ struct NemoChonkSmallDevice::Impl {
     float* state_blob = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
 
+    static constexpr int kMaxSpecDraft = 7;
+    static constexpr int kSpecHistSlots = 1 + (1 + kMaxSpecDraft); // slot 0 = base, 1..8 = step 0..7
+    int64_t token_embd_offset = -1;
+    size_t gdp_conv_floats = 0;
+    size_t gdp_state_floats = 0;
+    std::vector<float*> gdp_conv_hist;
+    std::vector<float*> gdp_state_hist;
+    float* verify_hidden_hist = nullptr;
+    float* verify_logits_hist = nullptr;
+
     ~Impl() {
         if (graph_exec) cudaGraphExecDestroy(graph_exec);
         if (stream) cudaStreamDestroy(stream);
         arena.release();
+    }
+
+    void snapshot_verify_slot(int slot) {
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            if (!cfg.layers[l].has_gdp3) continue;
+            if (gdp_conv_floats) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    gdp_conv_hist[l] + static_cast<size_t>(slot) * gdp_conv_floats,
+                    host_gdp[l].conv, gdp_conv_floats * sizeof(float),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+            if (gdp_state_floats) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(
+                    gdp_state_hist[l] + static_cast<size_t>(slot) * gdp_state_floats,
+                    host_gdp[l].state, gdp_state_floats * sizeof(float),
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            verify_hidden_hist + static_cast<size_t>(slot) * static_cast<size_t>(cfg.hidden_size),
+            host_runtime.hidden, static_cast<size_t>(cfg.hidden_size) * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            verify_logits_hist + static_cast<size_t>(slot) * static_cast<size_t>(cfg.vocab_size),
+            host_runtime.logits, static_cast<size_t>(cfg.vocab_size) * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream));
+    }
+
+    void begin_verify() {
+        if (!ready) throw std::runtime_error("small device engine is not initialized");
+        snapshot_verify_slot(0);
+    }
+
+    void verify_step(int step_idx, int64_t token,
+                     std::vector<float>& logits_out, std::vector<float>& hidden_out) {
+        if (!ready) throw std::runtime_error("small device engine is not initialized");
+        if (step_idx < 0 || step_idx > kMaxSpecDraft)
+            throw std::invalid_argument("GPU verify_step out of range");
+        if (token < 0 || token >= cfg.vocab_size)
+            throw std::runtime_error("token outside vocabulary");
+        const int token32 = static_cast<int>(token);
+        HF_CUDA_CHECK(cudaMemcpyAsync(host_runtime.token, &token32, sizeof(token32),
+                                      cudaMemcpyHostToDevice, stream));
+        launch(false, false);
+        snapshot_verify_slot(1 + step_idx);
+        logits_out.resize(static_cast<size_t>(cfg.vocab_size));
+        hidden_out.resize(static_cast<size_t>(cfg.hidden_size));
+        HF_CUDA_CHECK(cudaMemcpyAsync(logits_out.data(), host_runtime.logits,
+                                      logits_out.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(hidden_out.data(), host_runtime.hidden,
+                                      hidden_out.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    void commit_verify(int accept_idx, int new_seq) {
+        if (!ready) throw std::runtime_error("small device engine is not initialized");
+        if (accept_idx < -1 || accept_idx > kMaxSpecDraft)
+            throw std::invalid_argument("GPU commit_verify accept_idx out of range");
+        if (new_seq < 0 || new_seq > max_seq)
+            throw std::invalid_argument("GPU commit_verify new_seq out of range");
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            if (!cfg.layers[l].has_gdp3) continue;
+            // History slot 0 is pre-verify (accept_idx = -1); slot 1 + i is post-step i.
+            hf::nemochonk::launch_gdp3_rollback(
+                host_gdp[l].state, gdp_state_hist[l] + gdp_state_floats,
+                host_gdp[l].conv, gdp_conv_hist[l] + gdp_conv_floats,
+                accept_idx, gdp_state_floats, gdp_conv_floats, stream);
+        }
+        const int slot = 1 + accept_idx;
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            host_runtime.hidden,
+            verify_hidden_hist + static_cast<size_t>(slot) * static_cast<size_t>(cfg.hidden_size),
+            static_cast<size_t>(cfg.hidden_size) * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(
+            host_runtime.logits,
+            verify_logits_hist + static_cast<size_t>(slot) * static_cast<size_t>(cfg.vocab_size),
+            static_cast<size_t>(cfg.vocab_size) * sizeof(float),
+            cudaMemcpyDeviceToDevice, stream));
+        HF_CUDA_CHECK(cudaMemcpyAsync(host_runtime.seq, &new_seq, sizeof(new_seq),
+                                      cudaMemcpyHostToDevice, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
     void launch(bool capture, bool replay) {
@@ -871,6 +966,7 @@ bool NemoChonkSmallDevice::init(const GgufLoader& loader,
         DeviceTensorDesc d;
         d.hash = nemo_name_hash(t.name.c_str());
         d.offset = static_cast<int64_t>(flat.size());
+        if (t.name == "token_embd.weight") impl_->token_embd_offset = d.offset;
         d.ndim = static_cast<int>(t.dims.size());
         d.type = t.type;
         for (int i = 0; i < 3; ++i)
@@ -900,6 +996,11 @@ bool NemoChonkSmallDevice::init(const GgufLoader& loader,
     impl_->tensor_count = static_cast<int>(host_descs.size());
 
     size_t state_floats = 0;
+    size_t gdp_hist_floats = 0;
+    const size_t gdp_conv_n = static_cast<size_t>(cfg.gdp3_conv_state_len()) * cfg.gdp3_conv_channels();
+    const size_t gdp_state_n = static_cast<size_t>(cfg.ssm_groups) * cfg.gdp3_value_per_head() * cfg.ssm_key_size;
+    impl_->gdp_conv_floats = gdp_conv_n;
+    impl_->gdp_state_floats = gdp_state_n;
     std::vector<DeviceGdpState> host_gdp(cfg.num_layers);
     std::vector<DeviceMqaState> host_mqa(cfg.num_layers);
     std::vector<DeviceLayerInfo> host_layers(cfg.num_layers);
@@ -910,8 +1011,9 @@ bool NemoChonkSmallDevice::init(const GgufLoader& loader,
         host_layers[l].ff_dim = spec.has_moe ? spec.ff_exp : spec.ff_dense;
         host_layers[l].nkv = spec.n_head_kv;
         if (cfg.layers[l].has_gdp3) {
-            state_floats += static_cast<size_t>(cfg.gdp3_conv_state_len()) * cfg.gdp3_conv_channels();
-            state_floats += static_cast<size_t>(cfg.ssm_groups) * cfg.gdp3_value_per_head() * cfg.ssm_key_size;
+            state_floats += gdp_conv_n;
+            state_floats += gdp_state_n;
+            gdp_hist_floats += static_cast<size_t>(Impl::kSpecHistSlots) * (gdp_conv_n + gdp_state_n);
         } else if (cfg.layers[l].has_mqa) {
             const int nkv = cfg.layers[l].n_head_kv;
             state_floats += static_cast<size_t>(impl_->max_seq) * nkv * cfg.attention_key_length;
@@ -919,15 +1021,17 @@ bool NemoChonkSmallDevice::init(const GgufLoader& loader,
             state_floats += static_cast<size_t>(impl_->max_seq) * cfg.indexer_key_length;
         }
     }
+    const size_t verify_io_floats = static_cast<size_t>(Impl::kSpecHistSlots) *
+        static_cast<size_t>(cfg.hidden_size + cfg.vocab_size);
     const size_t required = flat.size() * sizeof(float)
         + host_descs.size() * sizeof(DeviceTensorDesc)
-        + state_floats * sizeof(float)
+        + (state_floats + gdp_hist_floats + verify_io_floats) * sizeof(float)
         + size_t(cfg.hc_streams) * cfg.hidden_size * sizeof(float)
         + size_t(cfg.hidden_size + cfg.vocab_size) * sizeof(float)
         + size_t(impl_->max_seq) * sizeof(float)
         + sizeof(DeviceRuntime) + sizeof(DeviceGdpState) * cfg.num_layers
         + sizeof(DeviceMqaState) * cfg.num_layers
-        + sizeof(DeviceLayerInfo) * cfg.num_layers + 4096;
+        + sizeof(DeviceLayerInfo) * cfg.num_layers + 8192;
     if (required > kDeviceBudget) return false;
     const size_t target = ((required + (2ULL << 20)) / (1ULL << 20)) * (1ULL << 20);
     HF_CUDA_CHECK(cudaStreamCreate(&impl_->stream));
@@ -937,14 +1041,22 @@ bool NemoChonkSmallDevice::init(const GgufLoader& loader,
     impl_->descs = impl_->arena.alloc_typed<DeviceTensorDesc>(host_descs.size(), "nemo_small_descs");
     impl_->state_blob = impl_->arena.alloc_typed<float>(state_floats, "nemo_small_state");
     impl_->state_bytes = state_floats * sizeof(float);
+    float* gdp_hist_blob = gdp_hist_floats > 0
+        ? impl_->arena.alloc_typed<float>(gdp_hist_floats, "nemo_small_gdp_hist")
+        : nullptr;
+    impl_->gdp_conv_hist.assign(cfg.num_layers, nullptr);
+    impl_->gdp_state_hist.assign(cfg.num_layers, nullptr);
+    float* hist_cursor = gdp_hist_blob;
     float* state_cursor = impl_->state_blob;
     for (int l = 0; l < cfg.num_layers; ++l) {
         if (cfg.layers[l].has_gdp3) {
-            const size_t conv_n = static_cast<size_t>(cfg.gdp3_conv_state_len()) * cfg.gdp3_conv_channels();
-            const size_t state_n = static_cast<size_t>(cfg.ssm_groups) * cfg.gdp3_value_per_head() * cfg.ssm_key_size;
             host_gdp[l].conv = state_cursor;
-            host_gdp[l].state = state_cursor + conv_n;
-            state_cursor += conv_n + state_n;
+            host_gdp[l].state = state_cursor + gdp_conv_n;
+            state_cursor += gdp_conv_n + gdp_state_n;
+            impl_->gdp_conv_hist[l] = hist_cursor;
+            hist_cursor += static_cast<size_t>(Impl::kSpecHistSlots) * gdp_conv_n;
+            impl_->gdp_state_hist[l] = hist_cursor;
+            hist_cursor += static_cast<size_t>(Impl::kSpecHistSlots) * gdp_state_n;
         } else if (cfg.layers[l].has_mqa) {
             const int nkv = cfg.layers[l].n_head_kv;
             const size_t kn = static_cast<size_t>(impl_->max_seq) * nkv * cfg.attention_key_length;
@@ -956,6 +1068,12 @@ bool NemoChonkSmallDevice::init(const GgufLoader& loader,
             state_cursor += kn + vn + in;
         }
     }
+    impl_->verify_hidden_hist = impl_->arena.alloc_typed<float>(
+        static_cast<size_t>(Impl::kSpecHistSlots) * static_cast<size_t>(cfg.hidden_size),
+        "nemo_small_verify_hidden");
+    impl_->verify_logits_hist = impl_->arena.alloc_typed<float>(
+        static_cast<size_t>(Impl::kSpecHistSlots) * static_cast<size_t>(cfg.vocab_size),
+        "nemo_small_verify_logits");
     auto* host_runtime = &impl_->host_runtime;
     host_runtime->layers = cfg.num_layers;
     host_runtime->hidden_size = cfg.hidden_size;
@@ -1025,6 +1143,28 @@ void NemoChonkSmallDevice::forward(int64_t token, bool allow_graph,
                                    std::vector<float>& logits,
                                    std::vector<float>& hidden) {
     impl_->forward(token, allow_graph, logits, hidden);
+}
+
+void NemoChonkSmallDevice::begin_verify() { impl_->begin_verify(); }
+
+void NemoChonkSmallDevice::verify_step(int step_idx, int64_t token,
+                                       std::vector<float>& logits,
+                                       std::vector<float>& hidden) {
+    impl_->verify_step(step_idx, token, logits, hidden);
+}
+
+void NemoChonkSmallDevice::commit_verify(int accept_idx, int new_seq) {
+    impl_->commit_verify(accept_idx, new_seq);
+}
+
+const float* NemoChonkSmallDevice::token_embd_device() const {
+    if (!impl_->ready || impl_->token_embd_offset < 0 || !impl_->weights) return nullptr;
+    return impl_->weights + impl_->token_embd_offset;
+}
+
+const float* NemoChonkSmallDevice::hidden_device() const {
+    if (!impl_->ready) return nullptr;
+    return impl_->host_runtime.hidden;
 }
 
 bool NemoChonkSmallDevice::export_state(

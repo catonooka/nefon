@@ -284,6 +284,14 @@ Given input token `tok_t` (embedded via `e = tok_embd[tok_t]`) and previous trun
 9. `h_mtp_norm = RMSNorm(h_mtp, blk.40.nextn.shared_head_norm, 1e-5f)`
 10. `draft_logits = mtp_output_weight @ h_mtp_norm` -> greedy argmax gives `draft_0`; feeding `(draft_0, h_mtp_norm)` back through steps 1–10 yields `draft_1` (MTP-2, or up to `draft_k` steps)!
 
+Engine draft API (GPU-native):
+
+- `NemoChonkMtpDraft` executes `blk.{L}` directly on GPU in a frozen `StaticGpuArena` using raw quantized GGML weights (`Q2_K`/`Q3_K`/`Q4_K`/`Q6_K`/`Q8_0`/`MXFP4`), `NemoChonkMoePool` (auto `Resident` or `InGraphCache`), and its own 1-layer FP16 MQA KV + FP16 Lightning Indexer K cache.
+- `load_shared_device()` shares the trunk's GPU `token_embd.weight` pointer zero-copy (`0` extra embedding VRAM; ~453 MiB saved on 95B-A7B).
+- `ingest_trunk_states()` / `ingest_trunk_states_device()` incrementally append committed trunk tokens (`O(1)` per decode/verify step, no full-history replay).
+- `propose_draft_tokens()` uses prompt-lookup N-gram priority with native GPU MTP fallback; `propose_tokens_device()` reads the trunk's normalized hidden state directly in VRAM and rolls back draft KV in `O(1)` via `rewind_to` / lightweight `snapshot()`+`restore()`.
+- `verify_draft_tokens()` runs on GPU and commits accepted tokens in `O(1)` without replay via `launch_gdp3_rollback` across all GDP3 layers plus `O(1)` MQA/Indexer sequence-length rewind.
+
 ### 3.8 Tekken-num3 Tokenizer & Mistral v15 Chat Template
 - **BPE:** `tokenizer.ggml.model == "gpt2"`, `tokenizer.ggml.pre == "tekken-num3"`, `ignore_merges = true` (rank-by-token-ID BPE — IDENTICAL merge algorithm to `Qwen4Tokenizer`!).
 - **Exact PCRE2 Pre-Tokenizer Regex (`llama-vocab.cpp:464`):**

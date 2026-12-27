@@ -136,7 +136,7 @@ std::vector<float> make_values(size_t n, uint32_t seed, uint32_t type,
             out[i] = static_cast<float>(q) * 0.125f;
         } else if (type == kTypeMXFP4) {
             const int code = positive ? static_cast<int>(x % 8) : static_cast<int>(x % 16);
-            out[i] = static_cast<float>(kMxValues[code]);
+            out[i] = static_cast<float>(kMxValues[code]) * 0.03125f;
         } else {
             const int q = positive ? static_cast<int>(x % 7) : static_cast<int>(x % 13) - 6;
             out[i] = static_cast<float>(q) * 0.0625f;
@@ -151,7 +151,7 @@ void append_f32(Bytes& raw, const std::vector<float>& values) {
 }
 
 // Q8_0 blocks use an exactly representable FP16 scale 0.125 (0x3000).
-// MXFP4 blocks use E8M0=128, whose dequantized scale is exactly 1.0.
+// MXFP4 blocks use E8M0=123, whose dequantized scale is exact 0.03125 (2^-5).
 void quantize(Tensor& t) {
     const size_t k = static_cast<size_t>(t.dims[0]);
     const size_t rows = t.values.size() / k;
@@ -173,14 +173,16 @@ void quantize(Tensor& t) {
                     t.values[r * k + b * 32 + j] = static_cast<float>(q) * 0.125f;
                 }
             } else if (t.type == kTypeMXFP4) {
-                pod<uint8_t>(t.raw, uint8_t(128));
+                constexpr float kMxScale = 0.03125f; // e8m0_to_fp32_half(123) = 2^(123-127)*0.5
+                pod<uint8_t>(t.raw, uint8_t(123));
                 uint8_t packed[16] = {};
                 for (int j = 0; j < 16; ++j) {
                     auto nearest = [&](float value) {
+                        const float scaled = value / kMxScale;
                         int best = 0;
                         float best_err = 1e30f;
                         for (int c = 0; c < 16; ++c) {
-                            const float err = std::fabs(value - float(kMxValues[c]));
+                            const float err = std::fabs(scaled - float(kMxValues[c]));
                             if (err < best_err) { best_err = err; best = c; }
                         }
                         return best;
@@ -188,8 +190,8 @@ void quantize(Tensor& t) {
                     const int lo = nearest(v[j]);
                     const int hi = nearest(v[j + 16]);
                     packed[j] = static_cast<uint8_t>(lo | (hi << 4));
-                    t.values[r * k + b * 32 + j] = static_cast<float>(kMxValues[lo]);
-                    t.values[r * k + b * 32 + j + 16] = static_cast<float>(kMxValues[hi]);
+                    t.values[r * k + b * 32 + j] = static_cast<float>(kMxValues[lo]) * kMxScale;
+                    t.values[r * k + b * 32 + j + 16] = static_cast<float>(kMxValues[hi]) * kMxScale;
                 }
                 t.raw.insert(t.raw.end(), packed, packed + 16);
             } else {
@@ -300,14 +302,16 @@ Model make_model(bool draft = false) {
     Model m;
     put_string(m, "general.architecture", "nemochonk");
     put_u32(m, "general.alignment", 32);
-    put_u32(m, "nemochonk.block_count", kLayers);
+    put_u32(m, "nemochonk.block_count", draft ? kLayers + 1 : kLayers);
     put_u32(m, "nemochonk.nextn_predict_layers", draft ? 1u : 0u);
     put_u32(m, "nemochonk.context_length", 256);
     put_u32(m, "nemochonk.vocab_size", kVocab);
     put_u32(m, "nemochonk.embedding_length", kHidden);
     put_u32(m, "nemochonk.hyper_connection.count", kStreams);
     put_u32(m, "nemochonk.attention.head_count", kQueryHeads);
-    put_i32_array(m, "nemochonk.attention.head_count_kv", {0, 0, 1, 0, 1, 0});
+    put_i32_array(m, "nemochonk.attention.head_count_kv",
+                  draft ? std::vector<int>{0, 0, 1, 0, 1, 0, 1}
+                        : std::vector<int>{0, 0, 1, 0, 1, 0});
     put_u32(m, "nemochonk.attention.key_length", kKeyLength);
     put_u32(m, "nemochonk.attention.value_length", kKeyLength);
     put_u32(m, "nemochonk.attention.indexer.head_count", kIndexerHeads);
@@ -324,8 +328,12 @@ Model make_model(bool draft = false) {
     put_u32(m, "nemochonk.expert_used_count", kTopK);
     put_u32(m, "nemochonk.expert_shared_count", 1);
     put_u32(m, "nemochonk.moe_latent_size", kLatent);
-    put_i32_array(m, "nemochonk.expert_feed_forward_length", {0, 0, kExpertFF, kExpertFF, kExpertFF, 0});
-    put_i32_array(m, "nemochonk.feed_forward_length", {kDenseFF, 0, 0, 0, 0, kDenseFF});
+    put_i32_array(m, "nemochonk.expert_feed_forward_length",
+                  draft ? std::vector<int>{0, 0, kExpertFF, kExpertFF, kExpertFF, 0, kExpertFF}
+                        : std::vector<int>{0, 0, kExpertFF, kExpertFF, kExpertFF, 0});
+    put_i32_array(m, "nemochonk.feed_forward_length",
+                  draft ? std::vector<int>{kDenseFF, 0, 0, 0, 0, kDenseFF, 0}
+                        : std::vector<int>{kDenseFF, 0, 0, 0, 0, kDenseFF});
     put_u32(m, "nemochonk.expert_gating_func", 2);
     put_bool(m, "nemochonk.expert_weights_norm", true);
     put_float(m, "nemochonk.expert_weights_scale", 3.16f);
@@ -337,13 +345,15 @@ Model make_model(bool draft = false) {
     add_tensor(m, "output.weight", {kHidden, kVocab}, kTypeQ8_0);
     add_norm(m, "output_norm.weight", kHidden);
     add_tensor(m, "hc_head_read.weight", {kStreams}, kTypeF32);
-    for (int l = 0; l < kLayers; ++l) {
+    const int layer_count = draft ? kLayers + 1 : kLayers;
+    for (int l = 0; l < layer_count; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         add_norm(m, p + "attn_norm.weight", kHidden);
         add_hc(m, p, "attn");
-        const bool mqa = (l == 2 || l == 4);
+        const bool draft_layer = draft && l == kLayers;
+        const bool mqa = (l == 2 || l == 4) || draft_layer;
         if (mqa) add_mqa(m, l); else add_gdp(m, l);
-        const bool moe = (l == 2 || l == 3 || l == 4);
+        const bool moe = (l == 2 || l == 3 || l == 4) || draft_layer;
         const bool dense = (l == 0 || l == 5);
         if (!moe && !dense) continue;
         add_norm(m, p + "ffn_norm.weight", kHidden);
@@ -355,9 +365,13 @@ Model make_model(bool draft = false) {
             add_moe(m, l);
         }
     }
-    // The current trunk generator is intentionally trunk-only. Task 10 extends
-    // this helper with the separate MTP draft manifest.
-    (void)draft;
+    if (draft) {
+        const std::string p = "blk." + std::to_string(kLayers) + ".nextn.";
+        add_norm(m, p + "enorm.weight", kHidden);
+        add_norm(m, p + "hnorm.weight", kHidden);
+        add_norm(m, p + "shared_head_norm.weight", kHidden);
+        add_tensor(m, p + "eh_proj.weight", {2 * kHidden, kHidden}, kTypeQ8_0);
+    }
     return m;
 }
 

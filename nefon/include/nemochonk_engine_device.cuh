@@ -27,6 +27,20 @@ public:
     void reset();
     void forward(int64_t token, bool allow_graph,
                  std::vector<float>& logits, std::vector<float>& hidden);
+
+    // GPU speculative verification with O(1) launch_gdp3_rollback and O(1)
+    // MQA/Indexer sequence-length rewind (supports M = 1 + draft_k <= 8).
+    void begin_verify();
+    void verify_step(int step_idx, int64_t token,
+                     std::vector<float>& logits, std::vector<float>& hidden);
+    // accept_idx in [-1 .. draft_k]: -1 restores pre-verify state; 0..draft_k
+    // commits pending + accept_idx accepted draft tokens without replay.
+    void commit_verify(int accept_idx, int new_seq);
+
+    // Zero-copy device pointers for MTP draft embedding sharing & hidden feed.
+    const float* token_embd_device() const;
+    const float* hidden_device() const;
+
     bool export_state(std::vector<std::vector<float>>& gdp_conv,
                       std::vector<std::vector<float>>& gdp_state,
                       std::vector<std::vector<float>>& mqa_k,

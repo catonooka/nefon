@@ -1,5 +1,6 @@
 #include "nemochonk_engine.hpp"
 
+#include "nemochonk_draft.hpp"
 #include "nemochonk_engine_device.cuh"
 #include "ggml_quants.cuh"
 #include "gguf_loader.hpp"
@@ -18,6 +19,7 @@
 #include <limits>
 #include <list>
 #include <numeric>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -64,6 +66,11 @@ struct NemoChonkEngine::Impl {
     std::vector<int64_t> tokens;
     std::vector<float> logits;
     std::vector<float> hidden;
+    std::vector<float> hidden_history;
+    std::unique_ptr<NemoChonkMtpDraft> draft;
+    size_t draft_synced_len = 0;
+    std::vector<std::vector<float>> draft_pending_prev_hidden;
+    std::mt19937 spec_rng{std::random_device{}()};
     int64_t sequence = 0;
     int64_t state_kv_len = 0;
     bool photon_compressed = false;
@@ -73,6 +80,26 @@ struct NemoChonkEngine::Impl {
     bool is_loaded = false;
     std::unique_ptr<NemoChonkSmallDevice> small_device;
     bool small_ready = false;
+
+    struct SpecRollback {
+        bool using_gpu = false;
+        std::vector<std::vector<GdpState>> gdp_hist;
+        std::vector<std::vector<float>> step_logits;
+        std::vector<std::vector<float>> step_hiddens;
+        std::vector<int64_t> tokens;
+        std::vector<float> logits;
+        std::vector<float> hidden;
+        size_t hidden_history_size = 0;
+        size_t draft_pending_size = 0;
+        std::vector<int64_t> inputs;
+        int64_t sequence = 0;
+        int64_t kv_len = 0;
+        bool photon_compressed = false;
+        int photon_front = 0;
+        int photon_tail = 0;
+        int photon_c = 1;
+        bool active = false;
+    } spec_rollback;
 
     struct Snapshot {
         std::vector<GdpState> gdp;
@@ -352,8 +379,74 @@ struct NemoChonkEngine::Impl {
         photon_front = s.photon_front;
         photon_tail = s.photon_tail;
         photon_c = s.photon_c;
+        hidden_history.clear();
+        draft_synced_len = 0;
+        draft_pending_prev_hidden.clear();
+        if (draft) draft->reset();
         update_kv_len();
         return true;
+    }
+
+    void sync_draft_from_trunk() {
+        if (!draft) return;
+        const size_t total = tokens.size();
+        if (draft_synced_len > total) {
+            draft->reset();
+            draft_synced_len = 0;
+            draft_pending_prev_hidden.clear();
+        }
+        if (draft_synced_len == total) return;
+
+        const size_t width = static_cast<size_t>(cfg.hidden_size);
+        const size_t need = total - draft_synced_len;
+        std::vector<int64_t> slice_tokens(tokens.begin() + static_cast<ptrdiff_t>(draft_synced_len),
+                                          tokens.end());
+        if (draft_pending_prev_hidden.size() == need) {
+            draft->ingest_trunk_states(slice_tokens, draft_pending_prev_hidden,
+                                       static_cast<int>(need));
+            draft_synced_len = total;
+            draft_pending_prev_hidden.clear();
+            return;
+        }
+        const size_t required = total * width;
+        if (hidden_history.size() < required) {
+            throw std::runtime_error("trunk hidden history is incomplete; cannot synchronize MTP draft");
+        }
+        std::vector<std::vector<float>> previous;
+        previous.reserve(need);
+        for (size_t i = draft_synced_len; i < total; ++i) {
+            previous.emplace_back(width, 0.0f);
+            if (i > 0) {
+                const size_t offset = (i - 1) * width;
+                std::copy(hidden_history.begin() + offset,
+                          hidden_history.begin() + offset + width, previous.back().begin());
+            }
+        }
+        draft->ingest_trunk_states(slice_tokens, previous, static_cast<int>(need));
+        draft_synced_len = total;
+        draft_pending_prev_hidden.clear();
+        hidden_history.clear();
+    }
+
+    void load_draft_impl(const std::string& path) {
+        auto next = std::make_unique<NemoChonkMtpDraft>();
+        if (small_ready && small_device && small_device->token_embd_device() != nullptr) {
+            NemoChonkMtpSharedEmbedding shared;
+            shared.d_ptr = small_device->token_embd_device();
+            shared.type = uint32_t(GgmlType::F32);
+            shared.vocab_size = cfg.vocab_size;
+            shared.hidden_size = cfg.hidden_size;
+            next->load_shared_device(path, shared);
+        } else {
+            next->load_shared(path, loader);
+        }
+        draft = std::move(next);
+        options.draft_model_path = path;
+        stats.draft_vram_bytes = draft->vram_bytes();
+        stats.draft_shared_embed = draft->uses_shared_embedding();
+        draft_synced_len = 0;
+        draft_pending_prev_hidden.clear();
+        if (is_loaded && !tokens.empty()) sync_draft_from_trunk();
     }
 
     void fresh_state() {
@@ -367,6 +460,10 @@ struct NemoChonkEngine::Impl {
         tokens.clear();
         logits.clear();
         hidden.clear();
+        hidden_history.clear();
+        if (draft) draft->reset();
+        draft_synced_len = 0;
+        draft_pending_prev_hidden.clear();
         gdp.assign(static_cast<size_t>(cfg.num_layers), {});
         mqa.assign(static_cast<size_t>(cfg.num_layers), {});
         for (int l = 0; l < cfg.num_layers; ++l) {
@@ -857,6 +954,12 @@ struct NemoChonkEngine::Impl {
     void forward_token(int64_t token, bool allow_graph = false) {
         if (!is_loaded) throw std::runtime_error("NemoChonk engine is not loaded");
         if (token < 0 || token >= cfg.vocab_size) throw std::runtime_error("token outside vocabulary");
+        const size_t width = static_cast<size_t>(cfg.hidden_size);
+        std::vector<float> prev_h;
+        if (draft) {
+            if (!tokens.empty() && hidden.size() == width) prev_h = hidden;
+            else prev_h.assign(width, 0.0f);
+        }
         if (small_ready && small_device) {
             small_device->forward(token, allow_graph, logits, hidden);
             sequence = small_device->seq_len();
@@ -865,6 +968,11 @@ struct NemoChonkEngine::Impl {
             stats.mqa_kv_len = static_cast<size_t>(std::max<int64_t>(sequence, 0));
             stats.graph_captures = small_device->graph_captures();
             stats.graph_replays = small_device->graph_replays();
+            if (draft) {
+                draft_pending_prev_hidden.push_back(std::move(prev_h));
+            } else if (hidden_history.size() < 4096 * width) {
+                hidden_history.insert(hidden_history.end(), hidden.begin(), hidden.end());
+            }
             return;
         }
         std::vector<float> streams = initial_streams(token);
@@ -872,9 +980,321 @@ struct NemoChonkEngine::Impl {
         // hc_head_read is a global tensor, not a block tensor.
         hidden = read("", "head", "output_norm.weight", streams);
         linear("output.weight", hidden, logits);
+        if (draft) {
+            draft_pending_prev_hidden.push_back(std::move(prev_h));
+        } else if (hidden_history.size() < 4096 * width) {
+            hidden_history.insert(hidden_history.end(), hidden.begin(), hidden.end());
+        }
         tokens.push_back(token);
         ++sequence;
         update_kv_len();
+    }
+
+    static int spec_argmax(const float* values, int n) {
+        int best = 0;
+        for (int i = 1; i < n; ++i)
+            if (values[i] > values[best]) best = i;
+        return best;
+    }
+
+    std::vector<int64_t> lookup_ngram_draft_impl(int64_t pending_token,
+                                                  int max_draft, int ngram) const {
+        if (max_draft <= 0 || ngram <= 0) return {};
+        max_draft = std::min(max_draft, 7);
+        const int len = static_cast<int>(tokens.size());
+        const int oldest = len - (ngram - 1);
+        if (oldest < 0) return {};
+        // The candidate occurrence must end before the current history: at
+        // least one token after it is needed to form a useful draft.
+        for (int i = oldest; i >= 0; --i) {
+            const int end = i + ngram;
+            if (end >= len || tokens[i + ngram - 1] != pending_token) continue;
+            bool match = true;
+            for (int j = 0; j < ngram - 1; ++j) {
+                if (tokens[i + j] != tokens[oldest + j]) { match = false; break; }
+            }
+            if (!match) continue;
+            const int available = len - end;
+            const int count = std::min(max_draft, available);
+            return std::vector<int64_t>(tokens.begin() + end,
+                                        tokens.begin() + end + count);
+        }
+        return {};
+    }
+
+    void restore_spec_base() {
+        auto& rb = spec_rollback;
+        if (rb.using_gpu && small_ready && small_device) {
+            small_device->commit_verify(-1, static_cast<int>(rb.sequence));
+        } else {
+            // MQA/Indexer caches are append-only. Discard only the unverified
+            // suffix instead of copying a complete KV cache for every draft token.
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                const auto& layer = cfg.layers[l];
+                if (!layer.has_mqa) continue;
+                const size_t n = static_cast<size_t>(rb.kv_len);
+                mqa[l].k.resize(n * static_cast<size_t>(layer.n_head_kv) *
+                                static_cast<size_t>(cfg.attention_key_length));
+                mqa[l].v.resize(n * static_cast<size_t>(layer.n_head_kv) *
+                                static_cast<size_t>(cfg.attention_value_length));
+                mqa[l].indexer_k.resize(n * static_cast<size_t>(cfg.indexer_key_length));
+            }
+            if (!rb.gdp_hist.empty()) gdp = rb.gdp_hist[0];
+        }
+        tokens = rb.tokens;
+        logits = rb.logits;
+        hidden = rb.hidden;
+        hidden_history.resize(rb.hidden_history_size);
+        draft_pending_prev_hidden.resize(rb.draft_pending_size);
+        sequence = rb.sequence;
+        state_kv_len = rb.kv_len;
+        photon_compressed = rb.photon_compressed;
+        photon_front = rb.photon_front;
+        photon_tail = rb.photon_tail;
+        photon_c = rb.photon_c;
+        stats.mqa_kv_len = static_cast<size_t>(std::max<int64_t>(state_kv_len, 0));
+    }
+
+    std::vector<float> forward_verify_logits_impl(int64_t pending_token,
+                                                   const std::vector<int64_t>& draft_tokens) {
+        if (!is_loaded) throw std::runtime_error("NemoChonk engine is not loaded");
+        if (photon_requested()) {
+            throw std::runtime_error("speculative verify with PHOTON compression is not supported");
+        }
+        if (spec_rollback.active) throw std::runtime_error("speculative verify already active");
+        if (draft_tokens.size() > 7) throw std::invalid_argument("draft_k must be <= 7");
+        auto& rb = spec_rollback;
+        rb = SpecRollback{};
+        rb.using_gpu = (small_ready && small_device != nullptr);
+        rb.tokens = tokens;
+        rb.logits = logits;
+        rb.hidden = hidden;
+        rb.hidden_history_size = hidden_history.size();
+        rb.draft_pending_size = draft_pending_prev_hidden.size();
+        rb.sequence = sequence;
+        rb.kv_len = state_kv_len;
+        rb.photon_compressed = photon_compressed;
+        rb.photon_front = photon_front;
+        rb.photon_tail = photon_tail;
+        rb.photon_c = photon_c;
+        rb.inputs.reserve(draft_tokens.size() + 1);
+        rb.inputs.push_back(pending_token);
+        rb.inputs.insert(rb.inputs.end(), draft_tokens.begin(), draft_tokens.end());
+        rb.step_logits.resize(rb.inputs.size());
+        rb.step_hiddens.resize(rb.inputs.size());
+        rb.active = true;
+
+        std::vector<float> all_logits;
+        all_logits.reserve(rb.inputs.size() * static_cast<size_t>(cfg.vocab_size));
+        try {
+            if (rb.using_gpu) {
+                small_device->begin_verify();
+                for (size_t i = 0; i < rb.inputs.size(); ++i) {
+                    small_device->verify_step(static_cast<int>(i), rb.inputs[i],
+                                              rb.step_logits[i], rb.step_hiddens[i]);
+                    all_logits.insert(all_logits.end(),
+                                      rb.step_logits[i].begin(), rb.step_logits[i].end());
+                }
+            } else {
+                rb.gdp_hist.reserve(rb.inputs.size() + 1);
+                rb.gdp_hist.push_back(gdp);
+                for (size_t i = 0; i < rb.inputs.size(); ++i) {
+                    const int64_t token = rb.inputs[i];
+                    if (token < 0 || token >= cfg.vocab_size)
+                        throw std::runtime_error("token outside vocabulary");
+                    std::vector<float> streams = initial_streams(token);
+                    for (int l = 0; l < cfg.num_layers; ++l) forward_layer(l, streams);
+                    rb.step_hiddens[i] = read("", "head", "output_norm.weight", streams);
+                    linear("output.weight", rb.step_hiddens[i], rb.step_logits[i]);
+                    rb.gdp_hist.push_back(gdp);
+                    all_logits.insert(all_logits.end(),
+                                      rb.step_logits[i].begin(), rb.step_logits[i].end());
+                }
+            }
+        } catch (...) {
+            restore_spec_base();
+            rb.active = false;
+            rb.inputs.clear();
+            rb.gdp_hist.clear();
+            rb.step_logits.clear();
+            rb.step_hiddens.clear();
+            throw;
+        }
+        return all_logits;
+    }
+
+    void commit_verify_accept_impl(int n_accepted, int draft_k) {
+        auto& rb = spec_rollback;
+        if (!rb.active || draft_k != static_cast<int>(rb.inputs.size()) - 1 ||
+            n_accepted < 0 || n_accepted > draft_k)
+            throw std::invalid_argument("invalid speculative commit");
+
+        const int n_commit = n_accepted + 1;
+        const int64_t new_seq = rb.sequence + n_commit;
+        const int64_t new_kv = rb.kv_len + n_commit;
+
+        // O(1) rollback without replaying accepted tokens:
+        // - GPU path calls launch_gdp3_rollback(..., accept_idx = n_accepted)
+        //   and rewinds MQA/Indexer sequence length directly on device.
+        // - CPU path restores gdp_hist[n_commit] and trims append-only MQA/Indexer tails.
+        if (rb.using_gpu && small_ready && small_device) {
+            small_device->commit_verify(n_accepted, static_cast<int>(new_seq));
+        } else {
+            gdp = rb.gdp_hist[static_cast<size_t>(n_commit)];
+            for (int l = 0; l < cfg.num_layers; ++l) {
+                const auto& layer = cfg.layers[l];
+                if (!layer.has_mqa) continue;
+                const size_t n = static_cast<size_t>(new_kv);
+                mqa[l].k.resize(n * static_cast<size_t>(layer.n_head_kv) *
+                                static_cast<size_t>(cfg.attention_key_length));
+                mqa[l].v.resize(n * static_cast<size_t>(layer.n_head_kv) *
+                                static_cast<size_t>(cfg.attention_value_length));
+                mqa[l].indexer_k.resize(n * static_cast<size_t>(cfg.indexer_key_length));
+            }
+        }
+
+        const size_t width = static_cast<size_t>(cfg.hidden_size);
+        tokens = rb.tokens;
+        hidden_history.resize(rb.hidden_history_size);
+        draft_pending_prev_hidden.resize(rb.draft_pending_size);
+        for (int i = 0; i < n_commit; ++i) {
+            tokens.push_back(rb.inputs[static_cast<size_t>(i)]);
+            if (draft) {
+                if (i == 0) {
+                    if (!rb.tokens.empty() && rb.hidden.size() == width) {
+                        draft_pending_prev_hidden.push_back(rb.hidden);
+                    } else {
+                        draft_pending_prev_hidden.emplace_back(width, 0.0f);
+                    }
+                } else {
+                    draft_pending_prev_hidden.push_back(rb.step_hiddens[static_cast<size_t>(i - 1)]);
+                }
+            } else if (hidden_history.size() < 4096 * width) {
+                const auto& h_i = rb.step_hiddens[static_cast<size_t>(i)];
+                hidden_history.insert(hidden_history.end(), h_i.begin(), h_i.end());
+            }
+        }
+
+        logits = rb.step_logits[static_cast<size_t>(n_accepted)];
+        hidden = rb.step_hiddens[static_cast<size_t>(n_accepted)];
+        sequence = new_seq;
+        state_kv_len = new_kv;
+        stats.mqa_kv_len = static_cast<size_t>(std::max<int64_t>(state_kv_len, 0));
+
+        rb.active = false;
+        rb.inputs.clear();
+        rb.gdp_hist.clear();
+        rb.step_logits.clear();
+        rb.step_hiddens.clear();
+        rb.tokens.clear();
+        rb.logits.clear();
+        rb.hidden.clear();
+    }
+
+    std::vector<float> spec_probabilities(const float* logits, int n,
+                                           float temperature, float top_p) const {
+        std::vector<double> p(n);
+        double mx = -std::numeric_limits<double>::infinity();
+        for (int i = 0; i < n; ++i) mx = std::max(mx, static_cast<double>(logits[i]) / temperature);
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            p[i] = std::exp(static_cast<double>(logits[i]) / temperature - mx);
+            sum += p[i];
+        }
+        for (double& v : p) v /= sum;
+        if (top_p < 1.0f) {
+            std::vector<int> order(n);
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                return p[a] != p[b] ? p[a] > p[b] : a < b;
+            });
+            std::vector<bool> keep(n, false);
+            double cumulative = 0.0;
+            for (int idx : order) {
+                keep[idx] = true;
+                cumulative += p[idx];
+                if (cumulative >= top_p) break;
+            }
+            sum = 0.0;
+            for (int i = 0; i < n; ++i) {
+                if (!keep[i]) p[i] = 0.0;
+                sum += p[i];
+            }
+            for (double& v : p) v /= sum;
+        }
+        return std::vector<float>(p.begin(), p.end());
+    }
+
+    int spec_sample(const std::vector<float>& p) {
+        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+        const double r = uniform(spec_rng);
+        double cumulative = 0.0;
+        for (size_t i = 0; i < p.size(); ++i) {
+            cumulative += p[i];
+            if (r <= cumulative) return static_cast<int>(i);
+        }
+        return static_cast<int>(p.size() - 1);
+    }
+
+    NemoChonkSpecVerifyResult verify_draft_tokens_impl(
+        int64_t pending_token, const std::vector<int64_t>& draft_tokens,
+        bool greedy, float temperature, float top_p,
+        const std::vector<float>* draft_logits) {
+        if (!(temperature > 0.0f) || top_p <= 0.0f || top_p > 1.0f)
+            throw std::invalid_argument("invalid speculative sampling parameters");
+        const int k = static_cast<int>(draft_tokens.size());
+        if (!greedy && k > 0 &&
+            (!draft_logits || draft_logits->size() != static_cast<size_t>(k) * cfg.vocab_size))
+            throw std::invalid_argument("speculative sampling requires one draft logits row per token");
+        const std::vector<float> all = forward_verify_logits_impl(pending_token, draft_tokens);
+        const int vocab = cfg.vocab_size;
+        int accepted = 0;
+        int next = 0;
+        auto finish = [&](int n_acc, int next_token) {
+            NemoChonkSpecVerifyResult result;
+            result.n_accepted = n_acc;
+            result.n_forwarded = k + 1;
+            result.tokens.insert(result.tokens.end(), draft_tokens.begin(),
+                                 draft_tokens.begin() + n_acc);
+            result.tokens.push_back(next_token);
+            stats.spec_proposed += static_cast<uint64_t>(k);
+            stats.spec_accepted += static_cast<uint64_t>(n_acc);
+            commit_verify_accept_impl(n_acc, k);
+            return result;
+        };
+        if (greedy) {
+            for (; accepted < k; ++accepted) {
+                const int target = spec_argmax(all.data() + accepted * vocab, vocab);
+                if (target != draft_tokens[accepted]) break;
+            }
+            next = spec_argmax(all.data() + accepted * vocab, vocab);
+            return finish(accepted, next);
+        }
+
+        // Speculative sampling: accept d with min(1, p(d)/q(d)); on
+        // rejection sample the correction from normalized max(0, p-q).
+        for (; accepted < k; ++accepted) {
+            const auto p = spec_probabilities(all.data() + accepted * vocab, vocab,
+                                               temperature, top_p);
+            const auto q = spec_probabilities(draft_logits->data() + accepted * vocab, vocab,
+                                               temperature, top_p);
+            const int d = static_cast<int>(draft_tokens[accepted]);
+            const double acceptance = q[d] > 0.0f ? std::min(1.0, double(p[d]) / q[d]) : 0.0;
+            std::uniform_real_distribution<double> uniform(0.0, 1.0);
+            if (uniform(spec_rng) < acceptance) continue;
+            std::vector<float> adjusted(vocab, 0.0f);
+            double sum = 0.0;
+            for (int i = 0; i < vocab; ++i) {
+                adjusted[i] = std::max(0.0f, p[i] - q[i]);
+                sum += adjusted[i];
+            }
+            if (sum <= 0.0) adjusted = p;
+            else for (float& v : adjusted) v = static_cast<float>(v / sum);
+            return finish(accepted, spec_sample(adjusted));
+        }
+        const auto bonus = spec_probabilities(all.data() + accepted * vocab, vocab,
+                                               temperature, top_p);
+        return finish(accepted, spec_sample(bonus));
     }
 
     bool cache_enabled() const {
@@ -1355,6 +1775,7 @@ struct NemoChonkEngine::Impl {
         fresh_state();
         init_prefix_cache();
         is_loaded = true;
+        if (!options.draft_model_path.empty()) load_draft_impl(options.draft_model_path);
         if (!options.session_resume_dir.empty()) restore_session_impl({});
     }
 };
@@ -1370,6 +1791,51 @@ NemoChonkEngine::NemoChonkEngine(NemoChonkEngine&&) noexcept = default;
 NemoChonkEngine& NemoChonkEngine::operator=(NemoChonkEngine&&) noexcept = default;
 
 void NemoChonkEngine::load(const Options& options) { impl_->load_impl(options); }
+
+void NemoChonkEngine::load_draft(const std::string& path) {
+    if (!impl_ || !impl_->is_loaded) throw std::runtime_error("NemoChonk engine is not loaded");
+    impl_->load_draft_impl(path);
+}
+
+std::vector<int64_t> NemoChonkEngine::propose_draft_tokens(int64_t pending_token, int max_draft,
+                                                            std::vector<float>* draft_logits) {
+    if (!impl_ || !impl_->is_loaded) throw std::runtime_error("NemoChonk engine is not loaded");
+    if (draft_logits) draft_logits->clear();
+    const int count = max_draft > 0 ? max_draft : impl_->options.draft_k;
+    if (count <= 0) return {};
+
+    // Prompt lookup is the cheap, exact prior: use it whenever the pending
+    // suffix has a match, and fall through to native MTP otherwise.
+    if (impl_->options.ngram_draft) {
+        auto ngram = impl_->lookup_ngram_draft_impl(pending_token, count,
+                                                     std::max(1, impl_->options.ngram_n));
+        if (!ngram.empty()) return ngram;
+    }
+    if (!impl_->draft)
+        throw std::runtime_error("no NemoChonk MTP or prompt-lookup drafter matched");
+    impl_->sync_draft_from_trunk();
+
+    const auto saved = impl_->draft->snapshot();
+    try {
+        std::vector<int64_t> result;
+        if (impl_->small_ready && impl_->small_device && !impl_->tokens.empty() &&
+            impl_->small_device->hidden_device() != nullptr) {
+            result = impl_->draft->propose_tokens_device(
+                pending_token, impl_->small_device->hidden_device(), count, draft_logits);
+        } else {
+            std::vector<float> trunk_hidden = impl_->hidden;
+            const size_t width = static_cast<size_t>(impl_->cfg.hidden_size);
+            if (trunk_hidden.size() != width) trunk_hidden.assign(width, 0.0f);
+            result = impl_->draft->propose_tokens(pending_token, trunk_hidden, count, draft_logits);
+        }
+        impl_->draft->restore(saved);
+        return result;
+    } catch (...) {
+        impl_->draft->restore(saved);
+        throw;
+    }
+}
+
 void NemoChonkEngine::reset() { if (impl_->is_loaded) impl_->fresh_state(); }
 void NemoChonkEngine::release() {
     if (impl_->is_loaded) impl_->persist_session_if_configured();
@@ -1464,6 +1930,24 @@ int NemoChonkEngine::decode_greedy(int64_t token, std::atomic_bool& cancel) {
     const int rc = decode_step(token, cancel);
     if (rc != 0) return rc;
     return static_cast<int>(std::max_element(impl_->logits.begin(), impl_->logits.end()) - impl_->logits.begin());
+}
+std::vector<int64_t> NemoChonkEngine::lookup_ngram_draft(int64_t pending_token,
+                                                          int max_draft, int ngram) const {
+    return impl_->lookup_ngram_draft_impl(pending_token, max_draft, ngram);
+}
+std::vector<float> NemoChonkEngine::forward_verify_logits(
+    int64_t pending_token, const std::vector<int64_t>& draft_tokens) {
+    return impl_->forward_verify_logits_impl(pending_token, draft_tokens);
+}
+void NemoChonkEngine::commit_verify_accept(int n_accepted, int draft_k) {
+    impl_->commit_verify_accept_impl(n_accepted, draft_k);
+}
+NemoChonkSpecVerifyResult NemoChonkEngine::verify_draft_tokens(
+    int64_t pending_token, const std::vector<int64_t>& draft_tokens,
+    bool greedy, float temperature, float top_p,
+    const std::vector<float>* draft_logits) {
+    return impl_->verify_draft_tokens_impl(pending_token, draft_tokens, greedy, temperature, top_p,
+                                            draft_logits);
 }
 const NemoChonkEngine::Stats& NemoChonkEngine::stats() const { return impl_->stats; }
 int64_t NemoChonkEngine::seq_len() const { return impl_->sequence; }

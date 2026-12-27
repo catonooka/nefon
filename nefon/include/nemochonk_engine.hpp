@@ -9,6 +9,12 @@
 
 namespace hf {
 
+struct NemoChonkSpecVerifyResult {
+    int n_accepted = 0;
+    int n_forwarded = 0;
+    std::vector<int64_t> tokens;  // accepted drafts + correction/bonus (pending)
+};
+
 // Portable NemoChonk trunk API.  The implementation is intentionally hidden:
 // callers use the same interface for eager, cached and CUDA-Graph execution.
 enum class NemoChonkGraphMode { EagerOnly, Unified };
@@ -23,6 +29,10 @@ struct NemoChonkEngineOptions {
     int moe_cache_capacity = 32;
     int encoder_layers = 0;
     int encoder_experts = 0;
+    std::string draft_model_path;
+    int draft_k = 2;
+    bool ngram_draft = true;
+    int ngram_n = 3;
 
     // Task 9 stateful execution is opt-in.  The CPU state path is used whenever
     // a snapshot/cache/session/PHOTON mode needs access to the recurrent state;
@@ -64,8 +74,12 @@ struct NemoChonkEngineStats {
     uint64_t session_resume_hits = 0;
     uint64_t session_resume_misses = 0;
     uint64_t photon_compressed_tokens = 0;
+    uint64_t spec_proposed = 0;
+    uint64_t spec_accepted = 0;
     size_t mqa_kv_len = 0;
     size_t vram_bytes = 0;
+    size_t draft_vram_bytes = 0;
+    bool draft_shared_embed = false;
 };
 
 class NemoChonkEngine {
@@ -89,6 +103,24 @@ public:
     int prefill(const std::vector<int64_t>& tokens, std::atomic_bool& cancel);
     int decode_step(int64_t token, std::atomic_bool& cancel);
     int decode_greedy(int64_t token, std::atomic_bool& cancel);
+
+    // Prompt-lookup draft and lossless speculative verification.  The pending
+    // token is not committed; verify commits pending + accepted draft tokens only.
+    std::vector<int64_t> lookup_ngram_draft(int64_t pending_token, int max_draft,
+                                            int ngram = 3) const;
+    std::vector<float> forward_verify_logits(int64_t pending_token,
+                                              const std::vector<int64_t>& draft_tokens);
+    void commit_verify_accept(int n_accepted, int draft_k);
+    NemoChonkSpecVerifyResult verify_draft_tokens(int64_t pending_token,
+                                                   const std::vector<int64_t>& draft_tokens,
+                                                   bool greedy = true,
+                                                   float temperature = 1.0f,
+                                                   float top_p = 1.0f,
+                                                   const std::vector<float>* draft_logits = nullptr);
+
+    void load_draft(const std::string& model_path);
+    std::vector<int64_t> propose_draft_tokens(int64_t pending_token, int max_draft,
+                                               std::vector<float>* draft_logits = nullptr);
 
     const Stats& stats() const;
     int64_t seq_len() const;
