@@ -3,7 +3,9 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <algorithm>
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -14,6 +16,7 @@
 #include "model_weights.cuh"
 #include "kernel_contract.cuh"
 #include "prefix_ring_cache.cuh"
+#include "cache_scout.hpp"
 #include "sampler_248k.cuh"
 #include "dfly2_drafter.cuh"
 #include "qwen4_dflash2.cuh"
@@ -31,10 +34,13 @@ struct RequestCancelled : std::runtime_error {
     RequestCancelled() : std::runtime_error("request cancelled: client disconnected") {}
 };
 
+// Cached environment toggle (default on; =0 restores exact baseline).
+bool mtp_idx_reuse_enabled();
+
 // Standalone Single-GPU Hybrid Inference Engine (HyperFold-3090)
 class HyperFoldEngine {
 public:
-    HyperFoldEngine() = default;
+    HyperFoldEngine();
     ~HyperFoldEngine();
 
     HyperFoldEngine(const HyperFoldEngine&) = delete;
@@ -113,6 +119,12 @@ public:
 
     // Polled between prefill chunks; returning true aborts the prefill with RequestCancelled. Set per request.
     void set_cancel_check(std::function<bool()> f) { cancel_ = std::move(f); }
+    // Optional atomic exact token ranges [tok_begin, tok_end) (e.g., matched tool schemas) pinned
+    // as unbroken exact tiles during PHOTON-DSA prefill. Cleared automatically after prefill.
+    const EngineRuntimeConfig& config() const { return cfg_; }
+    void set_next_pinned_exact_ranges(std::vector<std::pair<int, int>> ranges) {
+        next_pinned_exact_ranges_ = std::move(ranges);
+    }
 
     // True if the most recent decode step ran one-time overhead (CUDA graph capture or LazyPHOTON
     // span refresh) whose latency must not poison AdaptiveSpecController's steady-state timing EMA.
@@ -304,6 +316,18 @@ public:
     int  lora_rank() const { return weights_.lora_rank; }
     double vram_lora_mib() const { return double(weights_.total_lora_bytes) / (1024.0 * 1024.0); }
     const PrefixRingCache& prefix_ring() const { return prefix_ring_; }
+
+    // --- CacheScout: non-blocking NVMe->RAM prefix warm-up ---
+    // Computes block hashes for `prompt_tokens` and queues spilled 2,048-token KV chunks on a
+    // single background worker (deduplicated in-flight). Never touches GPU memory/streams and
+    // never holds inference locks during disk I/O. Returns tokens covered by queued blocks
+    // (0 when NEFON_CACHE_SCOUT=0, no L3 spill, or the prompt has no full block).
+    size_t prefetch_prefix_async(const std::vector<int64_t>& prompt_tokens,
+                                 int pinned_prefix = 0, Hash128 tenant_salt = {});
+    // Stop/join the background prefetch worker and drop pending block hashes.
+    void stop_prefetch_async();
+    // Server wires its inference lock here so RAM-ring installs run only while inference is idle.
+    void set_prefetch_install_gate(std::function<void(const std::function<void()>&)> gate);
     bool has_tier2_kv() const { return tier2_kv_.enabled; }
     int  total_context_capacity() const { return kv_.max_tokens + (tier2_kv_.enabled ? tier2_kv_.cold_max_tokens : 0); }
 
@@ -323,6 +347,35 @@ public:
     int slot_seq_len(int slot) const;
     void reset_slot(int slot);
     const float* prefill_slot(int slot, const int64_t* tokens, int M, bool compute_logits = true);
+    int prefill_slot_with_prefix_cache(
+        int slot,
+        const int64_t* tokens,
+        int M,
+        bool compute_logits = true,
+        int pinned_prefix = 0,
+        Hash128 tenant_salt = {}
+    );
+    // Incremental chunked slot prefill with PrefixRingCache restore + boundary capture
+    // (enables SRPT + prefill/decode interleaving across batch slots).
+    int begin_slot_prefill_with_prefix_cache(
+        int slot,
+        const int64_t* tokens,
+        int M,
+        int pinned_prefix,
+        Hash128 tenant_salt,
+        Hash128& out_cur_hash
+    );
+    void advance_slot_prefill_chunk(
+        int slot,
+        const int64_t* tokens,
+        int pos,
+        int chunk,
+        int M,
+        bool compute_logits,
+        int pinned_prefix,
+        Hash128 tenant_salt,
+        Hash128& io_cur_hash
+    );
     const float* forward_batch_decode_logits(const int32_t* slot_ids, const int64_t* tokens, int B);
     void forward_batch_decode(
         const int32_t* slot_ids,
@@ -452,6 +505,7 @@ private:
         int16_t       ngram_rows[MAX_BATCH_SLOTS * ModelConfig::PLE_NUM_HEADS * ModelConfig::PLE_ROW_WORDS];
         int32_t       past_len[MAX_BATCH_SLOTS];
         int32_t       kv_base[MAX_BATCH_SLOTS];
+        int32_t       slot_ids[MAX_BATCH_SLOTS];
         float*        gdn_state_ptrs[MAX_BATCH_SLOTS];
         half*         gdn_conv_ptrs[MAX_BATCH_SLOTS];
         half*         ple_conv_ptrs[MAX_BATCH_SLOTS];
@@ -535,6 +589,7 @@ private:
     std::vector<int64_t> lazy_prompt_tokens_;       // host copy of prompt token IDs (~256 KiB @ 32K)
     std::vector<uint8_t> lazy_exact_blk_mask_;      // host mirror of 4-token block exactness mask
     std::vector<int>     lazy_exact_tiles_;         // compressed tiles made exact so far (leaf memory)
+    std::vector<std::pair<int, int>> next_pinned_exact_ranges_; // atomic exact ranges (e.g. tool schemas)
     // LazyPHOTON memory of the live session: a turn resumed in place after a PHOTON prompt
     // reuses the compressed KV as it is, so the range, the exact tiles and the front anchor
     // survive the request (see remember_session_refinement / resume_session).
@@ -613,6 +668,12 @@ private:
     void check_cancel() const { if (cancel_ && cancel_()) throw RequestCancelled(); }
     int  lookup_ngram_draft(int64_t pending_token, int max_k, int64_t* out_draft) const;
 
+    // CacheScout worker + install gate (gate serializes only brief host-RAM ring installs).
+    void prefetch_one_block_(const Hash128& hash, const std::atomic<bool>& stop);
+    void run_prefetch_gate_(const std::function<void()>& fn);
+    CacheScout cache_scout_;
+    mutable std::mutex prefetch_gate_mtx_;
+    std::function<void(const std::function<void()>&)> prefetch_install_gate_;
     bool initialized_ = false;
 };
 

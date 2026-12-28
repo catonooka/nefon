@@ -1,6 +1,7 @@
 #include "dsv41_http_server.hpp"
 #include "dsv41_loop_guard.hpp"
 #include "dsv41_dsml.hpp"
+#include "http_common.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -2180,10 +2181,10 @@ void Dsv41HttpServer::run() {
             }
         }
 
-        const bool stream = body.value("stream", false);
-        const bool include_usage = body.contains("stream_options") && body["stream_options"].is_object() &&
-                                   body["stream_options"].value("include_usage", false);
-        const std::string model_name = body.value("model", cfg_.model_id);
+        const bool stream = http_common::json_bool_or(body, "stream", false);
+        const bool include_usage = body.contains("stream_options") &&
+                                   http_common::json_bool_or(body["stream_options"], "include_usage", false);
+        const std::string model_name = http_common::json_string_or(body, "model", cfg_.model_id);
         const uint64_t rseq = total_requests_.fetch_add(1) + 1;
         const std::string req_id = "chatcmpl-" + std::to_string(rseq);
         const std::string call_prefix = "call_" + std::to_string(rseq) + "_";
