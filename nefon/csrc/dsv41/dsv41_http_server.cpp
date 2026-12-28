@@ -2,6 +2,7 @@
 #include "dsv41_loop_guard.hpp"
 #include "dsv41_dsml.hpp"
 #include "http_common.hpp"
+#include "web_tools.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -65,6 +66,10 @@ int64_t now_epoch_s() {
 
 std::string safe_dump(const json& j) {
     return j.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+std::string safe_dump_ojson(const ojson& j) {
+    return j.dump(-1, ' ', false, ojson::error_handler_t::replace);
 }
 
 bool match_stop_sequence(const std::string& text, const std::vector<std::string>& stops, size_t& cut_pos) {
@@ -351,7 +356,7 @@ Dsv41EncodedPrompt encode_openai_request(
 
     out_thinking_mode = enable_thinking;
     out_effort = effort;
-    return tok.encode_chat_json(case_obj.dump(), enable_thinking ? "thinking" : "chat", true);
+    return tok.encode_chat_json(safe_dump_ojson(case_obj), enable_thinking ? "thinking" : "chat", true);
 }
 
 ojson anthropic_to_openai_body(const ojson& ab) {
@@ -428,7 +433,7 @@ ojson anthropic_to_openai_body(const ojson& ab) {
                         tc["type"] = "function";
                         ojson fn = ojson::object();
                         fn["name"] = b.value("name", "");
-                        fn["arguments"] = b.contains("input") ? b["input"].dump() : "{}";
+                        fn["arguments"] = b.contains("input") ? safe_dump_ojson(b["input"]) : "{}";
                         tc["function"] = std::move(fn);
                         tcs.push_back(std::move(tc));
                     }
@@ -482,7 +487,8 @@ void populate_dsh_headers(const httplib::Request& req, Dsv41GenParams& params) {
     }
 }
 
-void set_nefon_resp_headers(httplib::Response& res, const Dsv41GenResult& r, bool paged_kv) {
+void set_nefon_resp_headers(httplib::Response& res, const Dsv41GenResult& r, bool paged_kv,
+                            const std::string& req_id = {}) {
     res.set_header("x-nefon-cached-tokens", std::to_string(r.cached_prompt_tokens));
     res.set_header("x-nefon-prompt-tokens", std::to_string(r.prompt_tokens));
     res.set_header("x-nefon-paged-kv", paged_kv ? "1" : "0");
@@ -490,6 +496,22 @@ void set_nefon_resp_headers(httplib::Response& res, const Dsv41GenResult& r, boo
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(r.spec_accepted) / r.spec_steps);
         res.set_header("x-nefon-spec-accept-rate", buf);
+    }
+    const auto pcls = classify_prefix_hit(
+        static_cast<size_t>(std::max(0, r.prompt_tokens)),
+        static_cast<size_t>(std::max(0, r.cached_prompt_tokens)));
+    http_common::set_nefon_telemetry_headers(
+        res,
+        static_cast<size_t>(std::max(0, r.cached_prompt_tokens)),
+        prefix_hit_class_name(pcls),
+        static_cast<uint64_t>(std::max(0, r.spec_accepted)),
+        static_cast<uint64_t>(std::max(0, r.spec_steps)));
+    res.set_header("X-Nefon-Prefix-Class", prefix_hit_class_name(pcls));
+    if (!req_id.empty()) res.set_header("X-Nefon-Request-Id", req_id);
+    if (r.gen_ids.size() > 1 && r.decode_ms > 0.0) {
+        char tbuf[32];
+        std::snprintf(tbuf, sizeof(tbuf), "%.1f", (r.gen_ids.size() - 1) * 1000.0 / r.decode_ms);
+        res.set_header("X-Nefon-Decode-Tps", tbuf);
     }
 }
 
@@ -552,6 +574,69 @@ static uint64_t fnv1a_str(const std::string& s) noexcept {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+std::shared_ptr<const GrammarVocabIndex> Dsv41HttpServer::get_grammar_vocab() {
+    std::lock_guard<std::mutex> lk(grammar_vocab_mtx_);
+    if (!grammar_vocab_) {
+        grammar_vocab_ = GrammarVocabIndex::from_decoder(
+            tok_.vocab_size(),
+            tok_.eos_token_id(),
+            [this](int64_t id) { return tok_.decode_token(static_cast<int32_t>(id)); },
+            [this](int64_t id) { return tok_.is_special_token(static_cast<int32_t>(id)); });
+    }
+    return grammar_vocab_;
+}
+
+void Dsv41HttpServer::record_completed_request(
+    uint64_t req_id, const char* api, size_t prompt_toks,
+    const Dsv41GenResult& r, const std::string& finish_reason, bool stream
+) {
+    const size_t hit_toks = static_cast<size_t>(std::max(0, r.cached_prompt_tokens));
+    const size_t out_toks = r.gen_ids.size();
+    const size_t dec_toks = (out_toks > 1) ? (out_toks - 1) : 0;
+    total_completed_.fetch_add(1, std::memory_order_relaxed);
+    total_prompt_tokens_.fetch_add(prompt_toks, std::memory_order_relaxed);
+    total_cached_tokens_.fetch_add(hit_toks, std::memory_order_relaxed);
+    total_output_tokens_.fetch_add(out_toks, std::memory_order_relaxed);
+    total_decode_tokens_.fetch_add(dec_toks, std::memory_order_relaxed);
+    total_spec_steps_.fetch_add(static_cast<uint64_t>(std::max(0, r.spec_steps)), std::memory_order_relaxed);
+    total_spec_accepted_.fetch_add(static_cast<uint64_t>(std::max(0, r.spec_accepted)), std::memory_order_relaxed);
+    total_prefill_us_.fetch_add(static_cast<uint64_t>(std::max(0.0, r.prefill_ms * 1000.0)), std::memory_order_relaxed);
+    total_decode_us_.fetch_add(static_cast<uint64_t>(std::max(0.0, r.decode_ms * 1000.0)), std::memory_order_relaxed);
+    const auto pcls = prefix_telemetry_.record(prompt_toks, hit_toks);
+
+    LiveTelemetry::RequestRecord rec;
+    rec.id = req_id;
+    rec.ts_ms = LiveTelemetry::now_ms();
+    rec.api = api ? api : "openai";
+    rec.in_tokens = prompt_toks;
+    rec.prefix_hit = hit_toks;
+    rec.out_tokens = out_toks;
+    rec.prefill_ms = r.prefill_ms;
+    rec.decode_ms = r.decode_ms;
+    rec.spec_steps = static_cast<uint64_t>(std::max(0, r.spec_steps));
+    rec.spec_accepted = static_cast<uint64_t>(std::max(0, r.spec_accepted));
+    rec.finish_reason = finish_reason;
+    rec.stream = stream;
+    telemetry_.record_history(std::move(rec));
+
+    const double dec_tps = (dec_toks > 0 && r.decode_ms > 0.0) ? (dec_toks * 1000.0 / r.decode_ms) : 0.0;
+    log_ring_.push("request_done", {
+        {"req_id", req_id},
+        {"api", api ? api : "openai"},
+        {"prompt_tokens", prompt_toks},
+        {"prefix_hit", hit_toks},
+        {"prefix_class", prefix_hit_class_name(pcls)},
+        {"output_tokens", out_toks},
+        {"prefill_ms", std::round(r.prefill_ms * 10.0) / 10.0},
+        {"decode_ms", std::round(r.decode_ms * 10.0) / 10.0},
+        {"decode_tps", std::round(dec_tps * 10.0) / 10.0},
+        {"spec_steps", r.spec_steps},
+        {"spec_accepted", r.spec_accepted},
+        {"finish_reason", finish_reason},
+        {"stream", stream}
+    });
 }
 
 std::shared_ptr<const DsmlTrieDrafter> Dsv41HttpServer::get_or_compile_dsml_trie(const std::string& tools_json) {
@@ -813,6 +898,8 @@ struct Dsv41HttpServer::BatchJob {
     Dsv41LoopGuard loop_guard;
     bool pending_force_think_close = false;
     bool spec_inited = false;
+    ConstrainedGrammar::Ptr grammar;
+    std::vector<uint32_t> grammar_mask;
     bool is_stop(int32_t tok, int32_t eos_id) const {
         if (tok == eos_id) return true;
         for (int32_t st : params.stop_token_ids) if (tok == st) return true;
@@ -1017,6 +1104,26 @@ void Dsv41HttpServer::batch_loop() {
         job->res.cached_prompt_tokens = job->pf_orig_hit;
         job->res.used_photon = used_photon;
         job->think_closed = !job->params.started_in_thinking;
+        if (!job->params.response_format_json.empty() && constrained_grammar_enabled()) {
+            try {
+                const json rf_holder = {{"response_format", json::parse(job->params.response_format_json)}};
+                const auto rf_spec = ResponseFormatSpec::parse(rf_holder);
+                if (rf_spec.active()) {
+                    auto gv = get_grammar_vocab();
+                    if (rf_spec.kind == ResponseFormatSpec::Kind::JsonSchema) {
+                        job->grammar = ConstrainedGrammar::json_schema(gv, rf_spec.schema);
+                    } else if (rf_spec.kind == ResponseFormatSpec::Kind::JsonObject) {
+                        job->grammar = ConstrainedGrammar::json_object(gv);
+                    }
+                    if (job->grammar) {
+                        job->grammar_mask.resize(static_cast<size_t>(job->grammar->mask_words()));
+                    }
+                }
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[nefon-serve] ConstrainedGrammar init warning (failing open): %s\n", ex.what());
+                job->grammar.reset();
+            }
+        }
         float t0 = 0.0f, tp0 = 0.95f, mp0 = 0.0f; int tk0 = 40;
         resolve_phase_sampling(*job, t0, tp0, tk0, mp0);
         job->rng = 0x9E3779B97F4A7C15ULL;
@@ -1025,7 +1132,12 @@ void Dsv41HttpServer::batch_loop() {
                       * 0xBF58476D1CE4E5B9ULL + static_cast<uint64_t>(job->prompt_ids.size()) + static_cast<uint64_t>(s) * 1315423911ULL;
         }
         int32_t tok0 = 0;
-        if (!job->think_closed && job->params.min_think_tokens > 0 && think_end_tok >= 0 && think_end_tok < vocab) {
+        if (job->grammar && job->think_closed && !job->grammar->finished() && !job->grammar->failed()) {
+            job->grammar->fill_mask(job->grammar_mask.data());
+            tok0 = static_cast<int32_t>(hf::sample_masked_token(
+                logits.data(), vocab, job->grammar_mask.data(), t0, tp0, tk0, job->rng));
+            if (!job->grammar->accept_token(tok0)) job->grammar.reset();
+        } else if (!job->think_closed && job->params.min_think_tokens > 0 && think_end_tok >= 0 && think_end_tok < vocab) {
             std::vector<float> adj = logits;
             adj[think_end_tok] -= 32.0f;
             tok0 = Dsv41Engine::sample_logits(adj.data(), vocab, t0, tp0, tk0, job->rng, mp0);
@@ -1111,6 +1223,7 @@ void Dsv41HttpServer::batch_loop() {
                 const auto& cand = pending_.front();
                 const bool needs_batch_governor =
                     !cand->ov_pos.empty() ||
+                    !cand->params.response_format_json.empty() ||
                     (cand->params.min_think_tokens > 0) ||
                     cand->params.creative_post_think ||
                     (cand->params.started_in_thinking &&
@@ -1478,6 +1591,7 @@ void Dsv41HttpServer::batch_loop() {
         Dsv41Engine::RaggedSpecSlotOut spec_out[Dsv41Engine::kMaxBatchSlots];
         bool used_suffix_b[Dsv41Engine::kMaxBatchSlots] = {};
         bool used_dsml_b[Dsv41Engine::kMaxBatchSlots] = {};
+        int forced_cnt_b[Dsv41Engine::kMaxBatchSlots] = {};
         int ds_indices[Dsv41Engine::kMaxBatchSlots] = {};
         int ds_slots[Dsv41Engine::kMaxBatchSlots] = {};
         int32_t ds_prev[Dsv41Engine::kMaxBatchSlots] = {};
@@ -1528,10 +1642,39 @@ void Dsv41HttpServer::batch_loop() {
             in.drafts.clear();
             in.confs.clear();
             in.tree_parents.clear();
+            in.grammar_mask = nullptr;
+            in.forced_accept_count = 0;
+            in.stop_spec_at_tok = (job->grammar && !job->think_closed && think_end_tok >= 0) ? think_end_tok : -1;
 
             const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
             const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
             const int max_k_b = std::min({base_k_cap, budget_rem, std::max(0, rem_toks - 1), std::max(0, room_seq - 1)});
+
+            // Active Constrained JSON grammar (GaaD-lite forced-token jump-forward + masked sampling)
+            if (job->grammar && job->think_closed && !job->grammar->finished() && !job->grammar->failed()) {
+                const int g_cap = std::min(6, max_k_b);
+                int fcnt = 0;
+                while (fcnt < g_cap && !job->grammar->finished() && !job->grammar->failed()) {
+                    job->grammar->fill_mask(job->grammar_mask.data());
+                    if (job->grammar->can_finish()) break;
+                    int64_t forced = -1;
+                    if (job->grammar->forced_token_of(job->grammar_mask.data(), forced) != 1) break;
+                    const int32_t ft = static_cast<int32_t>(forced);
+                    if (ft < 0 || ft == eos_id || job->is_stop(ft, eos_id)) break;
+                    if (!job->grammar->accept_token(ft)) { job->grammar.reset(); break; }
+                    in.drafts.push_back(ft);
+                    in.confs.push_back(1.0f);
+                    ++fcnt;
+                }
+                if (job->grammar && !job->grammar->finished() && !job->grammar->failed()) {
+                    job->grammar->fill_mask(job->grammar_mask.data());
+                    in.grammar_mask = job->grammar_mask.data();
+                    in.forced_accept_count = fcnt;
+                    forced_cnt_b[b] = fcnt;
+                    budget_rem -= fcnt;
+                }
+                continue;
+            }
             if (!eng_dspark || !job->params.use_dspark || max_k_b <= 0) continue;
 
             bool drafted = false;
@@ -1671,6 +1814,7 @@ void Dsv41HttpServer::batch_loop() {
             const int n_em = static_cast<int>(spec_out[b].emitted.size());
             for (int ei = 0; ei < n_em; ++ei) {
                 int32_t nxt = spec_out[b].emitted[ei];
+                const bool was_think_closed = job->think_closed;
                 bool guard_force_stop = false;
                 if (job->loop_guard.enabled()) {
                     const auto act = job->loop_guard.observe(nxt, tok_.decode_token(nxt));
@@ -1719,6 +1863,9 @@ void Dsv41HttpServer::batch_loop() {
                         }
                     }
                 }
+                if (was_think_closed && job->grammar && !job->grammar->finished() && !job->grammar->failed() && ei >= forced_cnt_b[b]) {
+                    if (!job->grammar->accept_token(nxt)) job->grammar.reset();
+                }
                 observe_job_dsml(*job, nxt);
                 job->res.gen_ids.push_back(nxt);
                 if (ei + 1 < n_em) job->suffix.push(nxt);
@@ -1747,6 +1894,12 @@ Dsv41GenResult Dsv41HttpServer::execute_generation(
     std::vector<int> ov_pos,
     std::vector<__nv_bfloat16> ov_rows
 ) {
+    queue_depth_.fetch_add(1, std::memory_order_relaxed);
+    struct QueueGuard {
+        std::atomic<uint64_t>& q;
+        ~QueueGuard() { q.fetch_sub(1, std::memory_order_relaxed); }
+    } qg{queue_depth_};
+
     if (engine_.max_batch_slots() > 1) {
         auto job = std::make_shared<BatchJob>();
         job->prompt_ids = prompt_ids;
@@ -1812,7 +1965,7 @@ void Dsv41HttpServer::run() {
             res.status = 204;
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (!required_api_key.empty() && req.path != "/health") {
+        if (!required_api_key.empty() && req.path != "/health" && req.path != "/" && req.path != "/ui") {
             const std::string got = extract_api_key(req);
             if (!const_time_eq(got, required_api_key)) {
                 res.status = 401;
@@ -1824,6 +1977,114 @@ void Dsv41HttpServer::run() {
             }
         }
         return httplib::Server::HandlerResponse::Unhandled;
+    });
+
+    auto serve_web_ui = [&](const httplib::Request&, httplib::Response& res) {
+        const auto html = web_ui_html();
+        res.set_content(html.data(), html.size(), "text/html; charset=utf-8");
+    };
+    svr_->Get("/", serve_web_ui);
+    svr_->Get("/ui", serve_web_ui);
+    web_tools::register_web_tool_routes(*svr_, cfg_.web_fetch_enabled, cfg_.web_search_enabled, cfg_.ext_tools_path);
+    http_common::register_queue_and_logs_endpoints(
+        *svr_, queue_depth_, log_ring_,
+        [this]() { return busy_.load(std::memory_order_relaxed); });
+    http_common::register_tokenize_endpoints(*svr_, tok_);
+
+    svr_->Get("/api/stats", [&](const httplib::Request&, httplib::Response& res) {
+        const auto& gpus = engine_.weights().gpus();
+        size_t sum_free = 0, sum_tot = 0;
+        json gpu_arr = json::array();
+        for (int gid : gpus) {
+            size_t fb = 0, tb = 0;
+            if (cudaSetDevice(gid) == cudaSuccess && cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                sum_free += fb;
+                sum_tot += tb;
+                gpu_arr.push_back({
+                    {"id", gid},
+                    {"used_mib", std::round((tb - fb) / 104857.6) / 10.0},
+                    {"total_mib", std::round(tb / 104857.6) / 10.0}
+                });
+            }
+        }
+        if (!gpus.empty()) (void)cudaSetDevice(gpus[0]);
+        const bool tree_on = !(std::getenv("NEFON_DSV41_DSPARK_TREE") && std::getenv("NEFON_DSV41_DSPARK_TREE")[0] == '0');
+        const char* drafter_name = engine_.dspark_enabled() ? (tree_on ? "dspark-tree" : "dspark") : "none";
+        const auto sc = engine_.sidecar_status();
+        const std::string vov = (vision_ && vision_->loaded()) ? vision_->overlay_path() : std::string();
+        uint64_t vh = 0, lh = 0, cm = 0;
+        engine_.get_moe_stats(vh, lh, cm);
+        json j = {
+            {"engine", "nefon-dsv41"},
+            {"version", NEFON_VERSION},
+            {"backend", "cuda"},
+            {"model_id", cfg_.model_id},
+            {"kv_cache", engine_.paged_kv_enabled() ? "paged-fp4-dsa-tp4" : "fp4-dsa-tp4"},
+            {"max_batch_slots", engine_.max_batch_slots()},
+            {"active_batch", active_batch_.load(std::memory_order_relaxed)},
+            {"drafter", drafter_name},
+            {"photon_enabled", engine_.options().enable_photon},
+            {"vision_enabled", vision_available_},
+            {"web_fetch_enabled", cfg_.web_fetch_enabled},
+            {"web_search_enabled", cfg_.web_search_enabled},
+            {"busy", busy_.load(std::memory_order_relaxed)},
+            {"queue_depth", queue_depth_.load(std::memory_order_relaxed)},
+            {"uptime_s", telemetry_.uptime_seconds()},
+            {"vram", {
+                {"used_mib", std::round((sum_tot - sum_free) / 104857.6) / 10.0},
+                {"total_mib", std::round(sum_tot / 104857.6) / 10.0},
+                {"gpus", std::move(gpu_arr)}
+            }},
+            {"context", {
+                {"seq_len", engine_.slot_pos(engine_.active_slot())},
+                {"max_context", engine_.options().max_seq_len}
+            }},
+            {"prefix_ring", {
+                {"enabled", engine_.prefix_cache_limit_bytes() > 0},
+                {"entries", engine_.prefix_cache_entries()},
+                {"pinned", engine_.prefix_cache_pinned()},
+                {"used_mib", std::round(engine_.prefix_cache_bytes() / 104857.6) / 10.0},
+                {"limit_mib", std::round(engine_.prefix_cache_limit_bytes() / 104857.6) / 10.0}
+            }},
+            {"sidecars", {
+                {"epoch", sc.epoch},
+                {"core_path", sc.core_path},
+                {"unbound_path", sc.unbound_path},
+                {"vision_overlay_path", vov},
+                {"core_ffn_layers", sc.core_ffn_layers}
+            }},
+            {"moe", {
+                {"vram_hits", vh},
+                {"lru_hits", lh},
+                {"cold_misses", cm}
+            }},
+            {"totals", {
+                {"requests", total_requests_.load(std::memory_order_relaxed)},
+                {"completed", total_completed_.load(std::memory_order_relaxed)},
+                {"errors", total_errors_.load(std::memory_order_relaxed)},
+                {"prompt_tokens", total_prompt_tokens_.load(std::memory_order_relaxed)},
+                {"prefix_hit_tokens", total_cached_tokens_.load(std::memory_order_relaxed)},
+                {"prefix_prompt_tokens_total", prefix_telemetry_.prefix_prompt_tokens_total.load(std::memory_order_relaxed)},
+                {"prefix_hit_tokens_total", prefix_telemetry_.prefix_hit_tokens_total.load(std::memory_order_relaxed)},
+                {"prefix_full_hits", prefix_telemetry_.prefix_full_hits.load(std::memory_order_relaxed)},
+                {"prefix_cold", prefix_telemetry_.prefix_cold.load(std::memory_order_relaxed)},
+                {"prefix_mismatch_early", prefix_telemetry_.prefix_mismatch_early.load(std::memory_order_relaxed)},
+                {"prefix_mismatch_late", prefix_telemetry_.prefix_mismatch_late.load(std::memory_order_relaxed)},
+                {"prefix_hit_ratio", prefix_telemetry_.ratio()},
+                {"output_tokens", total_output_tokens_.load(std::memory_order_relaxed)},
+                {"decode_tokens", total_decode_tokens_.load(std::memory_order_relaxed)},
+                {"prefill_s", total_prefill_us_.load(std::memory_order_relaxed) / 1e6},
+                {"decode_s", total_decode_us_.load(std::memory_order_relaxed) / 1e6},
+                {"spec_steps", total_spec_steps_.load(std::memory_order_relaxed)},
+                {"spec_accepted", total_spec_accepted_.load(std::memory_order_relaxed)}
+            }},
+            {"active", telemetry_.active_json()},
+            {"recent", telemetry_.recent_json()},
+            {"history_buckets", telemetry_.history_buckets_json()},
+            {"medians", telemetry_.medians_json()},
+            {"context_buckets", telemetry_.context_buckets_json()}
+        };
+        res.set_content(safe_dump(j), "application/json");
     });
 
     svr_->Get("/health", [&](const httplib::Request&, httplib::Response& res) {
@@ -1893,6 +2154,12 @@ void Dsv41HttpServer::run() {
         txt += "nefon_dsv41_moe_static_hits_total " + std::to_string(vh) + "\n";
         txt += "nefon_dsv41_moe_lru_hits_total " + std::to_string(lh) + "\n";
         txt += "nefon_dsv41_moe_cold_misses_total " + std::to_string(cm) + "\n";
+        txt += "nefon_dsv41_errors_total " + std::to_string(total_errors_.load()) + "\n";
+        txt += "nefon_dsv41_prefix_full_hits_total " + std::to_string(prefix_telemetry_.prefix_full_hits.load()) + "\n";
+        txt += "nefon_dsv41_prefix_cold_total " + std::to_string(prefix_telemetry_.prefix_cold.load()) + "\n";
+        txt += "nefon_dsv41_prefix_mismatch_early_total " + std::to_string(prefix_telemetry_.prefix_mismatch_early.load()) + "\n";
+        txt += "nefon_dsv41_prefix_mismatch_late_total " + std::to_string(prefix_telemetry_.prefix_mismatch_late.load()) + "\n";
+        txt += "nefon_dsv41_prefix_hit_ratio " + std::to_string(prefix_telemetry_.ratio()) + "\n";
         res.set_content(txt, "text/plain; version=0.0.4");
     });
 
@@ -1915,6 +2182,7 @@ void Dsv41HttpServer::run() {
                 std::lock_guard<std::mutex> ilk(vision_init_mtx_);
                 if (!vision_) { vision_ = std::make_unique<Dsv41VisionEncoder>(); vision_->load(cfg_.model_dir); }
                 vision_->set_overlay(env_vis);
+                engine_.set_vision_overlay_path(env_vis);
             } catch (const std::exception& ex) {
                 std::fprintf(stderr, "[nefon-serve] Startup vision overlay load failed: %s\n", ex.what());
             }
@@ -1965,6 +2233,7 @@ void Dsv41HttpServer::run() {
                     if (!vision_) { vision_ = std::make_unique<Dsv41VisionEncoder>(); vision_->load(cfg_.model_dir); }
                     if (vpath.empty()) vision_->clear_overlay();
                     else vision_->set_overlay(vpath);
+                    engine_.set_vision_overlay_path(vpath);
                 }
                 {
                     std::lock_guard<std::mutex> lk(vision_cache_mtx_);
@@ -2119,6 +2388,26 @@ void Dsv41HttpServer::run() {
         res.set_content(safe_dump({{"object", "list"}, {"data", std::move(data)}}), "application/json");
     });
 
+    svr_->Get(R"(/v1/models/(.+))", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string req_id = req.matches[1];
+        bool ok = false;
+        for (const std::string& suf : std::vector<std::string>{"", "-fast", "-instant", "-deep", "-unbound"}) {
+            if (req_id == cfg_.model_id + suf) { ok = true; break; }
+        }
+        if (!ok) {
+            res.status = 404;
+            res.set_content(safe_dump({{"error", {{"message", "Model not found: " + req_id}, {"type", "invalid_request_error"}}}}), "application/json");
+            return;
+        }
+        res.set_content(safe_dump({
+            {"id", req_id},
+            {"object", "model"},
+            {"created", now_epoch_s()},
+            {"owned_by", "nefon"},
+            {"max_model_len", engine_.options().max_seq_len}
+        }), "application/json");
+    });
+
     svr_->Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
         ojson body;
         try {
@@ -2178,7 +2467,21 @@ void Dsv41HttpServer::run() {
         params.started_in_thinking = in_thinking;
         populate_dsh_headers(req, params);
         if (body.contains("tools") && body["tools"].is_array() && !body["tools"].empty()) {
-            params.dsml_drafter = get_or_compile_dsml_trie(body["tools"].dump());
+            params.dsml_drafter = get_or_compile_dsml_trie(safe_dump_ojson(body["tools"]));
+        }
+        if (body.contains("response_format") && !body["response_format"].is_null()) {
+            try {
+                const json rf_holder = {{"response_format", json::parse(safe_dump_ojson(body["response_format"]))}};
+                const auto rf_spec = ResponseFormatSpec::parse(rf_holder);
+                if (rf_spec.active() && constrained_grammar_enabled()) {
+                    params.response_format_json = safe_dump_ojson(body["response_format"]);
+                }
+            } catch (const std::exception& e) {
+                total_errors_.fetch_add(1, std::memory_order_relaxed);
+                res.status = 400;
+                res.set_content(safe_dump({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}), "application/json");
+                return;
+            }
         }
         {
             int tb = 0;
@@ -2227,8 +2530,13 @@ void Dsv41HttpServer::run() {
             std::atomic<bool> dsml_clean_stop{false};
             params.clean_stop = &dsml_clean_stop;
             const bool fast_stop_dsml = !(std::getenv("NEFON_DSV41_FAST_STOP_DSML") && std::getenv("NEFON_DSV41_FAST_STOP_DSML")[0] == '0');
+            bool tel_first_tok = true;
+            telemetry_.begin_prefill(rseq, false, prompt_ids.size());
+            LiveTelemetry::ActiveGuard tel_guard(telemetry_);
             params.on_token = [&](int32_t tid) -> bool {
                 if (stop_requested_.load(std::memory_order_acquire)) return false;
+                if (tel_first_tok) { tel_first_tok = false; telemetry_.mark_prefill_done(0, 1); }
+                else { telemetry_.add_output_tokens(1); }
                 if (tid == tok_.eos_token_id()) return true;
                 raw_out += tok_.decode_token(tid);
                 size_t cut = std::string::npos;
@@ -2244,11 +2552,6 @@ void Dsv41HttpServer::run() {
                 return true;
             };
             r = execute_generation(prompt_ids, params, std::move(*sp_ov_pos), std::move(*sp_ov_rows));
-            total_prompt_tokens_.fetch_add(prompt_ids.size());
-            total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
-            total_output_tokens_.fetch_add(r.gen_ids.size());
-            total_spec_steps_.fetch_add(r.spec_steps);
-            total_spec_accepted_.fetch_add(r.spec_accepted);
 
             auto parsed = parse_dsv41_completion(raw_out, in_thinking, call_prefix);
             if (params.enable_loop_guard && Dsv41LoopGuard::default_enabled() &&
@@ -2293,6 +2596,7 @@ void Dsv41HttpServer::run() {
             if (!parsed.reasoning.empty()) msg_obj["reasoning_content"] = parsed.reasoning;
 
             const std::string fin = !parsed.tool_calls.empty() ? "tool_calls" : (r.finish_reason == "abort" ? "stop" : r.finish_reason);
+            record_completed_request(rseq, "openai", prompt_ids.size(), r, fin, false);
             json resp = {
                 {"id", req_id},
                 {"object", "chat.completion"},
@@ -2311,7 +2615,7 @@ void Dsv41HttpServer::run() {
                 }},
                 {"timings", make_timings(r)}
             };
-            set_nefon_resp_headers(res, r, engine_.paged_kv_enabled());
+            set_nefon_resp_headers(res, r, engine_.paged_kv_enabled(), req_id);
             res.set_content(safe_dump(resp), "application/json");
             return;
         }
@@ -2320,8 +2624,9 @@ void Dsv41HttpServer::run() {
         res.set_header("Cache-Control", "no-cache");
         res.set_header("X-Accel-Buffering", "no");
         res.set_header("x-nefon-paged-kv", engine_.paged_kv_enabled() ? "1" : "0");
+        res.set_header("X-Nefon-Request-Id", req_id);
         res.set_chunked_content_provider("text/event-stream",
-            [this, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage, sp_ov_pos, sp_ov_rows](size_t, httplib::DataSink& sink) mutable {
+            [this, prompt_ids, params, stops, model_name, req_id, rseq, call_prefix, in_thinking, include_usage, sp_ov_pos, sp_ov_rows](size_t, httplib::DataSink& sink) mutable {
                 struct StreamState {
                     std::mutex mtx;
                     std::condition_variable cv;
@@ -2330,7 +2635,10 @@ void Dsv41HttpServer::run() {
                     std::atomic<bool> aborted{false};
                 };
                 auto st = std::make_shared<StreamState>();
-                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, req_id, call_prefix, in_thinking, include_usage, sp_ov_pos, sp_ov_rows]() mutable {
+                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, req_id, rseq, call_prefix, in_thinking, include_usage, sp_ov_pos, sp_ov_rows]() mutable {
+                    telemetry_.begin_prefill(rseq, false, prompt_ids.size());
+                    LiveTelemetry::ActiveGuard tel_guard(telemetry_);
+                    bool tel_first_tok = true;
                     DsmlStreamParser parser(in_thinking, call_prefix);
                     std::string raw_acc;
                     int next_tc_idx = 0;
@@ -2383,6 +2691,8 @@ void Dsv41HttpServer::run() {
                             st->aborted.store(true, std::memory_order_release);
                             return false;
                         }
+                        if (tel_first_tok) { tel_first_tok = false; telemetry_.mark_prefill_done(0, 1); }
+                        else { telemetry_.add_output_tokens(1); }
                         if (tid == tok_.eos_token_id()) return true;
                         const std::string piece = tok_.decode_token(tid);
                         raw_acc += piece;
@@ -2407,15 +2717,12 @@ void Dsv41HttpServer::run() {
                     Dsv41GenResult r;
                     try {
                         r = execute_generation(prompt_ids, params, std::move(*sp_ov_pos), std::move(*sp_ov_rows));
-                    } catch (...) {}
+                    } catch (...) {
+                        total_errors_.fetch_add(1, std::memory_order_relaxed);
+                    }
                     emit_events(parser.finish());
-                    total_prompt_tokens_.fetch_add(prompt_ids.size());
-                    total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
-                    total_output_tokens_.fetch_add(r.gen_ids.size());
-                    total_spec_steps_.fetch_add(r.spec_steps);
-                    total_spec_accepted_.fetch_add(r.spec_accepted);
-
                     const std::string fin = (next_tc_idx > 0) ? "tool_calls" : (r.finish_reason == "abort" ? "stop" : r.finish_reason);
+                    record_completed_request(rseq, "openai", prompt_ids.size(), r, fin, true);
                     push_delta(json::object(), fin);
                     if (include_usage) {
                         json usage = {
@@ -2538,7 +2845,7 @@ void Dsv41HttpServer::run() {
         params.started_in_thinking = in_thinking;
         populate_dsh_headers(req, params);
         if (ob.contains("tools") && ob["tools"].is_array() && !ob["tools"].empty()) {
-            params.dsml_drafter = get_or_compile_dsml_trie(ob["tools"].dump());
+            params.dsml_drafter = get_or_compile_dsml_trie(safe_dump_ojson(ob["tools"]));
         }
         {
             int tb = 0;
@@ -2583,8 +2890,13 @@ void Dsv41HttpServer::run() {
             std::atomic<bool> dsml_clean_stop{false};
             params.clean_stop = &dsml_clean_stop;
             const bool fast_stop_dsml = !(std::getenv("NEFON_DSV41_FAST_STOP_DSML") && std::getenv("NEFON_DSV41_FAST_STOP_DSML")[0] == '0');
+            bool tel_first_tok = true;
+            telemetry_.begin_prefill(rseq, true, prompt_ids.size());
+            LiveTelemetry::ActiveGuard tel_guard(telemetry_);
             params.on_token = [&](int32_t tid) -> bool {
                 if (stop_requested_.load(std::memory_order_acquire)) return false;
+                if (tel_first_tok) { tel_first_tok = false; telemetry_.mark_prefill_done(0, 1); }
+                else { telemetry_.add_output_tokens(1); }
                 if (tid == tok_.eos_token_id()) return true;
                 raw_out += tok_.decode_token(tid);
                 size_t cut = std::string::npos;
@@ -2601,9 +2913,6 @@ void Dsv41HttpServer::run() {
                 return true;
             };
             r = execute_generation(prompt_ids, params, std::move(*sp_ov_pos), std::move(*sp_ov_rows));
-            total_prompt_tokens_.fetch_add(prompt_ids.size());
-            total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
-            total_output_tokens_.fetch_add(r.gen_ids.size());
 
             auto parsed = parse_dsv41_completion(raw_out, in_thinking, call_prefix);
             if (params.enable_loop_guard && Dsv41LoopGuard::default_enabled() &&
@@ -2640,6 +2949,7 @@ void Dsv41HttpServer::run() {
             }
             const std::string stop_reason = !parsed.tool_calls.empty() ? "tool_use"
                 : (hit_stop_seq ? "stop_sequence" : (r.finish_reason == "length" ? "max_tokens" : "end_turn"));
+            record_completed_request(rseq, "anthropic", prompt_ids.size(), r, stop_reason, false);
             const size_t uncached = (prompt_ids.size() > static_cast<size_t>(r.cached_prompt_tokens))
                 ? (prompt_ids.size() - static_cast<size_t>(r.cached_prompt_tokens)) : 0;
             json resp = {
@@ -2657,7 +2967,7 @@ void Dsv41HttpServer::run() {
                     {"output_tokens", r.gen_ids.size()}
                 }}
             };
-            set_nefon_resp_headers(res, r, engine_.paged_kv_enabled());
+            set_nefon_resp_headers(res, r, engine_.paged_kv_enabled(), msg_id);
             res.set_content(safe_dump(resp), "application/json");
             return;
         }
@@ -2666,8 +2976,9 @@ void Dsv41HttpServer::run() {
         res.set_header("Cache-Control", "no-cache");
         res.set_header("X-Accel-Buffering", "no");
         res.set_header("x-nefon-paged-kv", engine_.paged_kv_enabled() ? "1" : "0");
+        res.set_header("X-Nefon-Request-Id", msg_id);
         res.set_chunked_content_provider("text/event-stream",
-            [this, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking, sp_ov_pos, sp_ov_rows](size_t, httplib::DataSink& sink) mutable {
+            [this, prompt_ids, params, stops, model_name, msg_id, rseq, call_prefix, in_thinking, sp_ov_pos, sp_ov_rows](size_t, httplib::DataSink& sink) mutable {
                 struct StreamState {
                     std::mutex mtx;
                     std::condition_variable cv;
@@ -2676,7 +2987,10 @@ void Dsv41HttpServer::run() {
                     std::atomic<bool> aborted{false};
                 };
                 auto st = std::make_shared<StreamState>();
-                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, msg_id, call_prefix, in_thinking, sp_ov_pos, sp_ov_rows]() mutable {
+                std::thread worker([this, st, &sink, prompt_ids, params, stops, model_name, msg_id, rseq, call_prefix, in_thinking, sp_ov_pos, sp_ov_rows]() mutable {
+                    telemetry_.begin_prefill(rseq, true, prompt_ids.size());
+                    LiveTelemetry::ActiveGuard tel_guard(telemetry_);
+                    bool tel_first_tok = true;
                     auto qev = [&](const std::string& ev_name, const json& data) {
                         std::lock_guard<std::mutex> qlk(st->mtx);
                         st->chunks.push_back("event: " + ev_name + "\ndata: " + safe_dump(data) + "\n\n");
@@ -2738,6 +3052,8 @@ void Dsv41HttpServer::run() {
                             st->aborted.store(true, std::memory_order_release);
                             return false;
                         }
+                        if (tel_first_tok) { tel_first_tok = false; telemetry_.mark_prefill_done(0, 1); }
+                        else { telemetry_.add_output_tokens(1); }
                         if (tid == tok_.eos_token_id()) return true;
                         const std::string piece = tok_.decode_token(tid);
                         raw_acc += piece;
@@ -2763,14 +3079,14 @@ void Dsv41HttpServer::run() {
                     Dsv41GenResult r;
                     try {
                         r = execute_generation(prompt_ids, params, std::move(*sp_ov_pos), std::move(*sp_ov_rows));
-                    } catch (...) {}
+                    } catch (...) {
+                        total_errors_.fetch_add(1, std::memory_order_relaxed);
+                    }
                     emit_ev(parser.finish());
                     close_blk();
-                    total_prompt_tokens_.fetch_add(prompt_ids.size());
-                    total_cached_tokens_.fetch_add(r.cached_prompt_tokens);
-                    total_output_tokens_.fetch_add(r.gen_ids.size());
 
                     const std::string sr = (tc_cnt > 0) ? "tool_use" : (hit_stop_seq ? "stop_sequence" : (r.finish_reason == "length" ? "max_tokens" : "end_turn"));
+                    record_completed_request(rseq, "anthropic", prompt_ids.size(), r, sr, true);
                     const size_t uncached_s = (prompt_ids.size() > static_cast<size_t>(r.cached_prompt_tokens))
                         ? (prompt_ids.size() - static_cast<size_t>(r.cached_prompt_tokens)) : 0;
                     qev("message_delta", {

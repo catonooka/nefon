@@ -4,7 +4,11 @@
 #include "dsv41_tokenizer.hpp"
 #include "dsv41_vision.cuh"
 #include "dsv41_dsml_drafter.hpp"
+#include "constrained_grammar.hpp"
+#include "http_common.hpp"
 #include "http_server.hpp"
+#include "prefix_telemetry.hpp"
+#include "web_ui.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -48,11 +52,25 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> busy_{false};
     std::atomic<uint64_t> total_requests_{0};
+    std::atomic<uint64_t> total_completed_{0};
+    std::atomic<uint64_t> total_errors_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_cached_tokens_{0};
     std::atomic<uint64_t> total_output_tokens_{0};
+    std::atomic<uint64_t> total_decode_tokens_{0};
     std::atomic<uint64_t> total_spec_steps_{0};
     std::atomic<uint64_t> total_spec_accepted_{0};
+    std::atomic<uint64_t> total_prefill_us_{0};
+    std::atomic<uint64_t> total_decode_us_{0};
+    std::atomic<uint64_t> queue_depth_{0};
+    LiveTelemetry telemetry_;
+    PrefixHitTelemetry prefix_telemetry_;
+    http_common::LogRingBuffer log_ring_{128};
+    std::mutex grammar_vocab_mtx_;
+    std::shared_ptr<const GrammarVocabIndex> grammar_vocab_;
+    std::shared_ptr<const GrammarVocabIndex> get_grammar_vocab();
+    void record_completed_request(uint64_t req_id, const char* api, size_t prompt_toks,
+                                  const Dsv41GenResult& r, const std::string& finish_reason, bool stream);
     struct VisionCacheKey {
         uint64_t hash = 0;
         std::string src;

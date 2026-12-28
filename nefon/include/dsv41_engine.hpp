@@ -68,6 +68,7 @@ struct Dsv41GenParams {
     bool started_in_thinking = false;                // true if generation prompt ends inside <think>
     bool enable_loop_guard = true;                   // Dsv41LoopGuard (also gated by NEFON_DSV41_LOOP_GUARD!=0)
     std::shared_ptr<const DsmlTrieDrafter> dsml_drafter; // optional compiled per-request DSML Token-ID Trie drafter
+    std::string response_format_json;                // optional serialized OpenAI response_format for ConstrainedGrammar
     // DeepSeek Harness (/v1/messages) scheduling & session metadata
     std::string session_id;
     std::string parent_session_id;
@@ -245,6 +246,8 @@ public:
     // Hot-reload Core (Slot 0) and/or Unbound (Slot 1) sidecars on all TP4 GPUs (<1s). Caller must hold exclusive access.
     void reload_sidecar_tp4(bool update_core, const std::string& core_path,
                             bool update_unbound, const std::string& unbound_path);
+    void set_vision_overlay_path(const std::string& path) { vision_overlay_path_ = path; }
+    uint64_t sidecar_fingerprint() const;
     SidecarStatus sidecar_status() const;
     // Run exact TP4 forward on `tokens` (<= prefill_chunk) and capture HC-averaged last-token residual [5120] F32
     // at each layer in `layers`, plus optional per-layer [384] routed expert hit counts. Resets slot 0 afterwards.
@@ -277,6 +280,14 @@ public:
         // Optional speculative tree topology (size == 1 + drafts.size(), [0] = -1, [i] = parent row in [0, i-1]).
         // Empty => standard linear chain verification.
         std::vector<int32_t> tree_parents;
+        // Optional Constrained JSON grammar mask (GaaD-lite): drafts[0..forced_accept_count-1] are
+        // deterministically forced (100% accepted without sampling), then row `forced_accept_count`
+        // is sampled via `sample_masked_token` against `grammar_mask`.
+        const uint32_t* grammar_mask = nullptr;
+        int forced_accept_count = 0;
+        // Optional boundary token (e.g. </think>): stop verifying speculative drafts right after emitting it
+        // so grammar constraints activate cleanly on the very next token.
+        int32_t stop_spec_at_tok = -1;
     };
     struct RaggedSpecSlotOut {
         int accepted = 0;
@@ -524,7 +535,8 @@ private:
         const float* slot_min_p,
         uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
         std::vector<int32_t>& out_toks,
-        const int32_t* slot_sup_tok = nullptr, const float* slot_sup_bias = nullptr);
+        const int32_t* slot_sup_tok = nullptr, const float* slot_sup_bias = nullptr,
+        const uint32_t* const* slot_grammar_mask = nullptr, const int* slot_forced_cnt = nullptr);
     void dspark_seed_ragged_tp4(const int32_t keep_n[kDsv41RaggedMaxSlots], int M, int B, const int* slots, const int* pos0_arr);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
@@ -596,6 +608,7 @@ private:
     float*   h_row_alphas_stage_ = nullptr;
     Dsv41SidecarSlot core_sidecar_;
     Dsv41SidecarSlot unbound_sidecar_;
+    std::string vision_overlay_path_;
     uint64_t sidecar_epoch_ = 0;
     float    slot_unbound_alpha_[kMaxBatchSlots] = {};
     uint8_t  slot_has_vision_[kMaxBatchSlots] = {};
