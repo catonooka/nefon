@@ -1607,11 +1607,26 @@ void Dsv41HttpServer::batch_loop() {
         const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
         ++dec_steps_since_pf;
         ++batch_dec_steps;
-        if ((batch_dec_steps % 64ULL) == 0ULL && std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
+        static const uint64_t prom_int = []() -> uint64_t {
+            if (const char* e = std::getenv("NEFON_DSV41_PROMOTE_INT"); e && e[0] >= '1' && e[0] <= '9')
+                return static_cast<uint64_t>(std::max(4, std::atoi(e)));
+            return 16ULL;
+        }();
+        static const uint64_t prom_min_cm = []() -> uint64_t {
+            if (const char* e = std::getenv("NEFON_DSV41_PROMOTE_MIN_CM"); e && e[0] >= '0' && e[0] <= '9')
+                return static_cast<uint64_t>(std::atoi(e));
+            return 128ULL;
+        }();
+        static const int prom_n = []() -> int {
+            if (const char* e = std::getenv("NEFON_DSV41_PROMOTE_N"); e && e[0] >= '1' && e[0] <= '9')
+                return std::clamp(std::atoi(e), 1, 16);
+            return 4;
+        }();
+        if ((batch_dec_steps % prom_int) == 0ULL && std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
             uint64_t vh = 0, lh = 0, cm = 0;
             engine_.get_moe_stats(vh, lh, cm);
-            if (cm > batch_prev_cm + 512ULL) {
-                engine_.promote_hot_experts(2);
+            if (cm > batch_prev_cm + prom_min_cm) {
+                engine_.promote_hot_experts(prom_n);
             }
             batch_prev_cm = cm;
         }

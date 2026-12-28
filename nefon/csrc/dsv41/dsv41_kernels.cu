@@ -4677,13 +4677,19 @@ void launch_dsv41_moe_dev_shared(
     float* d_out_f32,
     cudaStream_t stream
 ) {
+    bool fused_swiglu = false;
     if (lw.shared_w1.bits == lw.shared_w3.bits &&
-        (lw.shared_w1.bits == 4 || lw.shared_w1.bits == 5 || lw.shared_w1.bits == 6) &&
+        (lw.shared_w1.bits == 3 || lw.shared_w1.bits == 4 || lw.shared_w1.bits == 5 || lw.shared_w1.bits == 6) &&
         (lw.shared_w1.out_features & 127) == 0 && (lw.shared_w3.out_features & 127) == 0) {
         Exl3MultiProj6 mp{};
         mp.count = 2;
         mp.w[0] = &lw.shared_w1; mp.y_f32[0] = ws.moe_gate;
         mp.w[1] = &lw.shared_w3; mp.y_f32[1] = ws.moe_up;
+        if (T <= 8 && lw.shared_w1.out_features == inter && lw.shared_w3.out_features == inter) {
+            mp.fuse_silu_mul_out = ws.moe_inter_h;
+            mp.fuse_silu_clamp   = swiglu_limit;
+            fused_swiglu = true;
+        }
         launch_exl3_multi_linear_kbit(d_x_f16, ws.exl3_scratch, mp, T, lw.shared_w1.bits, stream);
     } else if (lw.shared_w1.bits == lw.shared_w3.bits) {
         Exl3GroupOp sop;
@@ -4697,8 +4703,10 @@ void launch_dsv41_moe_dev_shared(
         launch_exl3_linear(d_x_f16, ws.exl3_scratch, lw.shared_w1, ws.moe_gate, nullptr, T, stream);
         launch_exl3_linear(d_x_f16, ws.exl3_scratch, lw.shared_w3, ws.moe_up,   nullptr, T, stream);
     }
-    k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(T) * inter + 255) / 256), 256, 0, stream>>>(
-        ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(T) * inter);
+    if (!fused_swiglu) {
+        k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(T) * inter + 255) / 256), 256, 0, stream>>>(
+            ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(T) * inter);
+    }
     launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, lw.shared_w2, d_out_f32, nullptr, T, stream);
 }
 

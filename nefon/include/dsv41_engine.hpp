@@ -610,7 +610,7 @@ private:
         Tp4GraphSlot attn_pre[kGraphMaxL][kGraphBuckets][2];
         Tp4GraphSlot attn_post[kGraphMaxL][kGraphBuckets];
         Tp4GraphSlot moe_pre[kGraphMaxL][kGraphBuckets];
-        Tp4GraphSlot moe_buckets[kGraphMaxL][kGraphBuckets];
+        Tp4GraphSlot moe_buckets[kGraphMaxL][kGraphBuckets][2]; // [0]=raw MoE, [1]=MoE + core sidecar baked in
         Tp4GraphSlot ds_pre[4];
         Tp4GraphSlot ds_post[4];
         Tp4GraphSlot ds_head;

@@ -248,6 +248,8 @@ struct Exl3MultiProj6 {
     float*      gdn_qkv_silu   = nullptr; // [8192] FP32 post-conv+SiLU output
     // Optional fused SiLU(proj0) * proj1 -> FP16 output (when count == 2 && out_n[0] == out_n[1]):
     half*       fuse_silu_mul_out = nullptr;
+    // Optional SwiGLU clamp limit (0.0 = disabled; >0 = clamp g<=lim, |u|<=lim matching DSV41 swiglu_limit):
+    float       fuse_silu_clamp   = 0.0f;
 };
 
 void launch_exl3_multi_linear_6bit(

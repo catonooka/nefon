@@ -1719,10 +1719,10 @@ void Dsv41Engine::print_tp4_graph_stats() const {
             ++c_ap[rg.attn_pre[l][t][0].state]; ++c_ap[rg.attn_pre[l][t][1].state];
             ++c_ao[rg.attn_post[l][t].state];
             ++c_mp[rg.moe_pre[l][t].state];
-            ++c_mb[rg.moe_buckets[l][t].state];
+            ++c_mb[rg.moe_buckets[l][t][0].state]; ++c_mb[rg.moe_buckets[l][t][1].state];
         }
     }
-    for (int m = 0; m < 4; ++m) { ++c_ds[rg.ds_post[m].state]; }
+    for (int m = 0; m < 4; ++m) { ++c_ds[rg.ds_pre[m].state]; ++c_ds[rg.ds_post[m].state]; }
     ++c_ds[rg.ds_head.state];
     size_t fb = 0, tb = 0;
     if (!weights_.gpus().empty()) { cudaSetDevice(weights_.gpus()[0]); cudaMemGetInfo(&fb, &tb); }
@@ -1750,7 +1750,8 @@ void Dsv41Engine::invalidate_tp4_graphs() {
                 destroy_slot(rg.attn_pre[l][t][1]);
                 destroy_slot(rg.attn_post[l][t]);
                 destroy_slot(rg.moe_pre[l][t]);
-                destroy_slot(rg.moe_buckets[l][t]);
+                destroy_slot(rg.moe_buckets[l][t][0]);
+                destroy_slot(rg.moe_buckets[l][t][1]);
             }
         }
         for (int m = 0; m < 4; ++m) { destroy_slot(rg.ds_pre[m]); destroy_slot(rg.ds_post[m]); }
@@ -2505,6 +2506,9 @@ void Dsv41Engine::run_layer_range_tp4(
                 ws_[r].flush_ptr_patches(s);
             }
             const float solo_ub_alpha = (active_slot_ >= 0 && active_slot_ < kMaxBatchSlots) ? slot_unbound_alpha_[active_slot_] : 0.0f;
+            const bool solo_vl_iso = has_vis_toks_ ||
+                (active_slot_ >= 0 && active_slot_ < kMaxBatchSlots && slot_has_vision_[active_slot_] != 0);
+            bool sidecar_baked_in_graph = false;
             // Sidecar gate_bias pointers stay valid until reload_sidecar_tp4() calls invalidate_tp4_graphs(),
             // so capturing eff_gb inside moe_pre CUDA graph is 100% safe and keeps L20..L39 graphed + async-DMA overlapped!
             if (g_ok && !has_vis_toks_ && dsv41_moe_dev_eligible(ws_[r], lw, false, T, cfg.num_experts_per_tok)) {
@@ -2534,12 +2538,18 @@ void Dsv41Engine::run_layer_range_tp4(
                     HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_resolve, 0));
                     HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_moe_miss, ws_[r].d_moe_miss, sizeof(Dsv41DevMoeMiss), cudaMemcpyDeviceToHost, ws_[r].copy_stream));
                     prec(li, 5);
-                    auto& sl_bk = tp_graphs_[r]->moe_buckets[li][T - 1];
+                    const bool bake_sc = core_sidecar_.loaded && !solo_vl_iso && !(unbound_sidecar_.loaded && solo_ub_alpha > 0.0f);
+                    auto& sl_bk = tp_graphs_[r]->moe_buckets[li][T - 1][bake_sc ? 1 : 0];
                     tp4_run_graph_slot(sl_bk.exec, sl_bk.state, true, s, [&]() {
                         launch_dsv41_moe_dev_shared(ws_[r], lw, b.x_f16, T, inter_r, cfg.swiglu_limit, b.y_f32, s);
                         launch_dsv41_moe_dev_buckets(
                             ws_[r], lw, false, b.x_f16, T, H, inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
+                        if (bake_sc) {
+                            apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, b.x_f16, b.y_f32, T, H, 0.25f,
+                                                    0.0f, nullptr, s, false, 0u);
+                        }
                     });
+                    sidecar_baked_in_graph = bake_sc;
                     prec(li, 6);
                     launch_dsv41_moe_dev_drain_cold(ws_[r], lw, b.x_f16, H, inter_r, cfg.swiglu_limit, b.y_f32, s);
                 }
@@ -2562,9 +2572,7 @@ void Dsv41Engine::run_layer_range_tp4(
                 prec(li, 6);
             }
 
-            if (core_sidecar_.loaded || (unbound_sidecar_.loaded && solo_ub_alpha > 0.0f)) {
-                const bool solo_vl_iso = has_vis_toks_ ||
-                    (active_slot_ >= 0 && active_slot_ < kMaxBatchSlots && slot_has_vision_[active_slot_] != 0);
+            if (!sidecar_baked_in_graph && (core_sidecar_.loaded || (unbound_sidecar_.loaded && solo_ub_alpha > 0.0f))) {
                 apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, b.x_f16, b.y_f32, T, H, 0.25f,
                                         solo_ub_alpha, nullptr, s, solo_vl_iso, 0u);
             }
@@ -3476,26 +3484,35 @@ void Dsv41Engine::dspark_draft_tp4(
         for (int mb = 0; mb < 3; ++mb) {
             const auto& mw = weights_.tp_mtp_layer(r, mb);
             const int inter_r = Dsv41Weights::tp_inter_size(nl + mb, r);
+            const char* cg_ds = std::getenv("NEFON_DSV41_CUDA_GRAPH");
+            const bool ds_pre_g = !(cg_ds && cg_ds[0] == '0') && tp_graphs_[r];
+            auto emit_ds_pre = [&]() {
+                launch_dsv41_hc_mix_split(b.d_ds_h, mw.hc_attn_fn, mw.hc_attn_scale, mw.hc_attn_base,
+                                          cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
+                                          T, H, hc, b.a_pre, b.a_post, b.a_comb, s,
+                                          reinterpret_cast<float*>(ws_[r].exl3_scratch));
+                launch_dsv41_hc_pre_rmsnorm(b.d_ds_h, b.d_ds_pre, mw.attn_norm, cfg.rms_norm_eps, T, H, hc, b.x_f32, b.x_f16, s);
 
-            launch_dsv41_hc_mix_split(b.d_ds_h, mw.hc_attn_fn, mw.hc_attn_scale, mw.hc_attn_base,
-                                      cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
-                                      T, H, hc, b.a_pre, b.a_post, b.a_comb, s,
-                                      reinterpret_cast<float*>(ws_[r].exl3_scratch));
-            launch_dsv41_hc_pre_rmsnorm(b.d_ds_h, b.d_ds_pre, mw.attn_norm, cfg.rms_norm_eps, T, H, hc, b.x_f32, b.x_f16, s);
-
-            if (T <= 8 && mw.wq_a.bits == mw.wkv.bits && (mw.wq_a.bits == 4 || mw.wq_a.bits == 5 || mw.wq_a.bits == 6)) {
-                Exl3MultiProj6 mp;
-                mp.count = 2;
-                mp.w[0] = &mw.wq_a; mp.y_f32[0] = b.qr;
-                mp.w[1] = &mw.wkv;  mp.y_f32[1] = b.kv;
-                launch_exl3_multi_linear_kbit(b.x_f16, ws_[r].exl3_scratch, mp, T, mw.wq_a.bits, s);
+                if (T <= 8 && mw.wq_a.bits == mw.wkv.bits && (mw.wq_a.bits == 4 || mw.wq_a.bits == 5 || mw.wq_a.bits == 6)) {
+                    Exl3MultiProj6 mp;
+                    mp.count = 2;
+                    mp.w[0] = &mw.wq_a; mp.y_f32[0] = b.qr;
+                    mp.w[1] = &mw.wkv;  mp.y_f32[1] = b.kv;
+                    launch_exl3_multi_linear_kbit(b.x_f16, ws_[r].exl3_scratch, mp, T, mw.wq_a.bits, s);
+                } else {
+                    launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, mw.wq_a, b.qr, nullptr, T, s);
+                    launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, mw.wkv, b.kv, nullptr, T, s);
+                }
+                launch_dsv41_finish(b.qr, mw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
+                                    Dsv41QuantMode::NONE, b.qr_f16, s);
+                launch_exl3_linear(b.qr_f16, ws_[r].exl3_scratch, mw.wq_b, b.q, nullptr, T, s);
+            };
+            if (ds_pre_g) {
+                auto& sl_p = tp_graphs_[r]->ds_pre[mb];
+                tp4_run_graph_slot(sl_p.exec, sl_p.state, true, s, emit_ds_pre);
             } else {
-                launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, mw.wq_a, b.qr, nullptr, T, s);
-                launch_exl3_linear(b.x_f16, ws_[r].exl3_scratch, mw.wkv, b.kv, nullptr, T, s);
+                emit_ds_pre();
             }
-            launch_dsv41_finish(b.qr, mw.q_norm, cfg.rms_norm_eps, T, cfg.q_lora_rank, 0, nullptr, 0, 1, 1, false,
-                                Dsv41QuantMode::NONE, b.qr_f16, s);
-            launch_exl3_linear(b.qr_f16, ws_[r].exl3_scratch, mw.wq_b, b.q, nullptr, T, s);
             launch_dsv41_finish(b.q, nullptr, 0.0f, T * nh_r, cfg.head_dim, cfg.qk_rope_head_dim, fc, p0, nh_r, 1, false,
                                 Dsv41QuantMode::NONE, nullptr, s);
             launch_dsv41_finish(b.kv, mw.kv_norm, cfg.rms_norm_eps, T, cfg.head_dim, cfg.qk_rope_head_dim, fc, p0, 1, 1, false,
@@ -3518,8 +3535,7 @@ void Dsv41Engine::dspark_draft_tp4(
             launch_dsv41_finish(b.o_attn, nullptr, 0.0f, T * og_r, 4096, 0, nullptr, 0, 1, 1, false,
                                 Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
 
-            const char* cg_ds = std::getenv("NEFON_DSV41_CUDA_GRAPH");
-            const bool ds_g = !(cg_ds && cg_ds[0] == '0') && tp_graphs_[r] && dsv41_moe_dev_eligible(ws_[r], mw, true, T, cfg.dspark_num_experts_per_tok);
+            const bool ds_g = ds_pre_g && dsv41_moe_dev_eligible(ws_[r], mw, true, T, cfg.dspark_num_experts_per_tok);
             auto emit_ds_post = [&]() {
                 k_tp4_untangle_o_f16<<<dim3((4096 + 255) / 256, T, og_r), 256, 0, s>>>(b.o_f16, b.wo_cat, T, og_r, 4096);
                 Exl3GroupOp mwop;
@@ -4176,7 +4192,7 @@ void Dsv41Engine::decode_batch_tp4(
                     HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_resolve, s));
                     HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_resolve, 0));
                     HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_moe_miss, ws_[r].d_moe_miss, sizeof(Dsv41DevMoeMiss), cudaMemcpyDeviceToHost, ws_[r].copy_stream));
-                    auto& sl_bk = tp_graphs_[r]->moe_buckets[li][B - 1];
+                    auto& sl_bk = tp_graphs_[r]->moe_buckets[li][B - 1][0];
                     tp4_run_graph_slot(sl_bk.exec, sl_bk.state, true, s, [&]() {
                         launch_dsv41_moe_dev_shared(ws_[r], lw, b.x_f16, B, inter_r, cfg.swiglu_limit, b.y_f32, s);
                         launch_dsv41_moe_dev_buckets(ws_[r], lw, false, b.x_f16, B, H, inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
@@ -4644,6 +4660,20 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         }
     }
 
+    const char* pg_env_d = std::getenv("NEFON_DSV41_PREGATE");
+    const bool use_pregate_d = (pg_env_d && pg_env_d[0] == '1') && (M_pad <= 8) && (weights_.host_expert_count() > 0) &&
+                               !(std::getenv("NEFON_DSV41_DEV_MOE") && std::getenv("NEFON_DSV41_DEV_MOE")[0] == '0');
+    int max_pg_d = 2;
+    if (const char* pm = std::getenv("NEFON_DSV41_PREGATE_MAX"); pm && pm[0] >= '0' && pm[0] <= '9') {
+        max_pg_d = std::atoi(pm);
+    }
+    float pg_min_w_d = 0.22f;
+    if (const char* pw = std::getenv("NEFON_DSV41_PREGATE_MIN_W"); pw && pw[0] != '\0') {
+        pg_min_w_d = std::clamp(static_cast<float>(std::atof(pw)), 0.0f, 1.0f);
+    }
+    const char* ir_env_d = std::getenv("NEFON_DSV41_VERIFY_IDX_REUSE");
+    const bool use_idx_reuse_d = (ir_env_d && ir_env_d[0] == '1');
+
     // 6. Parallel 4-GPU 40-layer ragged speculative forward
     run_tp4_parallel([&](int r) {
         auto& gb = gb_[r];
@@ -4713,6 +4743,11 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                 }
             }
 
+            const float* eff_gb_d = (core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias)
+                ? core_sidecar_.layer_dev(r, li)->gate_bias : lw.gate_bias;
+            const bool do_pg_d = use_pregate_d && max_pg_d > 0 && (vl_row_mask == 0u) &&
+                                 ws_[r].dev_moe_ready && ws_[r].lru.capacity >= 64 &&
+                                 (M_pad * cfg.num_experts_per_tok <= 64);
             const bool g_ok = use_graph && tp_graphs_[r] && li < kGraphMaxL;
             auto emit_attn_pre = [&]() {
                 launch_dsv41_hc_mix_split(gb.h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
@@ -4720,6 +4755,11 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                                           M_pad, H, hc, gb.a_pre, gb.a_post, gb.a_comb, s,
                                           reinterpret_cast<float*>(ws_[r].exl3_scratch));
                 launch_dsv41_hc_pre_rmsnorm(gb.h, gb.pre, lw.attn_norm, cfg.rms_norm_eps, M_pad, H, hc, gb.x_f32, gb.x_f16, s);
+                if (do_pg_d) {
+                    launch_dsv41_hc_pre_comb_rmsnorm(gb.h, gb.a_pre, gb.a_comb, lw.ffn_norm, cfg.rms_norm_eps, M_pad, H, hc, ws_[r].moe_x_exp, s);
+                    launch_dsv41_moe_route(ws_[r].cublas, ws_[r].moe_x_exp, lw.gate_weight, eff_gb_d, cfg.routed_scaling_factor,
+                                           M_pad, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, gb.moe_sc, s);
+                }
                 if (M_pad <= 8 && lw.wq_a.bits == lw.wkv.bits && (lw.wq_a.bits == 4 || lw.wq_a.bits == 5 || lw.wq_a.bits == 6)) {
                     Exl3MultiProj6 mp; mp.count = 2;
                     mp.w[0] = &lw.wq_a; mp.y_f32[0] = gb.qr;
@@ -4734,10 +4774,24 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                 launch_exl3_linear(gb.qr_f16, ws_[r].exl3_scratch, lw.wq_b, gb.q, nullptr, M_pad, s);
             };
             if (g_ok) {
-                auto& sl_g = tp_graphs_[r]->attn_pre[li][graph_bi][0];
+                auto& sl_g = tp_graphs_[r]->attn_pre[li][graph_bi][do_pg_d ? 1 : 0];
                 tp4_run_graph_slot(sl_g.exec, sl_g.state, true, s, emit_attn_pre);
             } else {
                 emit_attn_pre();
+            }
+            const int pg_n_d = M_tot * cfg.num_experts_per_tok;
+            if (do_pg_d && pg_n_d > 0) {
+                cudaStream_t pfs = ws_[r].prefetch_stream ? ws_[r].prefetch_stream : ws_[r].copy_stream;
+                HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_pg_ready, s));
+                HF_CUDA_CHECK(cudaStreamWaitEvent(pfs, ws_[r].ev_pg_ready, 0));
+                HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_pg_idx, ws_[r].d_pg_idx,
+                                              static_cast<size_t>(pg_n_d) * sizeof(int32_t),
+                                              cudaMemcpyDeviceToHost, pfs));
+                if (ws_[r].h_pg_w) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_pg_w, ws_[r].d_pg_w,
+                                                  static_cast<size_t>(pg_n_d) * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, pfs));
+                }
             }
 
             const int ratio = cfg.ratio_for_layer(li);
@@ -4826,20 +4880,36 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                     const int len = slot_len[b];
                     const int tk_b = h_ragged_meta_pin_[r]->slot_topk_cnt[active_kv_src][b];
                     if (tk_b <= 0) continue;
+                    const bool reuse_step0 = use_idx_reuse_d && (len >= 2) && (len <= 16) && (cb.clen >= 24576);
+                    const int idx_len = reuse_step0 ? 1 : len;
+                    int32_t* tk_base = gb.topk_idx + static_cast<size_t>(off) * cfg.index_topk;
+                    uint8_t* cm_base = gb.cand_mask + static_cast<size_t>(off) * gb.cand_stride;
                     launch_dsv41_indexer_topk_pos(
                         ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
                         gb.x_f16 + static_cast<size_t>(off) * H,
                         gb.qr + static_cast<size_t>(off) * cfg.q_lora_rank,
                         nullptr, gb.rope_comp, nullptr, 0,
-                        pb, pb - cb.causal_offset, ratio, len, cb.clen, 0, tk_b,
+                        pb, pb - cb.causal_offset, ratio, idx_len, cb.clen, 0, tk_b,
                         comp_cand_layer, use_cand_layer,
                         cfg.candidate_topk_blocks, cfg.candidate_block_size,
-                        gb.cand_mask + static_cast<size_t>(off) * gb.cand_stride, gb.cand_stride,
-                        gb.topk_idx + static_cast<size_t>(off) * cfg.index_topk,
+                        cm_base, gb.cand_stride,
+                        tk_base,
                         gb.idx_work, gb.idx_work_elems, nullptr, s,
                         cb.ik_codes, cb.ik_scales, cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max,
                         nullptr, nullptr, 0, nullptr,
                         cb.paged ? cb.d_page_table : nullptr);
+                    if (reuse_step0) {
+                        for (int lt = 1; lt < len; ++lt) {
+                            HF_CUDA_CHECK(cudaMemcpyAsync(
+                                tk_base + static_cast<size_t>(lt) * tk_b, tk_base,
+                                static_cast<size_t>(tk_b) * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+                            if (comp_cand_layer) {
+                                HF_CUDA_CHECK(cudaMemcpyAsync(
+                                    cm_base + static_cast<size_t>(lt) * gb.cand_stride, cm_base,
+                                    static_cast<size_t>(gb.cand_stride), cudaMemcpyDeviceToDevice, s));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -4851,6 +4921,9 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                 M_tot, nh_r, cfg.head_dim, cfg.sliding_window,
                 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)),
                 gb.o_attn, reinterpret_cast<float*>(ws_[r].exl3_scratch), s);
+            if (do_pg_d && pg_n_d > 0) {
+                launch_dsv41_moe_pregate_issue(ws_[r], lw, pg_n_d, max_pg_d, s, pg_min_w_d);
+            }
             launch_dsv41_finish_pos(gb.o_attn, nullptr, 0.0f, M_tot * nh_r, cfg.head_dim,
                                     cfg.qk_rope_head_dim, fc, gb.d_ragged_meta->row_pos, 0, nh_r, 1, true,
                                     Dsv41QuantMode::FP8_E4M3, gb.o_f16, s);
@@ -4900,8 +4973,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                 }
                 ws_[r].flush_ptr_patches(s);
             }
-            const float* eff_gb_d = (core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias)
-                ? core_sidecar_.layer_dev(r, li)->gate_bias : lw.gate_bias;
+            bool sidecar_baked_d = false;
             // Sidecar gate_bias pointers are invalidated before reload via invalidate_tp4_graphs() -> safe to graph!
             if (g_ok && dsv41_moe_dev_eligible(ws_[r], lw, false, M_pad, cfg.num_experts_per_tok)) {
                 const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
@@ -4926,11 +4998,17 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                     HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_resolve, s));
                     HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_resolve, 0));
                     HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_moe_miss, ws_[r].d_moe_miss, sizeof(Dsv41DevMoeMiss), cudaMemcpyDeviceToHost, ws_[r].copy_stream));
-                    auto& sl_bk = tp_graphs_[r]->moe_buckets[li][graph_bi];
+                    const bool bake_sc_d = core_sidecar_.loaded && !(any_unbound_dec && unbound_sidecar_.loaded) && (vl_row_mask == 0u);
+                    auto& sl_bk = tp_graphs_[r]->moe_buckets[li][graph_bi][bake_sc_d ? 1 : 0];
                     tp4_run_graph_slot(sl_bk.exec, sl_bk.state, true, s, [&]() {
                         launch_dsv41_moe_dev_shared(ws_[r], lw, gb.x_f16, M_pad, inter_r, cfg.swiglu_limit, gb.y_f32, s);
                         launch_dsv41_moe_dev_buckets(ws_[r], lw, false, gb.x_f16, M_pad, H, inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, gb.y_f32, s);
+                        if (bake_sc_d) {
+                            apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, gb.x_f16, gb.y_f32, M_pad, H, 0.25f,
+                                                    0.0f, nullptr, s, false, 0u);
+                        }
                     });
+                    sidecar_baked_d = bake_sc_d;
                     launch_dsv41_moe_dev_drain_cold(ws_[r], lw, gb.x_f16, H, inter_r, cfg.swiglu_limit, gb.y_f32, s);
                 }
             } else {
@@ -4944,7 +5022,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                 launch_dsv41_moe_forward_dev(ws_[r], lw, false, 0, gb.x_f16, gb.moe_idx, gb.moe_w, M_pad, H,
                                              inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, gb.y_f32, s);
             }
-            if (core_sidecar_.loaded || (any_unbound_dec && unbound_sidecar_.loaded)) {
+            if (!sidecar_baked_d && (core_sidecar_.loaded || (any_unbound_dec && unbound_sidecar_.loaded))) {
                 apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, gb.x_f16, gb.y_f32, M_pad, H, 0.25f,
                                         0.0f, (any_unbound_dec && unbound_sidecar_.loaded) ? gb.d_row_alphas : nullptr, s,
                                         false, vl_row_mask);
