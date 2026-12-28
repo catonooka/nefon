@@ -6013,12 +6013,16 @@ void MuseGlimmerEngine::forward_photon_chunk(const int64_t* h_tokens, int M_out,
             lw.ffn_up.type == uint32_t(GgmlType::Q4_K) && (H & 63) == 0) {
             launch_mg_rmsnorm_res_add_norm_bf16(d_x_, d_res_, lw.post_attn_norm, lw.ffn_norm,
                                                 d_x_bf16_, cur_m, H, cfg_.rms_norm_eps, stream_);
-            if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16 &&
-                lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj &&
-                lw.ffn_gate.is_q4k_uniform == lw.ffn_up.is_q4k_uniform &&
-                ggml_q::launch_ggml_q4k_t16_gate_up_silu_bf16_in(
-                    lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_,
-                    lw.ffn_gate.is_q4k_t16_kmaj, lw.ffn_gate.is_q4k_uniform)) {
+            if (lw.ffn_gate.is_q3_u16 && lw.ffn_up.is_q3_u16 &&
+                ggml_q::launch_ggml_q3_u16_gate_up_silu_bf16_in(
+                    lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_)) {
+                linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, cur_m);
+            } else if (lw.ffn_gate.is_q4k_t16 && lw.ffn_up.is_q4k_t16 &&
+                       lw.ffn_gate.is_q4k_t16_kmaj == lw.ffn_up.is_q4k_t16_kmaj &&
+                       lw.ffn_gate.is_q4k_uniform == lw.ffn_up.is_q4k_uniform &&
+                       ggml_q::launch_ggml_q4k_t16_gate_up_silu_bf16_in(
+                           lw.ffn_gate.ptr, lw.ffn_up.ptr, d_x_bf16_, d_y_bf16_, cur_m, FF, H, stream_,
+                           lw.ffn_gate.is_q4k_t16_kmaj, lw.ffn_gate.is_q4k_uniform)) {
                 linear_bf16_in(lw.ffn_down, d_y_bf16_, d_res_, cur_m);
             } else if (!lw.ffn_gate.is_q4k_t16 && !lw.ffn_up.is_q4k_t16 &&
                        !lw.ffn_gate.is_q3_u16 && !lw.ffn_up.is_q3_u16 &&
