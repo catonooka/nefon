@@ -237,11 +237,10 @@ void apply_v4_effort_and_creative_policy(
                 const int target = (params.reasoning_effort >= 100) ? 520 : 200;
                 params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
             }
-        } else if (is_visual_critique && params.reasoning_effort >= 90) {
-            // V5 Visual-Structural Forensics Deep-Think at high/max effort (even with has_tools=true in dsh!)
-            const int target = (params.reasoning_effort >= 95)
-                ? (is_vi_utf8 ? 640 : 340)
-                : (is_vi_utf8 ? 380 : 220);
+        } else if (is_visual_critique && params.reasoning_effort >= 95) {
+            // V5 Visual-Structural Forensics Deep-Think at max effort (even with has_tools=true in dsh!);
+            // high-effort single-defect audits (G2/G9B) complete naturally without false-positive overthinking.
+            const int target = is_vi_utf8 ? 640 : 340;
             params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
         } else if (has_tools && last_is_user && !has_images && is_spatial_or_game && params.reasoning_effort >= 90 && utxt.size() >= 120) {
             // V5 Architectural / 3D / Physics / Go-Game / Finalize Deep-Think inside dsh (zero slowdown on simple bash/read-file!)
@@ -255,8 +254,9 @@ void apply_v4_effort_and_creative_policy(
         return (e && std::strcmp(e, "1") == 0);
     }();
     if (!no_think_res && params.started_in_thinking && params.think_budget_tokens == 0 && params.max_tokens >= 512) {
-        if (!has_tools && !has_images && params.reasoning_effort <= 25) {
-            params.think_budget_tokens = 128;
+        if (!has_tools && !has_images && params.reasoning_effort <= 50) {
+            // "minimal"=25, "low"=50 -> cap thinking tightly so low effort stays genuinely fast & elastic!
+            params.think_budget_tokens = 140;
         } else if ((is_spatial_or_game || is_strict_or_code) && !has_images) {
             // Reserve >= 88-90% of budget (e.g. >= 7,450 toks on 8K, >= 5,400 on 6K) so Three.js / WebAudio / HTML NEVER truncate!
             const int base_tb = std::min(720, std::max(460, params.max_tokens / 11));
@@ -350,10 +350,40 @@ Dsv41EncodedPrompt encode_openai_request(
     }
     const bool has_tools = !suppress_tools && body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
     const bool has_rf = body.contains("response_format") && body["response_format"].is_object();
-    if ((has_tools || has_rf) && msgs[0].value("role", "") != "system") {
+    const bool has_sys = !msgs.empty() && msgs[0].is_object() && msgs[0].value("role", "") == "system";
+    const bool has_img_msg = [&]() {
+        for (const auto& m : msgs) {
+            if (m.is_object() && m.contains("content") && m["content"].is_array()) {
+                for (const auto& p : m["content"]) {
+                    if (p.is_object() && (p.value("type", "") == "image_url" || p.value("type", "") == "image")) return true;
+                }
+            }
+        }
+        return false;
+    }();
+    static const bool no_low_concise = []() {
+        const char* e = std::getenv("NEFON_DSV41_NO_LOW_CONCISE");
+        return (e && std::strcmp(e, "1") == 0);
+    }();
+    if ((has_tools || has_rf) && !has_sys) {
         ojson sm = ojson::object();
         sm["role"] = "system";
         sm["content"] = "";
+        msgs.insert(msgs.begin(), std::move(sm));
+    } else if (!no_low_concise && enable_thinking && effort <= 50 && !has_tools && !has_rf && !has_sys && !has_img_msg) {
+        // Genuine effort-elasticity for "low"(50)/"minimal"(25): match user language for crisp concise output.
+        const std::string ut = extract_last_user_text_for_intent(body);
+        int vi_hits = 0;
+        for (size_t i = 0; i + 1 < ut.size(); ++i) {
+            const unsigned char b0 = static_cast<unsigned char>(ut[i]);
+            const unsigned char b1 = static_cast<unsigned char>(ut[i + 1]);
+            if (b0 == 0xE1 && (b1 == 0xBA || b1 == 0xBB)) { if (++vi_hits >= 3) break; }
+        }
+        ojson sm = ojson::object();
+        sm["role"] = "system";
+        sm["content"] = (vi_hits >= 3)
+            ? "Trả lời ngắn gọn, súc tích, đúng trọng tâm (khoảng 180–260 từ nếu là câu hỏi phân tích/tư vấn; cực ngắn nếu là lệnh nhanh)."
+            : "Respond concisely and directly with key points only (around 150–240 words for analytical questions; brief for quick commands).";
         msgs.insert(msgs.begin(), std::move(sm));
     }
     if (has_tools) msgs[0]["tools"] = body["tools"];
