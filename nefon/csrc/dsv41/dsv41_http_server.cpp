@@ -228,14 +228,20 @@ void apply_v4_effort_and_creative_policy(
     }();
     if (!no_min_think && params.started_in_thinking) {
         if (!has_tools && !has_images && params.reasoning_effort >= 90) {
-            if (is_creative || is_spatial_or_game || utxt.size() >= 145) {
-                const int target = (params.reasoning_effort >= 100) ? 500 : 200;
+            if (is_spatial_or_game || is_strict_or_code) {
+                // Keep 3D/HTML/code <think> crisp & bounded so large 6K-8K code outputs never truncate!
+                const int target = (params.reasoning_effort >= 100) ? 440 : 200;
+                params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 6));
+            } else if (is_creative || utxt.size() >= 95) {
+                // Keep <= 520 BPE tokens so Dsv41LoopGuard never triggers premature ForceCloseThink
+                const int target = (params.reasoning_effort >= 100) ? 520 : 200;
                 params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
             }
-        } else if (is_visual_critique && params.reasoning_effort >= 95) {
-            // V5 Visual-Structural Forensics Deep-Think at max effort (even when has_tools=true in dsh!);
-            // high-effort single-defect audits (G9B/G2) complete naturally without ForceCloseThink loops.
-            const int target = is_vi_utf8 ? 640 : 340;
+        } else if (is_visual_critique && params.reasoning_effort >= 90) {
+            // V5 Visual-Structural Forensics Deep-Think at high/max effort (even with has_tools=true in dsh!)
+            const int target = (params.reasoning_effort >= 95)
+                ? (is_vi_utf8 ? 640 : 340)
+                : (is_vi_utf8 ? 380 : 220);
             params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
         } else if (has_tools && last_is_user && !has_images && is_spatial_or_game && params.reasoning_effort >= 90 && utxt.size() >= 120) {
             // V5 Architectural / 3D / Physics / Go-Game / Finalize Deep-Think inside dsh (zero slowdown on simple bash/read-file!)
@@ -250,11 +256,11 @@ void apply_v4_effort_and_creative_policy(
     }();
     if (!no_think_res && params.started_in_thinking && params.think_budget_tokens == 0 && params.max_tokens >= 512) {
         if (!has_tools && !has_images && params.reasoning_effort <= 25) {
-            params.think_budget_tokens = 260;
+            params.think_budget_tokens = 128;
         } else if ((is_spatial_or_game || is_strict_or_code) && !has_images) {
-            // Reserve >= 80-89% of budget (e.g. >= 7,292 toks on 8K, >= 3,277 on 4K) so Three.js / Go / HTML NEVER truncate!
-            const int base_tb = std::min(900, std::max(512, params.max_tokens / 5));
-            params.think_budget_tokens = std::max(base_tb, params.min_think_tokens + 180);
+            // Reserve >= 88-90% of budget (e.g. >= 7,450 toks on 8K, >= 5,400 on 6K) so Three.js / WebAudio / HTML NEVER truncate!
+            const int base_tb = std::min(720, std::max(460, params.max_tokens / 11));
+            params.think_budget_tokens = std::max(base_tb, params.min_think_tokens + 160);
         } else if (is_creative && !has_tools && !has_images) {
             params.think_budget_tokens = std::min(2200, std::max(512, (params.max_tokens * 3) / 5));
         } else {

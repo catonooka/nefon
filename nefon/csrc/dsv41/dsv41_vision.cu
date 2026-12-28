@@ -578,8 +578,9 @@ Dsv41ImagePlan Dsv41VisionEncoder::plan_image_file(
 
     // [E4] Text-Edge-Aware Dynamic Hi-Res Resize:
     // Smooth 3D/photo renders keep native crisp pixels (no artificial upscale blur), while
-    // dense small-font text screenshots (terminals, stacktraces, tables, code) with high 1px stroke
-    // density get sharp Lanczos Super-Res (min_pixels=900k) so tiny digits/IPs/PIDs stay legible.
+    // dense small-font text screenshots (terminals, stacktraces, tables, charts, dark-mode code)
+    // with sharp 1px RGB strokes get Lanczos Super-Res (~2.0M px, capped inside max_image_tokens)
+    // so tiny colored digits/IPs/PIDs stay crystal clear (1 text row per vision token row).
     Dsv41VisionConfig eff_cfg = cfg;
     std::string scale_flags = "bicubic";
     static const bool enable_smart_ocr = []() {
@@ -589,32 +590,50 @@ Dsv41ImagePlan Dsv41VisionEncoder::plan_image_file(
         if (explicit_mp && explicit_mp[0] != '\0') return false;
         return true;
     }();
-    if (enable_smart_ocr && static_cast<int64_t>(ow) * oh < 900000 && ow >= 64 && oh >= 64) {
+    const int smart_target_px = std::min(1250000, std::max(900000, eff_cfg.max_image_tokens * 1200));
+    if (enable_smart_ocr && static_cast<int64_t>(ow) * oh < smart_target_px && ow >= 64 && oh >= 64) {
         const std::string raw_rgb = hf::detail::run_capture_timed(
             {"ffmpeg", "-v", "error", "-i", input_path, "-frames:v", "1",
              "-pix_fmt", "rgb24", "-f", "rawvideo", "-"},
             timeout_ms, &err_tail);
         if (raw_rgb.size() == static_cast<size_t>(ow) * oh * 3) {
             const uint8_t* px = reinterpret_cast<const uint8_t*>(raw_rgb.data());
-            auto luma = [&](int x, int y) -> int {
-                const size_t idx = (static_cast<size_t>(y) * ow + x) * 3;
-                return (px[idx] * 77 + px[idx + 1] * 150 + px[idx + 2] * 29) >> 8;
+            auto max_rgb_diff = [&](int x1, int y1, int x2, int y2) -> int {
+                const size_t i1 = (static_cast<size_t>(y1) * ow + x1) * 3;
+                const size_t i2 = (static_cast<size_t>(y2) * ow + x2) * 3;
+                const int dr = std::abs(int(px[i1])     - int(px[i2]));
+                const int dg = std::abs(int(px[i1 + 1]) - int(px[i2 + 1]));
+                const int db = std::abs(int(px[i1 + 2]) - int(px[i2 + 2]));
+                return std::max(dr, std::max(dg, db));
             };
+            const int n_rows = (oh - 2 + 1) / 2;
+            const int n_cols = (ow - 2 + 1) / 2;
+            std::vector<double> row_rates;
+            row_rates.reserve(static_cast<size_t>(std::max(1, n_rows)));
             int64_t strokes = 0, sampled = 0;
             for (int y = 1; y + 1 < oh; y += 2) {
+                int64_t row_s = 0;
                 for (int x = 1; x + 1 < ow; x += 2) {
-                    const int c = luma(x, y);
-                    const int dl = std::abs(c - luma(x - 1, y));
-                    const int dr = std::abs(c - luma(x + 1, y));
-                    const int du = std::abs(c - luma(x, y - 1));
-                    const int dd = std::abs(c - luma(x, y + 1));
-                    if ((dl >= 42 && dr >= 42) || (du >= 42 && dd >= 42)) ++strokes;
+                    const int dl = max_rgb_diff(x, y, x - 1, y);
+                    const int dr = max_rgb_diff(x, y, x + 1, y);
+                    const int du = max_rgb_diff(x, y, x, y - 1);
+                    const int dd = max_rgb_diff(x, y, x, y + 1);
+                    if ((dl >= 28 && dr >= 28) || (du >= 28 && dd >= 28)) { ++strokes; ++row_s; }
                     ++sampled;
                 }
+                row_rates.push_back(static_cast<double>(row_s) / std::max(1, n_cols));
             }
             const double stroke_ratio = static_cast<double>(strokes) / std::max<int64_t>(1, sampled);
-            if (stroke_ratio >= 0.010) {
-                eff_cfg.min_pixels = std::max(eff_cfg.min_pixels, 900000);
+            double top20_ratio = stroke_ratio;
+            if (!row_rates.empty()) {
+                std::sort(row_rates.begin(), row_rates.end());
+                const size_t k = std::max<size_t>(1, row_rates.size() / 5);
+                double sum_top = 0.0;
+                for (size_t i = row_rates.size() - k; i < row_rates.size(); ++i) sum_top += row_rates[i];
+                top20_ratio = sum_top / static_cast<double>(k);
+            }
+            if (stroke_ratio >= 0.0085 && top20_ratio >= 0.045) {
+                eff_cfg.min_pixels = std::max(eff_cfg.min_pixels, smart_target_px);
                 scale_flags = "lanczos";
             }
         }
