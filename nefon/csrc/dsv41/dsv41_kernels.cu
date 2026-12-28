@@ -2830,6 +2830,22 @@ void launch_dsv41_merge_tp4_topk(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+__global__ void k_dsv41_indexer_mask_tree(
+    float* __restrict__ scores,         // [tb, total_clen]
+    int total_clen,
+    int tree_base_clen,
+    const uint32_t* __restrict__ masks  // [tb]
+) {
+    const int row = blockIdx.x;
+    const int off = threadIdx.x;
+    const int k = tree_base_clen + off;
+    if (k >= total_clen) return;
+    const uint32_t m = masks[row];
+    if (off >= 32 || ((m >> off) & 1u) == 0u) {
+        scores[static_cast<size_t>(row) * total_clen + k] = -1e30f;
+    }
+}
+
 void launch_dsv41_indexer_topk_pos(
     cublasHandle_t cublas, const Dsv41IndexerWeights& iw, void* exl3_scratch,
     const half* d_x_f16, const float* d_qr_f32, const float* d_ik_all_f32,
@@ -2845,13 +2861,17 @@ void launch_dsv41_indexer_topk_pos(
     const half* d_ik_b256_min, const half* d_ik_b256_max,
     float* d_out_topk_pairs, float* d_out_cand_pairs,
     int k_global_offset, int32_t* d_tmp_cand_idx,
-    const int32_t* d_page_table
+    const int32_t* d_page_table,
+    int tree_base_clen,
+    const uint32_t* d_tree_comp_mask
 ) {
     if (T <= 0 || !iw.present) return;
     if (total_clen == 0) {
         HF_CUDA_CHECK(cudaMemsetAsync(d_topk_idx, -1, static_cast<size_t>(T) * index_topk * sizeof(int32_t), stream));
         return;
     }
+    const bool use_tree_mask = (tree_base_clen >= 0 && d_tree_comp_mask != nullptr);
+    const int eff_causal_pos0 = use_tree_mask ? (total_clen * ratio + 16) : causal_pos0;
 
     constexpr int nh = 32, hd = 128, rd = 64;
     const bool use_fp4 = (d_ik_codes != nullptr && d_ik_scales != nullptr);
@@ -2965,7 +2985,7 @@ void launch_dsv41_indexer_topk_pos(
                 d_w + static_cast<size_t>(t0) * nh,
                 d_ik_codes, d_ik_scales,
                 active_mask, active_stride, active_bsize,
-                t0, tb, total_clen, causal_pos0, ratio, nh, hd, w_scale, d_scores, stream,
+                t0, tb, total_clen, eff_causal_pos0, ratio, nh, hd, w_scale, d_scores, stream,
                 d_page_table, k_global_offset);
         } else {
             k_dsv41_indexer_score<<<sgrid, 256, 0, stream>>>(
@@ -2974,7 +2994,11 @@ void launch_dsv41_indexer_topk_pos(
                 d_ik_all_f32,
                 use_cand ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
                 cand_stride, cand_block_size,
-                t0, tb, total_clen, causal_pos0, ratio, nh, hd, w_scale, d_scores);
+                t0, tb, total_clen, eff_causal_pos0, ratio, nh, hd, w_scale, d_scores);
+        }
+        if (use_tree_mask && tree_base_clen < total_clen) {
+            k_dsv41_indexer_mask_tree<<<tb, 32, 0, stream>>>(
+                d_scores, total_clen, tree_base_clen, d_tree_comp_mask + t0);
         }
         if (d_probe_scores_out != nullptr) {
             HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -5227,6 +5251,43 @@ void launch_dsv41_compress_step_ratio2(
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
+void launch_dsv41_compress_tree_ratio2(
+    cublasHandle_t cublas, const Dsv41CompressorWeights& cw, const half* d_x_f16,
+    const float* d_half_kvc, const float* d_half_sc, bool has_half,
+    const int* h_odd_rows, const int* h_parent_rows, int n_pairs,
+    int T, int H, int D, float eps, float* d_latent_out_f32, float* d_scratch_f32, cudaStream_t stream
+) {
+    if (n_pairs <= 0 || T <= 0 || !cw.present) return;
+    HF_CUBLAS_CHECK(cublasSetStream(cublas, stream));
+    const float alpha = 1.0f, beta = 0.0f;
+    float* kvc = d_scratch_f32;
+    float* sc  = d_scratch_f32 + static_cast<size_t>(T) * D;
+    HF_CUBLAS_CHECK(cublasGemmEx(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        D, T, H, &alpha,
+        cw.wkv, CUDA_R_16F, H, d_x_f16, CUDA_R_16F, H,
+        &beta, kvc, CUDA_R_32F, D,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    HF_CUBLAS_CHECK(cublasGemmEx(
+        cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+        D, T, H, &alpha,
+        cw.wgate, CUDA_R_16F, H, d_x_f16, CUDA_R_16F, H,
+        &beta, sc, CUDA_R_32F, D,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    for (int p = 0; p < n_pairs; ++p) {
+        const int odd_r = h_odd_rows[p];
+        const int par_r = h_parent_rows[p];
+        const float* k0 = (par_r < 0 && has_half) ? d_half_kvc : (kvc + static_cast<size_t>(par_r) * D);
+        const float* s0 = (par_r < 0 && has_half) ? d_half_sc  : (sc  + static_cast<size_t>(par_r) * D);
+        k_dsv41_pool_saved_pair<<<(D + 255) / 256, 256, 0, stream>>>(
+            k0, s0, kvc + static_cast<size_t>(odd_r) * D, sc + static_cast<size_t>(odd_r) * D,
+            d_latent_out_f32 + static_cast<size_t>(p) * D, D);
+    }
+    launch_dsv41_finish(d_latent_out_f32, cw.norm, eps, n_pairs, D, 0, nullptr, 0, 1, 1, false,
+                        Dsv41QuantMode::NONE, nullptr, stream);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 __global__ void k_dsv41_gather_bf16_row_to_f16(const __nv_bfloat16* __restrict__ src, int row, half* __restrict__ dst, int rank) {
     const int i = threadIdx.x;
     if (i < rank) dst[i] = __float2half(__bfloat162float(src[static_cast<size_t>(row) * rank + i]));
@@ -5463,9 +5524,12 @@ __global__ void k_dsv41_ragged_sparse_attn_splitk(
     const uint8_t* ckv_codes  = (kv_src >= 0) ? meta->slot_ckv_codes[kv_src][b]  : nullptr;
     const uint8_t* ckv_scales = (kv_src >= 0) ? meta->slot_ckv_scales[kv_src][b] : nullptr;
 
+    const uint32_t vmask = meta->row_vis_mask[m];
     const int w_start = max(0, q_pos - sliding_window + 1);
+    const int n_hist  = (vmask != 0u) ? max(0, pos0_b - w_start) : 0;
+    const int n_tree  = (vmask != 0u) ? __popc(vmask) : 0;
     const int w_end   = q_pos + 1;
-    const int n_win   = max(0, w_end - w_start);
+    const int n_win   = (vmask != 0u) ? (n_hist + n_tree) : max(0, w_end - w_start);
     const int n_tot   = n_win + tk_b;
 
     float q_reg[16];
@@ -5489,10 +5553,29 @@ __global__ void k_dsv41_ragged_sparse_attn_splitk(
     for (int step = sp; step < n_tot; step += n_splits) {
         bool has_kv = false;
         if (step < n_win) {
-            const int gp = w_start + step;
-            const float* kv_src_ptr = (gp >= pos0_b)
-                ? (d_kv_batch + static_cast<size_t>(off_b + (gp - pos0_b)) * D)
-                : (ring_b + static_cast<size_t>(gp & ring_mask) * D);
+            const float* kv_src_ptr = nullptr;
+            if (vmask != 0u) {
+                if (step < n_hist) {
+                    const int gp = w_start + step;
+                    kv_src_ptr = ring_b + static_cast<size_t>(gp & ring_mask) * D;
+                } else {
+                    int rem = step - n_hist;
+                    uint32_t bits = vmask;
+                    int j = 0;
+                    while (bits != 0u) {
+                        j = __ffs(bits) - 1;
+                        if (rem == 0) break;
+                        bits &= (bits - 1u);
+                        --rem;
+                    }
+                    kv_src_ptr = d_kv_batch + static_cast<size_t>(off_b + j) * D;
+                }
+            } else {
+                const int gp = w_start + step;
+                kv_src_ptr = (gp >= pos0_b)
+                    ? (d_kv_batch + static_cast<size_t>(off_b + (gp - pos0_b)) * D)
+                    : (ring_b + static_cast<size_t>(gp & ring_mask) * D);
+            }
             for (int i = threadIdx.x; i < D; i += 256) s_kv[i] = kv_src_ptr[i];
             has_kv = true;
         } else {
@@ -5568,6 +5651,68 @@ void launch_dsv41_ragged_sparse_attn_splitk(
     dim3 mgrid((D + 255) / 256, H, M);
     k_dsv41_sparse_attn_merge<<<mgrid, 256, 0, stream>>>(
         part_m, part_l, part_o, d_out_f32, M, n_splits, H, D);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ void k_dsv41_tree_commit_ring(
+    const float* __restrict__ d_tree_kv_save,
+    const Dsv41RaggedMeta* __restrict__ d_meta,
+    const int32_t* __restrict__ d_win_rows,
+    int keep_n, int pos0, int nl, int max_nodes, int D, int ring_mask
+) {
+    const int k = blockIdx.x;
+    const int li = blockIdx.y;
+    if (k >= keep_n || li >= nl) return;
+    const int src_row = d_win_rows[k];
+    const float* src = d_tree_kv_save + (static_cast<size_t>(li) * max_nodes + src_row) * D;
+    float* dst = d_meta->slot_ring_kv[li][0] + static_cast<size_t>((pos0 + k) & ring_mask) * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) dst[d] = src[d];
+}
+
+void launch_dsv41_tree_commit_ring(
+    const float* d_tree_kv_save, const Dsv41RaggedMeta* d_meta,
+    const int32_t* d_win_rows, int keep_n, int pos0, int nl, int max_nodes, int D, int sliding_window,
+    cudaStream_t stream
+) {
+    if (keep_n <= 0 || nl <= 0) return;
+    k_dsv41_tree_commit_ring<<<dim3(keep_n, nl), 256, 0, stream>>>(
+        d_tree_kv_save, d_meta, d_win_rows, keep_n, pos0, nl, max_nodes, D, sliding_window - 1);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ void k_dsv41_tree_gather_f16(
+    const half* __restrict__ src, half* __restrict__ dst,
+    const int32_t* __restrict__ rows, int keep_n, int cols
+) {
+    const int k = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= keep_n || c >= cols) return;
+    dst[static_cast<size_t>(k) * cols + c] = src[static_cast<size_t>(rows[k]) * cols + c];
+}
+
+void launch_dsv41_tree_gather_f16(
+    const half* d_src, half* d_dst, const int32_t* d_win_rows, int keep_n, int cols, cudaStream_t stream
+) {
+    if (keep_n <= 0 || cols <= 0) return;
+    k_dsv41_tree_gather_f16<<<dim3((cols + 255) / 256, keep_n), 256, 0, stream>>>(d_src, d_dst, d_win_rows, keep_n, cols);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+__global__ void k_dsv41_tree_gather_f32(
+    const float* __restrict__ src, float* __restrict__ dst,
+    const int32_t* __restrict__ rows, int keep_n, int cols
+) {
+    const int k = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= keep_n || c >= cols) return;
+    dst[static_cast<size_t>(k) * cols + c] = src[static_cast<size_t>(rows[k]) * cols + c];
+}
+
+void launch_dsv41_tree_gather_f32(
+    const float* d_src, float* d_dst, const int32_t* d_win_rows, int keep_n, int cols, cudaStream_t stream
+) {
+    if (keep_n <= 0 || cols <= 0) return;
+    k_dsv41_tree_gather_f32<<<dim3((cols + 255) / 256, keep_n), 256, 0, stream>>>(d_src, d_dst, d_win_rows, keep_n, cols);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

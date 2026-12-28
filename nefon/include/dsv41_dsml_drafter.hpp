@@ -460,7 +460,52 @@ struct WorkspaceSymbolMatcher {
             }
             if (best_p < 0 || best_len < 2) return 0;
         } else if (best_p < 0 || best_len < eff_min) {
-            return 0;
+            // 3. MuseDraftEcho weighted consensus fallback for EN/VI prose (match_len^2 voting over 3-gram hits)
+            static const bool prose_echo_on = !(std::getenv("NEFON_DSV41_PROSE_ECHO") && std::getenv("NEFON_DSV41_PROSE_ECHO")[0] == '0');
+            if (!prose_echo_on || n < 4) return 0;
+            const uint32_t b3 = h3(hist[n - 2], hist[n - 1], cur_tok);
+            int32_t cand_tok[8] = {};
+            float   cand_w[8]   = {};
+            int     cand_cnt[8] = {};
+            int     cand_pos[8] = {};
+            int     cand_ml[8]  = {};
+            int     n_cand = 0;
+            float   tot_w = 0.0f;
+            int     probes = 0;
+            for (int p = head3[b3]; p >= 2 && probes < 24; p = prev3[p], ++probes) {
+                if (p >= n - 1) continue;
+                if (hist[p] != cur_tok || hist[p - 1] != hist[n - 1] || hist[p - 2] != hist[n - 2]) continue;
+                int ml = 3;
+                const int lim = std::min({24, p, n - 1});
+                while (ml < lim && hist[p - ml] == hist[n - ml]) ++ml;
+                const int32_t nxt = hist[p + 1];
+                const float w = static_cast<float>(ml * ml);
+                tot_w += w;
+                int slot_i = -1;
+                for (int ci = 0; ci < n_cand; ++ci) {
+                    if (cand_tok[ci] == nxt) { slot_i = ci; break; }
+                }
+                if (slot_i < 0 && n_cand < 8) {
+                    slot_i = n_cand++;
+                    cand_tok[slot_i] = nxt;
+                    cand_w[slot_i] = 0.0f;
+                    cand_cnt[slot_i] = 0;
+                    cand_pos[slot_i] = p;
+                    cand_ml[slot_i] = ml;
+                }
+                if (slot_i >= 0) {
+                    cand_w[slot_i] += w;
+                    ++cand_cnt[slot_i];
+                    if (ml > cand_ml[slot_i]) { cand_ml[slot_i] = ml; cand_pos[slot_i] = p; }
+                }
+            }
+            int win = -1;
+            for (int ci = 0; ci < n_cand; ++ci) {
+                if (win < 0 || cand_w[ci] > cand_w[win]) win = ci;
+            }
+            if (win < 0 || tot_w <= 0.0f || cand_cnt[win] < 2 || (cand_w[win] / tot_w) < 0.78f) return 0;
+            best_p = cand_pos[win];
+            best_len = cand_ml[win];
         }
 
         const int take_k = std::min(want_k,

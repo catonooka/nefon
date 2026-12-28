@@ -1527,6 +1527,7 @@ void Dsv41HttpServer::batch_loop() {
             in.rng = &job->rng;
             in.drafts.clear();
             in.confs.clear();
+            in.tree_parents.clear();
 
             const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
             const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
@@ -1574,7 +1575,20 @@ void Dsv41HttpServer::batch_loop() {
             }
         }
 
+        static const bool use_dspark_tree = !(std::getenv("NEFON_DSV41_DSPARK_TREE") && std::getenv("NEFON_DSV41_DSPARK_TREE")[0] == '0');
         try {
+            if (B == 1 && n_ds == 1 && use_dspark_tree) {
+                const int b = ds_indices[0];
+                const int s = step_slots[b];
+                auto& job = active[s];
+                const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
+                const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
+                if (rem_toks >= 6 && room_seq >= 6 && budget_rem >= 7) {
+                    engine_.dspark_draft_tree_tp4(s, job->cur_tok, 8, spec_in[b].drafts, spec_in[b].confs, spec_in[b].tree_parents);
+                    budget_rem -= static_cast<int>(spec_in[b].drafts.size());
+                    n_ds = 0;
+                }
+            }
             for (int off = 0; off < n_ds; off += 8) {
                 const int nb = std::min(8, n_ds - off);
                 std::vector<int32_t> ds_toks[8];

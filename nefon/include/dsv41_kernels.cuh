@@ -534,7 +534,9 @@ void launch_dsv41_indexer_topk_pos(
     float* d_out_cand_pairs = nullptr, // optional [T, 2 * cand_topk_blocks] packed (bmax, global_blk) for TP4 merge
     int k_global_offset = 0,
     int32_t* d_tmp_cand_idx = nullptr, // optional [T * cand_topk_blocks] scratch when d_out_cand_pairs != nullptr
-    const int32_t* d_page_table = nullptr
+    const int32_t* d_page_table = nullptr,
+    int tree_base_clen = -1,           // optional >=0: tree-verify compressed KV base index
+    const uint32_t* d_tree_comp_mask = nullptr // optional [T]: bitmask of visible tree comp slots >= tree_base_clen
 );
 
 // Merge 4 TP-sharded local top-K (score, global_idx) streams [4, T, 2*K] into exact global top-K.
@@ -620,6 +622,23 @@ void launch_dsv41_compress_step_ratio2(
     float* d_latent_out_f32,      // [new_pairs, D]
     float* d_scratch_f32,         // [(T + 2) * 2 * D]
     int& out_new_pairs,
+    cudaStream_t stream
+);
+
+// Tree-mode ratio-2 compression: pools explicit (parent, odd_row) pairs from a speculative tree without mutating half state.
+void launch_dsv41_compress_tree_ratio2(
+    cublasHandle_t cublas,
+    const Dsv41CompressorWeights& cw,
+    const half* d_x_f16,          // [T, H]
+    const float* d_half_kvc,      // [D] saved first-half kvc (ro)
+    const float* d_half_sc,       // [D] saved first-half sc  (ro)
+    bool has_half,
+    const int* h_odd_rows,        // [n_pairs] node index of odd token
+    const int* h_parent_rows,     // [n_pairs] parent node index (-1 => pair with d_half_kvc)
+    int n_pairs,
+    int T, int H, int D, float eps,
+    float* d_latent_out_f32,      // [n_pairs, D]
+    float* d_scratch_f32,         // [(T + 2) * 2 * D]
     cudaStream_t stream
 );
 
@@ -730,6 +749,7 @@ struct Dsv41RaggedMeta {
     int32_t row_slot[kDsv41RaggedMaxRows];
     int32_t row_pos[kDsv41RaggedMaxRows];
     int32_t row_local_t[kDsv41RaggedMaxRows];
+    uint32_t row_vis_mask[kDsv41RaggedMaxRows]; // 0 = standard linear causal; non-zero = bitmask of visible in-slot tree rows
     int32_t slot_pos0[kDsv41RaggedMaxSlots];
     int32_t slot_len[kDsv41RaggedMaxSlots];
     int32_t slot_off[kDsv41RaggedMaxSlots];
@@ -767,6 +787,28 @@ void launch_dsv41_ragged_ring_restore(
     const Dsv41RaggedMeta* d_meta,
     const int32_t* d_keep_n,
     int M, int nl,
+    cudaStream_t stream
+);
+
+// Tree-verify commit helpers: write only the winning branch's saved KV rows into ring_kv across all layers,
+// and gather winning rows from saved f16/f32 buffers into contiguous [keep_n, cols].
+void launch_dsv41_tree_commit_ring(
+    const float* d_tree_kv_save,  // [nl, max_nodes, D]
+    const Dsv41RaggedMeta* d_meta,// reads slot_ring_kv[li][0]
+    const int32_t* d_win_rows,    // [keep_n]
+    int keep_n, int pos0, int nl, int max_nodes, int D, int sliding_window,
+    cudaStream_t stream
+);
+
+void launch_dsv41_tree_gather_f16(
+    const half* d_src, half* d_dst,
+    const int32_t* d_win_rows, int keep_n, int cols,
+    cudaStream_t stream
+);
+
+void launch_dsv41_tree_gather_f32(
+    const float* d_src, float* d_dst,
+    const int32_t* d_win_rows, int keep_n, int cols,
     cudaStream_t stream
 );
 

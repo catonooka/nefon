@@ -274,6 +274,9 @@ public:
         uint64_t* rng = nullptr;
         std::vector<int32_t> drafts;
         std::vector<float> confs;
+        // Optional speculative tree topology (size == 1 + drafts.size(), [0] = -1, [i] = parent row in [0, i-1]).
+        // Empty => standard linear chain verification.
+        std::vector<int32_t> tree_parents;
     };
     struct RaggedSpecSlotOut {
         int accepted = 0;
@@ -285,6 +288,13 @@ public:
     void dspark_draft_batch_tp4(
         const int* slots, const int32_t* prev_toks, int B_ds,
         std::vector<int32_t>* out_tokens, std::vector<float>* out_confs
+    );
+    // 3-Branch 8-Node lossless DSpark Markov Tree drafter for solo B=1 decode (<0.15ms extra Markov GEMV).
+    void dspark_draft_tree_tp4(
+        int slot, int32_t prev_tok, int max_nodes,
+        std::vector<int32_t>& out_drafts,
+        std::vector<float>& out_confs,
+        std::vector<int32_t>& out_parents
     );
     void decode_ragged_spec_tp4(const RaggedSpecSlotIn* inputs, int B, RaggedSpecSlotOut* outputs);
 
@@ -415,6 +425,12 @@ private:
         int32_t* d_ds_prev_toks = nullptr;
         Dsv41RaggedMeta* d_ragged_meta = nullptr;
         int32_t* d_ragged_keep = nullptr;
+        // Tiny (<1 MiB/GPU) scratch buffers for lossless DSpark 8-node tree verification:
+        float*    d_tree_kv_save   = nullptr; // [40, 8, head_dim]
+        half*     d_tree_comp_x    = nullptr; // [4, 8, H]
+        uint32_t* d_tree_comp_mask = nullptr; // [4, 8]
+        int32_t*  d_tree_pair_pos  = nullptr; // [8]
+        int32_t*  d_tree_win_rows  = nullptr; // [8]
     };
 
     void run_layer_range(
