@@ -229,9 +229,9 @@ void apply_v4_effort_and_creative_policy(
     if (!no_min_think && params.started_in_thinking) {
         if (!has_tools && !has_images && params.reasoning_effort >= 90) {
             if (is_spatial_or_game || is_strict_or_code) {
-                // Keep 3D/HTML/code <think> crisp & bounded so large 6K-8K code outputs never truncate!
-                const int target = (params.reasoning_effort >= 100) ? 440 : 200;
-                params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 6));
+                // Proven V5 budget (500 min_think, 900 think_budget) avoids cutting G3/G10 planning early!
+                const int target = (params.reasoning_effort >= 100) ? 500 : 200;
+                params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
             } else if (is_creative || utxt.size() >= 95) {
                 // Keep <= 520 BPE tokens so Dsv41LoopGuard never triggers premature ForceCloseThink
                 const int target = (params.reasoning_effort >= 100) ? 520 : 200;
@@ -258,9 +258,9 @@ void apply_v4_effort_and_creative_policy(
             // "minimal"=25, "low"=50 -> cap thinking tightly so low effort stays genuinely fast & elastic!
             params.think_budget_tokens = 140;
         } else if ((is_spatial_or_game || is_strict_or_code) && !has_images) {
-            // Reserve >= 88-90% of budget (e.g. >= 7,450 toks on 8K, >= 5,400 on 6K) so Three.js / WebAudio / HTML NEVER truncate!
-            const int base_tb = std::min(720, std::max(460, params.max_tokens / 11));
-            params.think_budget_tokens = std::max(base_tb, params.min_think_tokens + 160);
+            // Reserve >= 80-89% of budget (e.g. >= 7,292 toks on 8K, >= 3,277 on 4K) so Three.js / Go / HTML NEVER truncate!
+            const int base_tb = std::min(900, std::max(512, params.max_tokens / 5));
+            params.think_budget_tokens = std::max(base_tb, params.min_think_tokens + 180);
         } else if (is_creative && !has_tools && !has_images) {
             params.think_budget_tokens = std::min(2200, std::max(512, (params.max_tokens * 3) / 5));
         } else {
