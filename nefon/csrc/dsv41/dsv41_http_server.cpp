@@ -565,6 +565,12 @@ Dsv41HttpServer::Dsv41HttpServer(
     if (cfg_.vision_enabled && !cfg_.model_dir.empty() && Dsv41VisionEncoder::has_vision_weights(cfg_.model_dir)) {
         vision_available_ = true;
     }
+    if (const char* dt = std::getenv("NEFON_DSV41_DSPARK_TREE"); dt && dt[0] == '1') {
+        dspark_tree_enabled_.store(true, std::memory_order_relaxed);
+    }
+    if (const char* tn = std::getenv("NEFON_DSV41_TREE_MAX_NODES"); tn && tn[0] >= '3' && tn[0] <= '8') {
+        tree_max_nodes_.store(std::clamp(std::atoi(tn), 3, 8), std::memory_order_relaxed);
+    }
 }
 
 static uint64_t fnv1a_str(const std::string& s) noexcept {
@@ -1216,12 +1222,14 @@ void Dsv41HttpServer::batch_loop() {
                 }
             }
 
-            // Fast solo path: 0 active, still 1 pending after coalesce window, and uncached <= 8192 -> native generate()
-            // Skip solo path whenever V4/V5 decode governors (min_think, effort-elasticity, post-think EOS guard,
-            // creative post-think sampler) or multimodal Head-3 vision isolation are active so solo == batched 100%!
+            // Fast solo path: skip whenever DSpark Tree, Force-Batch, V4/V5 governors, or Constrained JSON are active.
             if (active_cnt == 0 && pending_.size() == 1 && exclusive_waiters_ == 0 && !batch_stop_) {
+                const bool tree_on_solo = dspark_tree_enabled_.load(std::memory_order_relaxed);
+                static const bool force_batch_solo = !(std::getenv("NEFON_DSV41_ALLOW_SOLO_GEN") && std::getenv("NEFON_DSV41_ALLOW_SOLO_GEN")[0] == '1');
                 const auto& cand = pending_.front();
                 const bool needs_batch_governor =
+                    tree_on_solo ||
+                    force_batch_solo ||
                     !cand->ov_pos.empty() ||
                     !cand->params.response_format_json.empty() ||
                     (cand->params.min_think_tokens > 0) ||
@@ -1718,7 +1726,8 @@ void Dsv41HttpServer::batch_loop() {
             }
         }
 
-        static const bool use_dspark_tree = !(std::getenv("NEFON_DSV41_DSPARK_TREE") && std::getenv("NEFON_DSV41_DSPARK_TREE")[0] == '0');
+        const bool use_dspark_tree = dspark_tree_enabled_.load(std::memory_order_relaxed);
+        const int t_max_nodes = std::clamp(tree_max_nodes_.load(std::memory_order_relaxed), 3, 8);
         try {
             if (B == 1 && n_ds == 1 && use_dspark_tree) {
                 const int b = ds_indices[0];
@@ -1726,8 +1735,8 @@ void Dsv41HttpServer::batch_loop() {
                 auto& job = active[s];
                 const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
                 const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
-                if (rem_toks >= 6 && room_seq >= 6 && budget_rem >= 7) {
-                    engine_.dspark_draft_tree_tp4(s, job->cur_tok, 8, spec_in[b].drafts, spec_in[b].confs, spec_in[b].tree_parents);
+                if (rem_toks >= 6 && room_seq >= 6 && budget_rem >= t_max_nodes - 1) {
+                    engine_.dspark_draft_tree_tp4(s, job->cur_tok, t_max_nodes, spec_in[b].drafts, spec_in[b].confs, spec_in[b].tree_parents);
                     budget_rem -= static_cast<int>(spec_in[b].drafts.size());
                     n_ds = 0;
                 }
@@ -1767,17 +1776,17 @@ void Dsv41HttpServer::batch_loop() {
         static const uint64_t prom_int = []() -> uint64_t {
             if (const char* e = std::getenv("NEFON_DSV41_PROMOTE_INT"); e && e[0] >= '1' && e[0] <= '9')
                 return static_cast<uint64_t>(std::max(4, std::atoi(e)));
-            return 16ULL;
+            return 64ULL;
         }();
         static const uint64_t prom_min_cm = []() -> uint64_t {
             if (const char* e = std::getenv("NEFON_DSV41_PROMOTE_MIN_CM"); e && e[0] >= '0' && e[0] <= '9')
                 return static_cast<uint64_t>(std::atoi(e));
-            return 128ULL;
+            return 512ULL;
         }();
         static const int prom_n = []() -> int {
             if (const char* e = std::getenv("NEFON_DSV41_PROMOTE_N"); e && e[0] >= '1' && e[0] <= '9')
                 return std::clamp(std::atoi(e), 1, 16);
-            return 4;
+            return 2;
         }();
         if ((batch_dec_steps % prom_int) == 0ULL && std::getenv("NEFON_DSV41_NO_PROMOTE") == nullptr) {
             uint64_t vh = 0, lh = 0, cm = 0;
@@ -2008,12 +2017,34 @@ void Dsv41HttpServer::run() {
             }
         }
         if (!gpus.empty()) (void)cudaSetDevice(gpus[0]);
-        const bool tree_on = !(std::getenv("NEFON_DSV41_DSPARK_TREE") && std::getenv("NEFON_DSV41_DSPARK_TREE")[0] == '0');
+        const bool tree_on = dspark_tree_enabled_.load(std::memory_order_relaxed);
         const char* drafter_name = engine_.dspark_enabled() ? (tree_on ? "dspark-tree" : "dspark") : "none";
         const auto sc = engine_.sidecar_status();
         const std::string vov = (vision_ && vision_->loaded()) ? vision_->overlay_path() : std::string();
         uint64_t vh = 0, lh = 0, cm = 0;
         engine_.get_moe_stats(vh, lh, cm);
+        const uint64_t moe_tot = vh + lh + cm;
+        const double moe_hit_rate = (moe_tot > 0) ? (static_cast<double>(vh + lh) / static_cast<double>(moe_tot)) : 1.0;
+        const uint64_t t_reqs = total_requests_.load(std::memory_order_relaxed);
+        const uint64_t t_pt = total_prompt_tokens_.load(std::memory_order_relaxed);
+        const uint64_t t_ct = total_cached_tokens_.load(std::memory_order_relaxed);
+        const uint64_t t_ot = total_output_tokens_.load(std::memory_order_relaxed);
+        const uint64_t t_dt = total_decode_tokens_.load(std::memory_order_relaxed);
+        const uint64_t t_ss = total_spec_steps_.load(std::memory_order_relaxed);
+        const uint64_t t_sa = total_spec_accepted_.load(std::memory_order_relaxed);
+        const double t_pre_s = total_prefill_us_.load(std::memory_order_relaxed) / 1e6;
+        const double t_dec_s = total_decode_us_.load(std::memory_order_relaxed) / 1e6;
+        const uint64_t t_new_pre = (t_pt > t_ct) ? (t_pt - t_ct) : 0;
+        const double avg_pre_tps = (t_pre_s > 0.0 && t_new_pre > 0) ? (double(t_new_pre) / t_pre_s) : 0.0;
+        const double avg_dec_tps = (t_dec_s > 0.0 && t_dt > 0) ? (double(t_dt) / t_dec_s) : 0.0;
+        const double hit_pct = (t_pt > 0) ? (100.0 * double(t_ct) / double(t_pt)) : 0.0;
+        const double spec_avg = (t_ss > 0) ? (double(t_sa) / double(t_ss)) : 0.0;
+        const size_t pc_entries = engine_.prefix_cache_entries();
+        const size_t pc_bytes = engine_.prefix_cache_bytes();
+        const size_t pc_limit = engine_.prefix_cache_limit_bytes();
+        const size_t pc_used_mib = pc_bytes / (1024ULL * 1024ULL);
+        const size_t pc_lim_mib = pc_limit / (1024ULL * 1024ULL);
+        const json med_j = telemetry_.medians_json();
         json j = {
             {"engine", "nefon-dsv41"},
             {"version", NEFON_VERSION},
@@ -2040,11 +2071,22 @@ void Dsv41HttpServer::run() {
                 {"max_context", engine_.options().max_seq_len}
             }},
             {"prefix_ring", {
-                {"enabled", engine_.prefix_cache_limit_bytes() > 0},
-                {"entries", engine_.prefix_cache_entries()},
+                {"enabled", pc_limit > 0},
+                {"kv_live", pc_used_mib},
+                {"kv_slots", std::max<size_t>(1, pc_lim_mib)},
+                {"spill_enabled", !engine_.options().session_file.empty()},
+                {"l3_hits", engine_.prefix_cache_pinned()},
+                {"spill_mib", std::round(pc_bytes / 104857.6) / 10.0},
+                {"entries", pc_entries},
                 {"pinned", engine_.prefix_cache_pinned()},
-                {"used_mib", std::round(engine_.prefix_cache_bytes() / 104857.6) / 10.0},
-                {"limit_mib", std::round(engine_.prefix_cache_limit_bytes() / 104857.6) / 10.0}
+                {"used_mib", std::round(pc_bytes / 104857.6) / 10.0},
+                {"limit_mib", std::round(pc_limit / 104857.6) / 10.0}
+            }},
+            {"moe_cache", {
+                {"vram_hit_rate", moe_hit_rate},
+                {"vram_slots", engine_.weights().vram_expert_count()},
+                {"total_experts", engine_.weights().vram_expert_count() + engine_.weights().host_expert_count()},
+                {"vram_mib", std::round(double(engine_.weights().total_vram_used_bytes()) / 104857.6) / 10.0}
             }},
             {"sidecars", {
                 {"epoch", sc.epoch},
@@ -2058,12 +2100,30 @@ void Dsv41HttpServer::run() {
                 {"lru_hits", lh},
                 {"cold_misses", cm}
             }},
+            {"current_session", {
+                {"session_id", "default"},
+                {"requests", t_reqs},
+                {"prompt_tokens", t_pt},
+                {"prefix_hit_tokens", t_ct},
+                {"new_prefill_tokens", t_new_pre},
+                {"output_tokens", t_ot},
+                {"prefill_s", t_pre_s},
+                {"decode_s", t_dec_s},
+                {"avg_prefill_tps", avg_pre_tps},
+                {"avg_decode_tps", avg_dec_tps},
+                {"decode_tps_p50", med_j.value("decode_tps_p50", 0.0)},
+                {"prefill_tps_p50", med_j.value("prefill_tps_p50", 0.0)},
+                {"hit_pct", hit_pct},
+                {"spec_steps", t_ss},
+                {"spec_accepted", t_sa},
+                {"spec_avg", spec_avg}
+            }},
             {"totals", {
-                {"requests", total_requests_.load(std::memory_order_relaxed)},
+                {"requests", t_reqs},
                 {"completed", total_completed_.load(std::memory_order_relaxed)},
                 {"errors", total_errors_.load(std::memory_order_relaxed)},
-                {"prompt_tokens", total_prompt_tokens_.load(std::memory_order_relaxed)},
-                {"prefix_hit_tokens", total_cached_tokens_.load(std::memory_order_relaxed)},
+                {"prompt_tokens", t_pt},
+                {"prefix_hit_tokens", t_ct},
                 {"prefix_prompt_tokens_total", prefix_telemetry_.prefix_prompt_tokens_total.load(std::memory_order_relaxed)},
                 {"prefix_hit_tokens_total", prefix_telemetry_.prefix_hit_tokens_total.load(std::memory_order_relaxed)},
                 {"prefix_full_hits", prefix_telemetry_.prefix_full_hits.load(std::memory_order_relaxed)},
@@ -2071,17 +2131,17 @@ void Dsv41HttpServer::run() {
                 {"prefix_mismatch_early", prefix_telemetry_.prefix_mismatch_early.load(std::memory_order_relaxed)},
                 {"prefix_mismatch_late", prefix_telemetry_.prefix_mismatch_late.load(std::memory_order_relaxed)},
                 {"prefix_hit_ratio", prefix_telemetry_.ratio()},
-                {"output_tokens", total_output_tokens_.load(std::memory_order_relaxed)},
-                {"decode_tokens", total_decode_tokens_.load(std::memory_order_relaxed)},
-                {"prefill_s", total_prefill_us_.load(std::memory_order_relaxed) / 1e6},
-                {"decode_s", total_decode_us_.load(std::memory_order_relaxed) / 1e6},
-                {"spec_steps", total_spec_steps_.load(std::memory_order_relaxed)},
-                {"spec_accepted", total_spec_accepted_.load(std::memory_order_relaxed)}
+                {"output_tokens", t_ot},
+                {"decode_tokens", t_dt},
+                {"prefill_s", t_pre_s},
+                {"decode_s", t_dec_s},
+                {"spec_steps", t_ss},
+                {"spec_accepted", t_sa}
             }},
             {"active", telemetry_.active_json()},
             {"recent", telemetry_.recent_json()},
             {"history_buckets", telemetry_.history_buckets_json()},
-            {"medians", telemetry_.medians_json()},
+            {"medians", med_j},
             {"context_buckets", telemetry_.context_buckets_json()}
         };
         res.set_content(safe_dump(j), "application/json");
@@ -2202,6 +2262,62 @@ void Dsv41HttpServer::run() {
             {"core_bias_layers", st.core_bias_layers},
             {"unbound_ffn_layers", st.unbound_ffn_layers},
             {"unbound_proj_layers", st.unbound_proj_layers}
+        }), "application/json");
+    });
+
+    svr_->Post("/admin/tune_perf", [&](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try {
+            body = req.body.empty() ? json::object() : json::parse(req.body);
+        } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":{\"message\":\"Invalid JSON body\"}}", "application/json");
+            return;
+        }
+        acquire_exclusive();
+        try {
+            if (body.contains("dspark_tree") && body["dspark_tree"].is_boolean()) {
+                dspark_tree_enabled_.store(body["dspark_tree"].get<bool>(), std::memory_order_relaxed);
+            }
+            if (body.contains("tree_max_nodes") && body["tree_max_nodes"].is_number_integer()) {
+                tree_max_nodes_.store(std::clamp(body["tree_max_nodes"].get<int>(), 3, 8), std::memory_order_relaxed);
+            }
+            if (body.contains("dspark_conf_th") && body["dspark_conf_th"].is_number()) {
+                engine_.set_dspark_conf_threshold(std::clamp(body["dspark_conf_th"].get<float>(), 0.05f, 0.95f));
+            }
+            if (body.contains("dspark_cum_th") && body["dspark_cum_th"].is_number()) {
+                engine_.set_dspark_cum_threshold(std::clamp(body["dspark_cum_th"].get<float>(), 0.0f, 1.0f));
+            }
+            if (body.contains("moe_tail_skip") || body.contains("moe_min_keep")) {
+                const float f = body.contains("moe_tail_skip") && body["moe_tail_skip"].is_number()
+                    ? body["moe_tail_skip"].get<float>() : engine_.moe_tail_skip_frac();
+                const int mk = body.contains("moe_min_keep") && body["moe_min_keep"].is_number_integer()
+                    ? body["moe_min_keep"].get<int>() : engine_.moe_tail_min_keep();
+                engine_.set_moe_tail_skip(f, mk);
+                engine_.clear_prefix_cache();
+            }
+            if (body.contains("ar_bf16") && body["ar_bf16"].is_boolean()) {
+                engine_.set_tp4_ar_bf16(body["ar_bf16"].get<bool>());
+            }
+            if (body.contains("clear_prefix_cache") && body["clear_prefix_cache"].is_boolean() && body["clear_prefix_cache"].get<bool>()) {
+                engine_.clear_prefix_cache();
+            }
+        } catch (const std::exception& ex) {
+            release_exclusive();
+            res.status = 400;
+            res.set_content(safe_dump({{"ok", false}, {"error", ex.what()}}), "application/json");
+            return;
+        }
+        release_exclusive();
+        res.set_content(safe_dump({
+            {"ok", true},
+            {"dspark_tree", dspark_tree_enabled_.load(std::memory_order_relaxed)},
+            {"tree_max_nodes", tree_max_nodes_.load(std::memory_order_relaxed)},
+            {"dspark_conf_th", engine_.options().dspark_conf_threshold},
+            {"dspark_cum_th", engine_.dspark_cum_threshold()},
+            {"moe_tail_skip", engine_.moe_tail_skip_frac()},
+            {"moe_min_keep", engine_.moe_tail_min_keep()},
+            {"ar_bf16", engine_.tp4_ar_bf16()}
         }), "application/json");
     });
 

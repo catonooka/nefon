@@ -1902,7 +1902,18 @@ void Dsv41Engine::sync_dev_moe_tables_tp4() {
     constexpr int kME = Dsv41GpuExpertLru::kMaxExperts;
     std::vector<const uint8_t*> h_ptrs(kML * kME, nullptr);
     std::vector<uint8_t> h_stat(kML * kME, 0);
+    std::vector<uint8_t> h_global_stat(kML * kME, 0);
     std::vector<const uint8_t*> h_mtp(4 * kME, nullptr);
+    for (int li = 0; li < nl; ++li) {
+        const int E = weights_.tp_layer(0, li).num_experts;
+        for (int e = 0; e < E && e < kME; ++e) {
+            bool all4 = true;
+            for (int r = 0; r < 4; ++r) {
+                if (weights_.tp_layer(r, li).expert_vram_ptrs[e] == nullptr) { all4 = false; break; }
+            }
+            if (all4) h_global_stat[li * kME + e] = 2u;
+        }
+    }
     for (int r = 0; r < 4; ++r) {
         if (!ws_[r].dev_moe_ready) continue;
         HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
@@ -1911,14 +1922,17 @@ void Dsv41Engine::sync_dev_moe_tables_tp4() {
         for (int li = 0; li < nl; ++li) {
             const auto& lw = weights_.tp_layer(r, li);
             for (int e = 0; e < lw.num_experts; ++e) {
+                const uint8_t gbit = h_global_stat[li * kME + e];
                 if (lw.expert_vram_ptrs[e] != nullptr) {
                     h_ptrs[li * kME + e] = lw.expert_vram_ptrs[e];
-                    h_stat[li * kME + e] = 1;
+                    h_stat[li * kME + e] = static_cast<uint8_t>(1u | gbit);
                 } else {
                     const int sl = ws_[r].lru.peek_slot(li, e);
                     if (sl >= 0) {
                         h_ptrs[li * kME + e] = ws_[r].lru.slot_ptr(sl);
-                        h_stat[li * kME + e] = 0;
+                        h_stat[li * kME + e] = gbit;
+                    } else {
+                        h_stat[li * kME + e] = gbit;
                     }
                 }
             }
@@ -1934,6 +1948,19 @@ void Dsv41Engine::sync_dev_moe_tables_tp4() {
         HF_CUDA_CHECK(cudaMemcpy(ws_[r].d_expert_is_static, h_stat.data(), h_stat.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
         HF_CUDA_CHECK(cudaMemcpy(ws_[r].d_mtp_expert_ptrs, h_mtp.data(), h_mtp.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
         ws_[r].ptr_patches.count = 0;
+    }
+}
+
+void Dsv41Engine::set_moe_tail_skip(float frac, int min_keep) {
+    const float f = std::clamp(frac, 0.0f, 0.40f);
+    const int mk = std::clamp(min_keep, 1, 8);
+    for (size_t r = 0; r < ws_.size(); ++r) {
+        if (!ws_[r].dev_moe_ready || !ws_[r].d_tail_skip || !ws_[r].h_tail_skip) continue;
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
+        ws_[r].h_tail_skip->frac = f;
+        ws_[r].h_tail_skip->min_keep = mk;
+        HF_CUDA_CHECK(cudaMemcpy(ws_[r].d_tail_skip, ws_[r].h_tail_skip,
+                                 sizeof(Dsv41DeviceWorkspace::TailSkipCfg), cudaMemcpyHostToDevice));
     }
 }
 
@@ -3773,9 +3800,11 @@ void Dsv41Engine::dspark_draft_tp4(
             HF_CUDA_CHECK(cudaStreamSynchronize(s));
         }
     });
-    float cum_th = 0.22f;
-    if (const char* cm = std::getenv("NEFON_DSV41_DSPARK_CUM"); cm && cm[0] != '\0') {
-        cum_th = std::clamp(static_cast<float>(std::atof(cm)), 0.0f, 1.0f);
+    float cum_th = (dspark_cum_th_ >= 0.0f) ? dspark_cum_th_ : 0.22f;
+    if (dspark_cum_th_ < 0.0f) {
+        if (const char* cm = std::getenv("NEFON_DSV41_DSPARK_CUM"); cm && cm[0] != '\0') {
+            cum_th = std::clamp(static_cast<float>(std::atof(cm)), 0.0f, 1.0f);
+        }
     }
     float cum = 1.0f;
     for (int i = 0; i < T; ++i) {
@@ -3977,9 +4006,11 @@ void Dsv41Engine::dspark_draft_tree_tp4(
 
     const int32_t eos_id = tokenizer_.eos_token_id();
     const int cap_nodes = std::min(8, max_nodes);
-    float cum_th = 0.18f;
-    if (const char* cm = std::getenv("NEFON_DSV41_DSPARK_CUM"); cm && cm[0] != '\0') {
-        cum_th = std::clamp(static_cast<float>(std::atof(cm)), 0.0f, 1.0f);
+    float cum_th = (dspark_cum_th_ >= 0.0f) ? dspark_cum_th_ : 0.18f;
+    if (dspark_cum_th_ < 0.0f) {
+        if (const char* cm = std::getenv("NEFON_DSV41_DSPARK_CUM"); cm && cm[0] != '\0') {
+            cum_th = std::clamp(static_cast<float>(std::atof(cm)), 0.0f, 1.0f);
+        }
     }
     const float c0 = std::clamp(h_dspark_conf_pin_[0], 0.0f, 1.0f);
     const int32_t t0_a = h_dspark_tok_pin_[0];
@@ -4811,9 +4842,11 @@ void Dsv41Engine::dspark_draft_batch_tp4(
         }
     });
 
-    float cum_th = 0.22f;
-    if (const char* cm = std::getenv("NEFON_DSV41_DSPARK_CUM"); cm && cm[0] != '\0') {
-        cum_th = std::clamp(static_cast<float>(std::atof(cm)), 0.0f, 1.0f);
+    float cum_th = (dspark_cum_th_ >= 0.0f) ? dspark_cum_th_ : 0.22f;
+    if (dspark_cum_th_ < 0.0f) {
+        if (const char* cm = std::getenv("NEFON_DSV41_DSPARK_CUM"); cm && cm[0] != '\0') {
+            cum_th = std::clamp(static_cast<float>(std::atof(cm)), 0.0f, 1.0f);
+        }
     }
     for (int b = 0; b < B_ds; ++b) {
         float cum = 1.0f;
@@ -4874,6 +4907,13 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     const RaggedSpecSlotIn* inputs, int B, RaggedSpecSlotOut* outputs
 ) {
     if (B <= 0 || B > kMaxBatchSlots || !weights_.is_tp()) return;
+    static const bool rprof = (std::getenv("NEFON_DSV41_RAGGED_PROF") && std::getenv("NEFON_DSV41_RAGGED_PROF")[0] == '1');
+    static uint64_t rprof_calls = 0;
+    const auto rp_t0 = rprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    double rp_rank_ms[4] = {};
+    double rp_rank_cold_ms[4] = {};
+    uint64_t rp_cm0 = 0, rp_vh0 = 0, rp_lh0 = 0;
+    if (rprof) get_moe_stats(rp_vh0, rp_lh0, rp_cm0);
     ensure_ephemeral_tp4(true);
     flush_engram_prefetch();
 
@@ -5156,15 +5196,51 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     const char* ir_env_d = std::getenv("NEFON_DSV41_VERIFY_IDX_REUSE");
     const bool use_idx_reuse_d = (ir_env_d && ir_env_d[0] == '1');
 
+    // 100% Lossless Causal Prefix-Certified Ghost-Cold Speculative Gating (KL = 0):
+    // For solo B=1 speculative verification (tree or linear), root row 0 and high-survival prefix rows
+    // [0..exact_m-1] execute with full exact cold-expert DMA; tail/branch rows [exact_m..M_tot-1] skip
+    // cold-expert PCIe DMA and set their bit in `step_dirty_mask` if an uncached expert is hit.
+    // Verification ONLY advances into a node whose `step_dm` bit is 0 across ALL 4 ranks!
+    int ep_val_d = 999;
+    if (B == 1 && M_tot >= 3 && inputs[0].grammar_mask == nullptr && weights_.host_expert_count() > 0) {
+        static const int ghost_rag = []() {
+            const char* e = std::getenv("NEFON_DSV41_GHOST_COLD");
+            return (e && e[0] == '1') ? 1 : 0;
+        }();
+        if (ghost_rag != 0) {
+            static const double ghost_surv = []() {
+                if (const char* e = std::getenv("NEFON_DSV41_GHOST_SURV"); e && e[0] != '\0')
+                    return std::clamp(std::atof(e), 0.05, 0.99);
+                return 0.45;
+            }();
+            static const int ghost_cap = []() {
+                if (const char* e = std::getenv("NEFON_DSV41_GHOST_MAX_EXACT"); e && e[0] >= '1' && e[0] <= '8')
+                    return std::atoi(e);
+                return 2;
+            }();
+            int exact_m = 1; // row 0 (root cur_tok) is ALWAYS certified exact
+            double surv = 1.0;
+            const int cap_m = std::min(M_tot, ghost_cap);
+            const int n_cf = static_cast<int>(inputs[0].confs.size());
+            for (int i = 0; i < n_cf && exact_m < cap_m; ++i) {
+                if (is_tree_step && inputs[0].tree_parents[1 + i] != i) break; // stop at end of main chain
+                surv *= std::clamp<double>(inputs[0].confs[i], 0.0, 1.0);
+                if (surv >= ghost_surv) ++exact_m;
+                else break;
+            }
+            if (exact_m < M_tot) ep_val_d = exact_m;
+        }
+    }
+
     // 6. Parallel 4-GPU 40-layer ragged speculative forward
     run_tp4_parallel([&](int r) {
         auto& gb = gb_[r];
         auto s = ws_[r].compute_stream;
         ws_[r].step_dirty_mask = 0u;
-        if (ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != 999) {
-            *ws_[r].h_exact_prefix = 999;
+        if (ws_[r].dev_moe_ready && ws_[r].d_exact_prefix && ws_[r].h_exact_prefix && ws_[r].last_exact_prefix != ep_val_d) {
+            *ws_[r].h_exact_prefix = ep_val_d;
             HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].d_exact_prefix, ws_[r].h_exact_prefix, sizeof(int32_t), cudaMemcpyHostToDevice, s));
-            ws_[r].last_exact_prefix = 999;
+            ws_[r].last_exact_prefix = ep_val_d;
         }
         HF_CUDA_CHECK(cudaMemcpyAsync(gb.d_ragged_meta, h_ragged_meta_pin_[r], sizeof(Dsv41RaggedMeta), cudaMemcpyHostToDevice, s));
         if (is_tree_step) {
@@ -5553,7 +5629,12 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                         }
                     });
                     sidecar_baked_d = bake_sc_d;
+                    const auto tc0 = rprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     launch_dsv41_moe_dev_drain_cold(ws_[r], lw, gb.x_f16, H, inter_r, cfg.swiglu_limit, gb.y_f32, s);
+                    if (rprof) {
+                        HF_CUDA_CHECK(cudaStreamSynchronize(s));
+                        rp_rank_cold_ms[r] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+                    }
                 }
             } else {
                 launch_dsv41_hc_mix_split(gb.h, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
@@ -5577,15 +5658,24 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             }
             HF_CUDA_CHECK(cudaMemcpyAsync(gb.pre, gb.f_pre, static_cast<size_t>(M_pad) * hc * sizeof(float), cudaMemcpyDeviceToDevice, s));
         }
+        if (rprof) {
+            HF_CUDA_CHECK(cudaStreamSynchronize(s));
+            rp_rank_ms[r] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rp_t0).count();
+        }
     });
 
+    const auto rp_t_head = rprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // 7. Mixed-temperature GPU top-K / argmax sampling across all M_tot rows (0 full-logit D2H unless masked!)
     std::vector<int32_t> sampled;
     compute_head_sample_ragged_tp4(
         M_tot, B, slot_off, slot_len, slot_temp, slot_top_p, slot_top_k, slot_min_p, slot_rng, slot_drafts, sampled,
         slot_sup_tok, slot_sup_bias, slot_grammar_mask, slot_forced_cnt);
 
-    // 8. Per-slot lossless verification + determine keep_n[b] = 1 + accepted[b]
+    // 8. Per-slot lossless verification + Ghost-Cold dirty certification + determine keep_n[b] = 1 + accepted[b]
+    uint32_t step_dm = 0u;
+    if (ep_val_d < M_tot) {
+        for (int r = 0; r < 4; ++r) step_dm |= ws_[r].step_dirty_mask;
+    }
     int32_t keep_n[kDsv41RaggedMaxSlots] = {};
     bool any_rollback = false;
     int32_t tree_win_rows[8] = {};
@@ -5607,7 +5697,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                     break;
                 }
             }
-            if (next_node >= 0) {
+            // Lossless Ghost-Cold check: ONLY enter `next_node` if ALL 4 ranks computed it with 0 skipped cold experts.
+            if (next_node >= 0 && ((step_dm & (1u << next_node)) == 0u)) {
                 tree_win_rows[tree_keep++] = next_node;
                 cur = next_node;
                 ++acc;
@@ -5625,10 +5716,12 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         if (sl == active_slot_) kv_.pos = keep_pos;
         else batch_slots_[sl].pos = keep_pos;
     } else {
+        const int first_dirty_0 = (B == 1 && step_dm != 0u) ? std::max(1, std::min(slot_len[0], __builtin_ctz(step_dm))) : 999;
         for (int b = 0; b < B; ++b) {
             const int off = slot_off[b];
             const int len = slot_len[b];
             const int K_b = len - 1;
+            const int fd_b = (b == 0) ? first_dirty_0 : 999;
             int acc = 0;
             bool hit_boundary = false;
             for (int i = 0; i < K_b; ++i) {
@@ -5639,6 +5732,10 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                     break;
                 }
                 if (t_samp == slot_drafts[b][i]) {
+                    if (i + 1 >= fd_b) {
+                        hit_boundary = true;
+                        break;
+                    }
                     ++acc;
                 } else {
                     break;
@@ -5659,6 +5756,25 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             else batch_slots_[sl].pos = keep_pos;
         }
     }
+
+    auto log_rprof = [&]() {
+        if (!rprof) return;
+        const auto rp_t_end = std::chrono::steady_clock::now();
+        ++rprof_calls;
+        if ((rprof_calls <= 5) || (rprof_calls % 25) == 0) {
+            uint64_t vh1 = 0, lh1 = 0, cm1 = 0;
+            get_moe_stats(vh1, lh1, cm1);
+            const double tot_ms = std::chrono::duration<double, std::milli>(rp_t_end - rp_t0).count();
+            const double head_ms = std::chrono::duration<double, std::milli>(rp_t_end - rp_t_head).count();
+            std::fprintf(stderr,
+                "[RAGGED_PROF #%llu] B=%d M=%d ep=%d dm=0x%x tree=%d acc=%d tot=%.2fms (L0..39 r=[%.1f,%.1f,%.1f,%.1f]ms cold=[%.1f,%.1f,%.1f,%.1f]ms head+commit+seed=%.2fms) d_cm=%llu\n",
+                static_cast<unsigned long long>(rprof_calls), B, M_tot, ep_val_d, step_dm, is_tree_step ? 1 : 0, outputs[0].accepted,
+                tot_ms, rp_rank_ms[0], rp_rank_ms[1], rp_rank_ms[2], rp_rank_ms[3],
+                rp_rank_cold_ms[0], rp_rank_cold_ms[1], rp_rank_cold_ms[2], rp_rank_cold_ms[3],
+                head_ms, static_cast<unsigned long long>(cm1 - rp_cm0));
+            std::fflush(stderr);
+        }
+    };
 
     // 9. Exact Winning-Chain Commit (tree mode) OR Per-slot rollback (linear mode)
     if (is_tree_step) {
@@ -5747,6 +5863,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         if (cap_taps) {
             dspark_seed_slot_tp4(sl, pb, tree_keep, 0);
         }
+        log_rprof();
         return;
     }
 
@@ -5806,6 +5923,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     if (cap_taps) {
         dspark_seed_ragged_tp4(keep_n, M_tot, B, slots_arr, pos0_arr);
     }
+    log_rprof();
 }
 
 

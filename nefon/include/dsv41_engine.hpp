@@ -333,6 +333,12 @@ public:
     uint64_t get_pg_hits() const { return ws_.empty() ? 0 : ws_[0].stat_pg_hits; }
     uint64_t get_ghost_skipped() const { return ws_.empty() ? 0 : ws_[0].stat_ghost_skipped; }
     void set_dspark_conf_threshold(float v) { opts_.dspark_conf_threshold = v; }
+    void set_dspark_cum_threshold(float v) { dspark_cum_th_ = v; }
+    float dspark_cum_threshold() const { return dspark_cum_th_; }
+    void set_moe_tail_skip(float frac, int min_keep);
+    float moe_tail_skip_frac() const { return (!ws_.empty() && ws_[0].h_tail_skip) ? ws_[0].h_tail_skip->frac : 0.0f; }
+    int moe_tail_min_keep() const { return (!ws_.empty() && ws_[0].h_tail_skip) ? ws_[0].h_tail_skip->min_keep : 4; }
+    bool tp4_ar_bf16() const { return tp4_comm_.ar_bf16(); }
     void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }
     void set_tp4_ar_int16(bool v) { if (tp4_comm_.ar_int16() != v) { tp4_comm_.set_ar_int16(v); invalidate_tp4_graphs(); } }
     void clear_prefix_cache();
@@ -477,6 +483,7 @@ private:
     bool record_pf_hist_ = false;
     bool pf_hist_valid_ = false;
     bool has_vis_toks_ = false;
+    float dspark_cum_th_ = -1.0f; // <0 => use default/env NEFON_DSV41_DSPARK_CUM
 
     __nv_bfloat16* d_embed_noise_last_ = nullptr;
     __nv_bfloat16* d_embed_row_last_ = nullptr;

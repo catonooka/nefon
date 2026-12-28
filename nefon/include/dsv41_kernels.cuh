@@ -278,6 +278,12 @@ struct Dsv41DeviceWorkspace {
     float*           h_pg_w = nullptr;            // pinned [64]
     int32_t*         d_exact_prefix = nullptr;    // [1] constant addr for CUDA-Graph-safe ghost-cold gating
     int32_t*         h_exact_prefix = nullptr;    // pinned [1]
+    struct TailSkipCfg {
+        float   frac = 0.0f;      // 0 = disabled (exact); >0 skips cold-only tail experts w < frac*sum_w
+        int32_t min_keep = 4;     // always keep at least top-min_keep experts per token
+    };
+    TailSkipCfg*     d_tail_skip = nullptr;       // [1] constant addr for CUDA-Graph-safe cold-tail skip
+    TailSkipCfg*     h_tail_skip = nullptr;       // pinned [1]
     uint32_t*        d_pf_hist = nullptr;         // [kMaxLayers * kMaxExperts] recency-weighted prefill oracle (rank 0)
     uint32_t*        h_pf_hist = nullptr;         // pinned [kMaxLayers * kMaxExperts]
     cudaEvent_t      ev_resolve = nullptr;

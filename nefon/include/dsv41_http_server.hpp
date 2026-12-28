@@ -122,6 +122,8 @@ private:
     int exclusive_waiters_ = 0;
     std::atomic<bool> yield_flag_{false};
     std::atomic<int> active_batch_{0};
+    std::atomic<bool> dspark_tree_enabled_{false};
+    std::atomic<int> tree_max_nodes_{8};
     void start_batch_loop();
     void stop_batch_loop();
     void batch_loop();

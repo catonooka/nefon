@@ -616,6 +616,17 @@ void Dsv41DeviceWorkspace::init_dev_moe() {
     *h_exact_prefix = 999;
     last_exact_prefix = 999;
     HF_CUDA_CHECK(cudaMemcpy(d_exact_prefix, h_exact_prefix, sizeof(int32_t), cudaMemcpyHostToDevice));
+    HF_CUDA_CHECK(cudaMalloc(&d_tail_skip, sizeof(TailSkipCfg)));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_tail_skip, sizeof(TailSkipCfg), cudaHostAllocPortable));
+    h_tail_skip->frac = 0.0f;
+    h_tail_skip->min_keep = 4;
+    if (const char* ts = std::getenv("NEFON_DSV41_MOE_TAIL_SKIP"); ts && ts[0] != '\0') {
+        h_tail_skip->frac = std::clamp(static_cast<float>(std::atof(ts)), 0.0f, 0.40f);
+    }
+    if (const char* mk = std::getenv("NEFON_DSV41_MOE_MIN_KEEP"); mk && mk[0] >= '1' && mk[0] <= '8') {
+        h_tail_skip->min_keep = std::clamp(std::atoi(mk), 1, 8);
+    }
+    HF_CUDA_CHECK(cudaMemcpy(d_tail_skip, h_tail_skip, sizeof(TailSkipCfg), cudaMemcpyHostToDevice));
     HF_CUDA_CHECK(cudaMalloc(&d_pf_hist, kTot * sizeof(uint32_t)));
     HF_CUDA_CHECK(cudaHostAlloc(&h_pf_hist, kTot * sizeof(uint32_t), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaMemset(d_pf_hist, 0, kTot * sizeof(uint32_t)));
@@ -660,6 +671,8 @@ void Dsv41DeviceWorkspace::release() {
         if (ev_resolve)        { cudaEventDestroy(ev_resolve);  ev_resolve = nullptr; }
         if (h_pf_hist)         { cudaFreeHost(h_pf_hist);       h_pf_hist = nullptr; }
         if (d_pf_hist)         { cudaFree(d_pf_hist);           d_pf_hist = nullptr; }
+        if (h_tail_skip)       { cudaFreeHost(h_tail_skip);     h_tail_skip = nullptr; }
+        if (d_tail_skip)       { cudaFree(d_tail_skip);         d_tail_skip = nullptr; }
         if (h_exact_prefix)    { cudaFreeHost(h_exact_prefix);  h_exact_prefix = nullptr; }
         if (d_exact_prefix)    { cudaFree(d_exact_prefix);      d_exact_prefix = nullptr; }
         if (h_pg_w)            { cudaFreeHost(h_pg_w);          h_pg_w = nullptr; }
@@ -4350,6 +4363,7 @@ __global__ void k_dsv41_resolve_moe_dev(
     Dsv41DevMoePlan* __restrict__ plan,
     Dsv41DevMoeMiss* __restrict__ miss,
     const int32_t* __restrict__ d_exact_prefix,
+    const Dsv41DeviceWorkspace::TailSkipCfg* __restrict__ d_tail_skip,
     bool fill_flat
 ) {
     __shared__ int16_t s_e2u[Dsv41GpuExpertLru::kMaxExperts];
@@ -4371,9 +4385,56 @@ __global__ void k_dsv41_resolve_moe_dev(
     __syncthreads();
 
     if (tid == 0) {
+        const float tail_frac = (d_tail_skip != nullptr && is_static != nullptr && top_k <= 16) ? d_tail_skip->frac : 0.0f;
+        const int tail_min_keep = (d_tail_skip != nullptr) ? d_tail_skip->min_keep : 8;
+        uint16_t keep_mask_row[32];
+        float    renorm_row[32];
+        const bool do_tail_skip = (tail_frac > 0.0f && T <= 32 && top_k <= 16 && tail_min_keep < top_k);
+        if (do_tail_skip) {
+            for (int t = 0; t < T; ++t) {
+                int32_t ea[16];
+                float   wa[16];
+                int     ord[16];
+                float sum_orig = 0.0f;
+                for (int k = 0; k < top_k; ++k) {
+                    ea[k] = topk_idx[t * top_k + k];
+                    wa[k] = topk_w[t * top_k + k];
+                    ord[k] = k;
+                    if (ea[k] >= 0 && ea[k] < E) sum_orig += wa[k];
+                }
+                for (int i = 1; i < top_k; ++i) {
+                    int key = ord[i];
+                    int j = i - 1;
+                    while (j >= 0 && (wa[ord[j]] < wa[key] || (wa[ord[j]] == wa[key] && ea[ord[j]] > ea[key]))) {
+                        ord[j + 1] = ord[j];
+                        --j;
+                    }
+                    ord[j + 1] = key;
+                }
+                const float w_thresh = tail_frac * sum_orig;
+                uint16_t km = 0u;
+                float sum_kept = 0.0f;
+                for (int rk = 0; rk < top_k; ++rk) {
+                    const int k = ord[rk];
+                    const int e = ea[k];
+                    if (e < 0 || e >= E) continue;
+                    // TP4-consistent decision across all 4 GPUs: keep if top-min_keep, globally static in all 4 GPUs (bit 1), or w >= w_thresh.
+                    const bool g_hot = ((is_static[e] & 2u) != 0u);
+                    if (rk < tail_min_keep || g_hot || wa[k] >= w_thresh) {
+                        km |= static_cast<uint16_t>(1u << k);
+                        sum_kept += wa[k];
+                    }
+                }
+                keep_mask_row[t] = km;
+                renorm_row[t] = (sum_kept > 1e-8f) ? (sum_orig / sum_kept) : 1.0f;
+            }
+        }
+
         int n_uniq = 0;
         for (int t = 0; t < T; ++t) {
+            const uint16_t km = do_tail_skip ? keep_mask_row[t] : 0xFFFFu;
             for (int k = 0; k < top_k; ++k) {
+                if ((km & (1u << k)) == 0u) continue;
                 const int e = topk_idx[t * top_k + k];
                 if (e < 0 || e >= E) continue;
                 int u = s_e2u[e];
@@ -4394,13 +4455,16 @@ __global__ void k_dsv41_resolve_moe_dev(
         }
         s_u_off[n_uniq] = tot_off;
         for (int t = 0; t < T; ++t) {
+            const uint16_t km = do_tail_skip ? keep_mask_row[t] : 0xFFFFu;
+            const float rn = do_tail_skip ? renorm_row[t] : 1.0f;
             for (int k = 0; k < top_k; ++k) {
+                if ((km & (1u << k)) == 0u) continue;
                 const int e = topk_idx[t * top_k + k];
                 if (e < 0 || e >= E) continue;
                 const int u = s_e2u[e];
                 const int p = s_u_cur[u]++;
                 s_rows[p] = t;
-                s_wts[p] = topk_w[t * top_k + k];
+                s_wts[p] = topk_w[t * top_k + k] * rn;
             }
         }
 
@@ -4424,7 +4488,7 @@ __global__ void k_dsv41_resolve_moe_dev(
                     for (int j = 0; j < mc; ++j) if (s_rows[uoff + j] < exact_m) ++cert_mc;
                     if (cert_mc > 0u) expert_hits[e] += cert_mc;
                 }
-                if (!is_static || is_static[e]) {
+                if (!is_static || (is_static[e] & 1u)) {
                     ++vh;
                 } else {
                     if (miss != nullptr && lh < Dsv41DevMoeMiss::kMaxRoutes) miss->lru_hit_exp[lh] = e;
@@ -4764,7 +4828,8 @@ void launch_dsv41_moe_dev_resolve(
     k_dsv41_resolve_moe_dev<<<1, 128, 0, stream>>>(
         d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
         ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
-        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix,
+        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss,
+        is_mtp ? nullptr : ws.d_exact_prefix, is_mtp ? nullptr : ws.d_tail_skip,
         (T >= 2) && (T > 8 || !(std::getenv("NEFON_DSV41_FLAT_MOE") && std::getenv("NEFON_DSV41_FLAT_MOE")[0] == '0')));
 }
 
@@ -5003,7 +5068,8 @@ void launch_dsv41_moe_forward_dev(
     k_dsv41_resolve_moe_dev<<<1, 128, 0, stream>>>(
         d_topk_idx, d_topk_w, d_ptrs, d_stat, d_hits, d_x_f16,
         ws.moe_x_exp, ws.moe_gate, ws.moe_up, ws.moe_inter_h, ws.moe_y_exp,
-        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss, is_mtp ? nullptr : ws.d_exact_prefix,
+        lay, T, top_k, E, H, inter, ws.d_moe_plan, is_mtp ? nullptr : ws.d_moe_miss,
+        is_mtp ? nullptr : ws.d_exact_prefix, is_mtp ? nullptr : ws.d_tail_skip,
         (T >= 2) && (T > 8 || !(std::getenv("NEFON_DSV41_FLAT_MOE") && std::getenv("NEFON_DSV41_FLAT_MOE")[0] == '0')));
 
     if (!is_mtp) {
