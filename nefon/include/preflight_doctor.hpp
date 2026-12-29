@@ -196,8 +196,9 @@ inline void print_preflight_report(const PreflightReport& r, std::FILE* out = st
                      r.device_id, r.gpu_name.empty() ? "unknown" : r.gpu_name.c_str(),
                      r.vram_free_gib, r.vram_total_gib);
         if (r.gpu_count > 1) {
-            std::fprintf(out, "GPUs Total:    %d devices (%.2f GiB free / %.2f GiB total, TP4-ready)\n",
-                         r.gpu_count, r.total_vram_free_gib, r.total_vram_total_gib);
+            std::fprintf(out, "GPUs Total:    %d devices (%.2f GiB free / %.2f GiB total%s)\n",
+                         r.gpu_count, r.total_vram_free_gib, r.total_vram_total_gib,
+                         r.gpu_count >= 4 ? ", TP4-ready" : "");
             for (const auto& gi : r.gpus) {
                 if (gi.id == r.device_id) continue;
                 std::fprintf(out, "  GPU[%d]:      %s (%.2f GiB free / %.2f GiB total)\n",

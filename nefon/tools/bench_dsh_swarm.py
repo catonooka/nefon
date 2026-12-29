@@ -302,7 +302,7 @@ def run_s3_dsml_tool_storm(url, api_key, model, tag):
     msgs = [
         {"role": "developer", "content": f"You are DeepSeek Harness coding agent [{tag}]. Always invoke tools when asked to inspect or edit files. Do not explain unnecessarily."},
         {"role": "user", "content": (
-            "In workspace `/home/aisever/nefon/nefon/csrc/dsv41`, inspect `dsv41_http_server.cpp` with `str_replace_editor` (command=view) "
+            "In workspace `nefon/csrc/dsv41`, inspect `dsv41_http_server.cpp` with `str_replace_editor` (command=view) "
             "AND simultaneously search for `decode_batch_tp4` with `fs_search` AND run `git status -s` with `bash`. Issue all 3 tool calls in parallel."
         )},
     ]
@@ -322,8 +322,8 @@ def run_s3_dsml_tool_storm(url, api_key, model, tag):
     )
     msgs2 = [
         {"role": "developer", "content": f"You are DeepSeek Harness coding agent [{tag}]. Call `str_replace_editor` directly to apply the requested edit."},
-        {"role": "user", "content": f"Here is `/home/aisever/nefon/nefon/csrc/dsv41/dsv41_http_server.cpp`:\n```cpp\n{code_snip}```\n"
-                                    "Call `str_replace_editor` (command=`str_replace`, path=`/home/aisever/nefon/nefon/csrc/dsv41/dsv41_http_server.cpp`) "
+        {"role": "user", "content": f"Here is `nefon/csrc/dsv41/dsv41_http_server.cpp`:\n```cpp\n{code_snip}```\n"
+                                    "Call `str_replace_editor` (command=`str_replace`, path=`nefon/csrc/dsv41/dsv41_http_server.cpp`) "
                                     "to add `int parked_cnt = 0;` right after `int active_cnt = 0;`, keeping exact surrounding lines."},
     ]
     r2 = ask_stream(url, api_key, model, msgs2, 384, thinking=False, tools=DSH_TOOLS)
