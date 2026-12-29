@@ -3415,29 +3415,78 @@ void ggml_gemm_q8_0_dp4a_splitk_kernel(
     }
 }
 
+template <int M_STATIC>
+__global__ __launch_bounds__(64)
+void ggml_gemm_q8_0_dp4a_r4_kernel(
+    const uint8_t* __restrict__ W, const Q8Block32* __restrict__ Xq, float* __restrict__ Y,
+    int N, int K, size_t rbytes)
+{
+    const int hw   = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int row  = blockIdx.x * 4 + hw;
+    if (row >= N) return;
+
+    const uint8_t* w_row = W + size_t(row) * rbytes;
+    const int ng = K >> 5;
+    float acc[M_STATIC];
+    #pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) acc[m] = 0.0f;
+    for (int g = lane; g < ng; g += 16) {
+        q8_0_dp4a_block_dot<M_STATIC>(w_row + size_t(g) * 34, Xq, ng, g, acc);
+    }
+    #pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) {
+        float a = acc[m];
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 8);
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 4);
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 2);
+        a += __shfl_down_sync(0xFFFFFFFFu, a, 1);
+        if (lane == 0) Y[size_t(m) * size_t(N) + size_t(row)] = a;
+    }
+}
+
+static inline void launch_ggml_quantize_q8_32_impl(
+    const float* x_f32, void* x_q8_buf, int M, int K, cudaStream_t stream)
+{
+    if (M <= 0 || K <= 0 || (K & 31) != 0) return;
+    const int total_blks = M * (K >> 5);
+    const int q_blocks = (total_blks + 7) / 8;
+    quantize_f32_to_q8_block32_kernel<<<q_blocks, 256, 0, stream>>>(
+        x_f32, reinterpret_cast<Q8Block32*>(x_q8_buf), M, K);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+static inline void launch_ggml_q8_0_dp4a_prequant_impl(
+    const void* W_dev, const void* x_q8_buf, float* y_f32,
+    int M, int N, int K, cudaStream_t stream)
+{
+    const auto* Xq = reinterpret_cast<const Q8Block32*>(x_q8_buf);
+    const size_t rb = row_bytes(uint32_t(GgmlType::Q8_0), K);
+    const auto* wb = static_cast<const uint8_t*>(W_dev);
+    const bool splitk = (N <= 512 && K >= 1024);
+    const bool use_r4 = (!splitk && N <= 4096);
+    if (M == 2) {
+        if (splitk)      ggml_gemm_q8_0_dp4a_splitk_kernel<2><<<N, 128, 0, stream>>>(wb, Xq, y_f32, N, K, rb);
+        else if (use_r4) ggml_gemm_q8_0_dp4a_r4_kernel<2><<<(N + 3) / 4, 64, 0, stream>>>(wb, Xq, y_f32, N, K, rb);
+        else             ggml_gemm_q8_0_dp4a_kernel<2><<<(N + 7) / 8, 128, 0, stream>>>(wb, Xq, y_f32, N, K, rb);
+    } else if (M == 3) {
+        if (splitk)      ggml_gemm_q8_0_dp4a_splitk_kernel<3><<<N, 128, 0, stream>>>(wb, Xq, y_f32, N, K, rb);
+        else if (use_r4) ggml_gemm_q8_0_dp4a_r4_kernel<3><<<(N + 3) / 4, 64, 0, stream>>>(wb, Xq, y_f32, N, K, rb);
+        else             ggml_gemm_q8_0_dp4a_kernel<3><<<(N + 7) / 8, 128, 0, stream>>>(wb, Xq, y_f32, N, K, rb);
+    } else {
+        if (splitk)      ggml_gemm_q8_0_dp4a_splitk_kernel<4><<<N, 128, 0, stream>>>(wb, Xq, y_f32, N, K, rb);
+        else if (use_r4) ggml_gemm_q8_0_dp4a_r4_kernel<4><<<(N + 3) / 4, 64, 0, stream>>>(wb, Xq, y_f32, N, K, rb);
+        else             ggml_gemm_q8_0_dp4a_kernel<4><<<(N + 7) / 8, 128, 0, stream>>>(wb, Xq, y_f32, N, K, rb);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 static inline void launch_q8_0_dp4a_small_m(
     const void* W, const float* X, float* Y,
     int M, int N, int K, __nv_bfloat16* x_scratch, cudaStream_t stream)
 {
-    const int ng = K >> 5;
-    const int total_blks = M * ng;
-    auto* Xq = reinterpret_cast<Q8Block32*>(x_scratch);
-    const int q_blocks = (total_blks + 7) / 8; // 8 warps (256 threads) per CTA
-    quantize_f32_to_q8_block32_kernel<<<q_blocks, 256, 0, stream>>>(X, Xq, M, K);
-    const size_t rb = row_bytes(uint32_t(GgmlType::Q8_0), K);
-    const auto* wb = static_cast<const uint8_t*>(W);
-    const bool splitk = (N <= 512 && K >= 1024);
-    if (M == 2) {
-        if (splitk) ggml_gemm_q8_0_dp4a_splitk_kernel<2><<<N, 128, 0, stream>>>(wb, Xq, Y, N, K, rb);
-        else        ggml_gemm_q8_0_dp4a_kernel<2><<<(N + 7) / 8, 128, 0, stream>>>(wb, Xq, Y, N, K, rb);
-    } else if (M == 3) {
-        if (splitk) ggml_gemm_q8_0_dp4a_splitk_kernel<3><<<N, 128, 0, stream>>>(wb, Xq, Y, N, K, rb);
-        else        ggml_gemm_q8_0_dp4a_kernel<3><<<(N + 7) / 8, 128, 0, stream>>>(wb, Xq, Y, N, K, rb);
-    } else {
-        if (splitk) ggml_gemm_q8_0_dp4a_splitk_kernel<4><<<N, 128, 0, stream>>>(wb, Xq, Y, N, K, rb);
-        else        ggml_gemm_q8_0_dp4a_kernel<4><<<(N + 7) / 8, 128, 0, stream>>>(wb, Xq, Y, N, K, rb);
-    }
-    HF_CUDA_CHECK(cudaPeekAtLastError());
+    launch_ggml_quantize_q8_32_impl(X, x_scratch, M, K, stream);
+    launch_ggml_q8_0_dp4a_prequant_impl(W, x_scratch, Y, M, N, K, stream);
 }
 
 template <uint32_t TYPE>
@@ -3504,6 +3553,19 @@ void launch_gemm_small_m_bf16_in_impl(const void* W, const __nv_bfloat16* X, flo
 // ============================================================================
 // Public CPU & GPU Entry Points
 // ============================================================================
+
+void launch_ggml_quantize_q8_32(
+    const float* x_f32, void* x_q8_buf, int M, int K, cudaStream_t stream)
+{
+    launch_ggml_quantize_q8_32_impl(x_f32, x_q8_buf, M, K, stream);
+}
+
+void launch_ggml_q8_0_dp4a_prequant(
+    const void* W_dev, const void* x_q8_buf, float* y_f32,
+    int M, int N, int K, cudaStream_t stream)
+{
+    launch_ggml_q8_0_dp4a_prequant_impl(W_dev, x_q8_buf, y_f32, M, N, K, stream);
+}
 
 void dequant_row_cpu(uint32_t type, const void* src, float* dst, int K) {
     DISPATCH_GGML_TYPE(type, dequant_row_cpu_impl, src, dst, K);
@@ -4136,51 +4198,57 @@ void launch_ggml_moe_expert_multi_m_relu2(
         return;
     }
 
-    // BF16 cuBLAS path. Scratch layout:
-    //   x_bf16 [num_toks, D] (reused for the down output)
-    //   up_bf16 [num_toks, FF]
-    //   w_buf [D * FF] (reused for up and down weights)
-    __nv_bfloat16* x_bf16 = d_bf16_scratch;
-    __nv_bfloat16* up_bf16 = x_bf16 + size_t(num_toks) * size_t(D);
-    __nv_bfloat16* w_buf = up_bf16 + size_t(num_toks) * size_t(FF);
-
+    // BF16 cuBLAS path. Sub-tile in slices of <= 1024 tokens so scratch stays
+    // bounded (<= 8.2M bf16 elems for D=768, FF=4096) even when M=4096 prefill
+    // routes >1024 tokens to a single hot expert.
     cublasStatus_t st = cublasSetStream(cublas, stream);
     if (st != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("launch_ggml_moe_expert_multi_m_relu2: cublasSetStream failed");
     }
 
-    const size_t x_n = size_t(num_toks) * size_t(D);
-    gather_rows_f32_to_bf16_kernel<<<int((x_n + 255) / 256), 256, 0, stream>>>(
-        d_x_all, d_tok_indices, x_bf16, num_toks, D);
-    HF_CUDA_CHECK(cudaPeekAtLastError());
-
+    constexpr int kExpertTokTile = 1024;
     const float alpha = 1.0f, beta = 0.0f;
-    launch_ggml_dequant_bf16(up_type, d_up, w_buf, FF, D, stream);
-    st = cublasGemmEx(
-        cublas, CUBLAS_OP_T, CUBLAS_OP_N, FF, num_toks, D, &alpha,
-        w_buf, CUDA_R_16BF, D, x_bf16, CUDA_R_16BF, D, &beta,
-        up_bf16, CUDA_R_16BF, FF, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("launch_ggml_moe_expert_multi_m_relu2: up GEMM failed");
+    for (int t0 = 0; t0 < num_toks; t0 += kExpertTokTile) {
+        const int sub = (num_toks - t0 < kExpertTokTile) ? (num_toks - t0) : kExpertTokTile;
+        const int32_t* sub_idx = d_tok_indices + t0;
+        const float* sub_wt = d_tok_weights + t0;
+
+        __nv_bfloat16* x_bf16 = d_bf16_scratch;
+        __nv_bfloat16* up_bf16 = x_bf16 + size_t(sub) * size_t(D);
+        __nv_bfloat16* w_buf = up_bf16 + size_t(sub) * size_t(FF);
+
+        const size_t x_n = size_t(sub) * size_t(D);
+        gather_rows_f32_to_bf16_kernel<<<int((x_n + 255) / 256), 256, 0, stream>>>(
+            d_x_all, sub_idx, x_bf16, sub, D);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        launch_ggml_dequant_bf16(up_type, d_up, w_buf, FF, D, stream);
+        st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N, FF, sub, D, &alpha,
+            w_buf, CUDA_R_16BF, D, x_bf16, CUDA_R_16BF, D, &beta,
+            up_bf16, CUDA_R_16BF, FF, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("launch_ggml_moe_expert_multi_m_relu2: up GEMM failed");
+        }
+
+        const size_t f_n = size_t(sub) * size_t(FF);
+        relu_clamp16_sqr_bf16_kernel<<<int((f_n + 255) / 256), 256, 0, stream>>>(
+            up_bf16, f_n);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
+
+        launch_ggml_dequant_bf16(down_type, d_down, w_buf, D, FF, stream);
+        st = cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, sub, FF, &alpha,
+            w_buf, CUDA_R_16BF, FF, up_bf16, CUDA_R_16BF, FF, &beta,
+            x_bf16, CUDA_R_16BF, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("launch_ggml_moe_expert_multi_m_relu2: down GEMM failed");
+        }
+
+        scatter_weighted_add_bf16_to_f32_kernel<<<int((x_n + 255) / 256), 256, 0, stream>>>(
+            x_bf16, sub_idx, sub_wt, d_out_all, sub, D);
+        HF_CUDA_CHECK(cudaPeekAtLastError());
     }
-
-    const size_t f_n = size_t(num_toks) * size_t(FF);
-    relu_clamp16_sqr_bf16_kernel<<<int((f_n + 255) / 256), 256, 0, stream>>>(
-        up_bf16, f_n);
-    HF_CUDA_CHECK(cudaPeekAtLastError());
-
-    launch_ggml_dequant_bf16(down_type, d_down, w_buf, D, FF, stream);
-    st = cublasGemmEx(
-        cublas, CUBLAS_OP_T, CUBLAS_OP_N, D, num_toks, FF, &alpha,
-        w_buf, CUDA_R_16BF, FF, up_bf16, CUDA_R_16BF, FF, &beta,
-        x_bf16, CUDA_R_16BF, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        throw std::runtime_error("launch_ggml_moe_expert_multi_m_relu2: down GEMM failed");
-    }
-
-    scatter_weighted_add_bf16_to_f32_kernel<<<int((x_n + 255) / 256), 256, 0, stream>>>(
-        x_bf16, d_tok_indices, d_tok_weights, d_out_all, num_toks, D);
-    HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 
 void launch_ggml_moe_batched_gate_up_silu(

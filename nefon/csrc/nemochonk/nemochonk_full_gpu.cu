@@ -14,8 +14,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -30,6 +32,41 @@ namespace {
 
 constexpr size_t kAlign = 256;
 constexpr int kMaxVerifySteps = 8;
+
+__global__ void nemochonk_argmax_rows_kernel(
+    const float* __restrict__ logits, int32_t* __restrict__ out_ids, int M, int V)
+{
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const float* row = logits + static_cast<size_t>(m) * static_cast<size_t>(V);
+    const int tid = threadIdx.x;
+    float best_v = -3.402823466e+38f;
+    int32_t best_i = 0;
+    for (int i = tid; i < V; i += blockDim.x) {
+        const float v = row[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    __shared__ float s_val[256];
+    __shared__ int32_t s_idx[256];
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float ov = s_val[tid + stride];
+            const int32_t oi = s_idx[tid + stride];
+            if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) out_ids[m] = s_idx[0];
+}
 
 inline void check_cuda(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
@@ -194,8 +231,10 @@ struct NemoChonkFullGpuRunner::Impl {
     int64_t cur_seq_len = 0;
     int64_t verify_pre_seq = 0;
 
-    // Activation & GEMM scratch (sized for M_max = max(prefill_batch, kMaxVerifySteps))
-    int max_chunk = 64;
+    // Activation & GEMM scratch: MoE sweeps up to max_chunk (4096) tokens per PCIe pass,
+    // while dense/GDP3/MQA/shared-expert buffers tile at dense_tile (<= 512) to preserve VRAM.
+    int max_chunk = 4096;
+    int dense_tile = 512;
     int32_t* d_tok_ids = nullptr;
     float* d_emb = nullptr;
     float* d_streams = nullptr;
@@ -229,6 +268,7 @@ struct NemoChonkFullGpuRunner::Impl {
     float* d_hidden_normed = nullptr; // [max(kMaxVerifySteps, 1), H]
     float* d_logits = nullptr;        // [V]
     float* d_verify_logits = nullptr; // [kMaxVerifySteps, V]
+    int32_t* d_verify_argmax = nullptr; // [kMaxVerifySteps]
     __nv_bfloat16* d_x_bf16 = nullptr;
     __nv_bfloat16* d_w_bf16 = nullptr;
     size_t w_bf16_elems = 0;
@@ -244,6 +284,13 @@ struct NemoChonkFullGpuRunner::Impl {
     uint64_t graph_captures_count = 0;
     uint64_t graph_replays_count = 0;
     bool warmed_m1 = false;
+    int last_verify_m = 0;
+    bool profile_enabled = false;
+    uint64_t prof_verify_calls = 0;
+    double prof_verify_ms_acc = 0.0;
+    double prof_commit_ms_acc = 0.0;
+    uint64_t prof_last_hits = 0;
+    uint64_t prof_last_misses = 0;
 
     size_t total_vram = 0;
     bool loaded = false;
@@ -319,6 +366,16 @@ struct NemoChonkFullGpuRunner::Impl {
         }
     }
 
+    void run_linear_prequant(const DevQuantMatrix& w, const float* d_in, float* d_out,
+                             int M, bool q8_ready) {
+        if (q8_ready && w.type == uint32_t(GgmlType::Q8_0) &&
+            M >= 2 && M <= 4 && (w.K & 31) == 0) {
+            ggml_q::launch_ggml_q8_0_dp4a_prequant(w.ptr, d_x_bf16, d_out, M, w.N, w.K, stream);
+            return;
+        }
+        run_linear(w, d_in, d_out, M);
+    }
+
     bool init(const GgufLoader& loader, const NemoChonkConfig& c, const NemoChonkEngineOptions& opts) {
         release();
         cfg = c;
@@ -359,10 +416,12 @@ struct NemoChonkFullGpuRunner::Impl {
         const int K_conv = cfg.ssm_conv_kernel;
         const int inner = cfg.ssm_inner_size;
 
-        constexpr int kMaxPrefillChunk = 1024;
+        constexpr int kMaxPrefillChunk = 8192;
+        constexpr int kDenseTileCap = 512;
         max_chunk = std::clamp(opts.prefill_batch > 0 ? opts.prefill_batch : kMaxPrefillChunk,
                                kMaxVerifySteps, kMaxPrefillChunk);
-        const int idx_scores_rows = std::min(max_chunk, 64);
+        dense_tile = std::min(max_chunk, kDenseTileCap);
+        const int idx_scores_rows = std::min(dense_tile, 64);
         const int req_ctx = opts.max_seq_len > 0 ? opts.max_seq_len : std::min(cfg.context_length, 65536);
         max_seq = std::clamp(req_ctx, 2048, 262144);
 
@@ -462,30 +521,32 @@ struct NemoChonkFullGpuRunner::Impl {
         const size_t scratch_bytes =
             align256(max_chunk * sizeof(int32_t)) +
             align256(sizeof(int32_t)) + // d_past_len
-            align256(static_cast<size_t>(max_chunk) * H * sizeof(float)) * 6 + // emb, cur, shortcut, attn_out, ffn_out, sh_out
-            align256(static_cast<size_t>(max_chunk) * S * H * sizeof(float)) + // streams
-            align256(static_cast<size_t>(max_chunk) * std::max(C_q, nq * dk) * sizeof(float)) + // q
-            align256(static_cast<size_t>(max_chunk) * std::max(C_k, dk) * sizeof(float)) + // k
-            align256(static_cast<size_t>(max_chunk) * std::max(C_v, dv) * sizeof(float)) + // v
-            align256(static_cast<size_t>(max_chunk) * inner * sizeof(float)) * 2 + // gate, gdp_out
-            align256(static_cast<size_t>(max_chunk) * groups * sizeof(float)) * 2 + // alpha, g
-            align256(static_cast<size_t>(max_chunk) * groups * R * sizeof(float)) * 2 + // beta_raw, beta
-            align256(static_cast<size_t>(max_chunk) * C_all * sizeof(float)) + // mixed
-            align256(static_cast<size_t>(max_chunk) * std::max(inner, nq * dv) * sizeof(float)) + // attn_mixed
-            align256(static_cast<size_t>(max_chunk) * di * sizeof(float)) * 2 + // ik_raw, ik_norm
-            align256(static_cast<size_t>(max_chunk) * H * sizeof(float)) + // iq_norm
-            align256(static_cast<size_t>(max_chunk) * hi * di * sizeof(float)) + // iq
-            align256(static_cast<size_t>(max_chunk) * hi * sizeof(float)) + // iw
-            align256(static_cast<size_t>(max_chunk) * std::max(1, cfg.indexer_top_k) * sizeof(int32_t)) + // topk
+            align256(static_cast<size_t>(dense_tile) * H * sizeof(float)) * 6 + // emb, cur, shortcut, attn_out, ffn_out, sh_out
+            align256(static_cast<size_t>(max_chunk) * S * H * sizeof(float)) + // streams (full chunk)
+            align256(static_cast<size_t>(dense_tile) * std::max(C_q, nq * dk) * sizeof(float)) + // q
+            align256(static_cast<size_t>(dense_tile) * std::max(C_k, dk) * sizeof(float)) + // k
+            align256(static_cast<size_t>(dense_tile) * std::max(C_v, dv) * sizeof(float)) + // v
+            align256(static_cast<size_t>(dense_tile) * inner * sizeof(float)) * 2 + // gate, gdp_out
+            align256(static_cast<size_t>(dense_tile) * groups * sizeof(float)) * 2 + // alpha, g
+            align256(static_cast<size_t>(dense_tile) * groups * R * sizeof(float)) * 2 + // beta_raw, beta
+            align256(static_cast<size_t>(dense_tile) * C_all * sizeof(float)) + // mixed
+            align256(static_cast<size_t>(dense_tile) * std::max(inner, nq * dv) * sizeof(float)) + // attn_mixed
+            align256(static_cast<size_t>(dense_tile) * di * sizeof(float)) * 2 + // ik_raw, ik_norm
+            align256(static_cast<size_t>(dense_tile) * H * sizeof(float)) + // iq_norm
+            align256(static_cast<size_t>(dense_tile) * hi * di * sizeof(float)) + // iq
+            align256(static_cast<size_t>(dense_tile) * hi * sizeof(float)) + // iw
+            align256(static_cast<size_t>(dense_tile) * std::max(1, cfg.indexer_top_k) * sizeof(int32_t)) + // topk
             align256(static_cast<size_t>(idx_scores_rows) * max_seq * sizeof(float)) + // idx_scores (64-token sliced)
-            align256(static_cast<size_t>(max_chunk) * D_lat * sizeof(float)) * 3 + // latent, routed_out, routed_normed
-            align256(static_cast<size_t>(max_chunk) * max_up_dim * sizeof(float)) + // ff_up
-            align256(static_cast<size_t>(max_chunk) * H * sizeof(float)) + // hidden_normed
+            align256(static_cast<size_t>(max_chunk) * D_lat * sizeof(float)) * 2 + // latent, routed_out (full chunk)
+            align256(static_cast<size_t>(dense_tile) * D_lat * sizeof(float)) + // routed_normed
+            align256(static_cast<size_t>(dense_tile) * max_up_dim * sizeof(float)) + // ff_up
+            align256(static_cast<size_t>(max_chunk) * H * sizeof(float)) + // hidden_normed (full chunk for draft sync)
             align256(static_cast<size_t>(V) * sizeof(float)) + // logits
             align256(static_cast<size_t>(kMaxVerifySteps) * V * sizeof(float)) + // verify_logits
-            align256(static_cast<size_t>(max_chunk) * max_k_dim * sizeof(__nv_bfloat16)) +
+            align256(static_cast<size_t>(kMaxVerifySteps) * sizeof(int32_t)) + // verify_argmax
+            align256(static_cast<size_t>(dense_tile) * max_k_dim * sizeof(__nv_bfloat16)) +
             align256(w_bf16_elems * sizeof(__nv_bfloat16)) +
-            align256(static_cast<size_t>(max_chunk) * max_n_dim * sizeof(__nv_bfloat16)) +
+            align256(static_cast<size_t>(dense_tile) * max_n_dim * sizeof(__nv_bfloat16)) +
             align256(8ULL * (4096 + D_lat) * sizeof(float));
 
         const size_t dense_arena_bytes = hf::align_up(dense_bytes + gdp_total + mqa_total + scratch_bytes + (32ULL << 20), 1ULL << 20);
@@ -602,45 +663,49 @@ struct NemoChonkFullGpuRunner::Impl {
             }
         }
 
-        // 5. Allocate activation & GEMM scratch
+        // 5. Allocate activation & GEMM scratch (full max_chunk only for cross-layer/MoE buffers)
         d_tok_ids = dense_arena->alloc_typed<int32_t>(max_chunk, "tok_ids");
         d_past_len = dense_arena->alloc_typed<int32_t>(1, "past_len");
-        d_emb = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "emb");
+        d_emb = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * H, "emb");
         d_streams = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * S * H, "streams");
-        d_cur = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "cur");
-        d_shortcut = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "shortcut");
-        d_q = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * std::max(C_q, nq * dk), "q");
-        d_k = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * std::max(C_k, dk), "k");
-        d_v = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * std::max(C_v, dv), "v");
-        d_gate = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * inner, "gate");
-        d_alpha = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * groups, "alpha");
-        d_beta_raw = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * groups * R, "beta_raw");
-        d_mixed = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * C_all, "mixed");
-        d_g = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * groups, "g");
-        d_beta = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * groups * R, "beta");
-        d_gdp_out = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * inner, "gdp_out");
-        d_attn_mixed = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * std::max(inner, nq * dv), "attn_mixed");
-        d_attn_out = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "attn_out");
-        d_ik_raw = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * di, "ik_raw");
-        d_ik_norm = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * di, "ik_norm");
-        d_iq_norm = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "iq_norm");
-        d_iq = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * hi * di, "iq");
-        d_iw = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * hi, "iw");
-        d_topk_idx = dense_arena->alloc_typed<int32_t>(static_cast<size_t>(max_chunk) * std::max(1, cfg.indexer_top_k), "topk_idx");
+        d_cur = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * H, "cur");
+        d_shortcut = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * H, "shortcut");
+        d_q = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * std::max(C_q, nq * dk), "q");
+        d_k = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * std::max(C_k, dk), "k");
+        d_v = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * std::max(C_v, dv), "v");
+        d_gate = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * inner, "gate");
+        d_alpha = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * groups, "alpha");
+        d_beta_raw = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * groups * R, "beta_raw");
+        d_mixed = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * C_all, "mixed");
+        d_g = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * groups, "g");
+        d_beta = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * groups * R, "beta");
+        d_gdp_out = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * inner, "gdp_out");
+        d_attn_mixed = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * std::max(inner, nq * dv), "attn_mixed");
+        d_attn_out = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * H, "attn_out");
+        d_ik_raw = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * di, "ik_raw");
+        d_ik_norm = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * di, "ik_norm");
+        d_iq_norm = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * H, "iq_norm");
+        d_iq = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * hi * di, "iq");
+        d_iw = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * hi, "iw");
+        d_topk_idx = dense_arena->alloc_typed<int32_t>(static_cast<size_t>(dense_tile) * std::max(1, cfg.indexer_top_k), "topk_idx");
         d_idx_scores = dense_arena->alloc_typed<float>(static_cast<size_t>(idx_scores_rows) * max_seq, "idx_scores");
         d_latent = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * D_lat, "latent");
         d_routed_out = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * D_lat, "routed_out");
-        d_routed_normed = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * D_lat, "routed_normed");
-        d_ffn_out = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "ffn_out");
-        d_ff_up = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * max_up_dim, "ff_up");
-        d_sh_out = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "sh_out");
+        d_routed_normed = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * D_lat, "routed_normed");
+        d_ffn_out = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * H, "ffn_out");
+        d_ff_up = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * max_up_dim, "ff_up");
+        d_sh_out = dense_arena->alloc_typed<float>(static_cast<size_t>(dense_tile) * H, "sh_out");
         d_hidden_normed = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "hidden_normed");
         d_logits = dense_arena->alloc_typed<float>(static_cast<size_t>(V), "logits");
         d_verify_logits = dense_arena->alloc_typed<float>(static_cast<size_t>(kMaxVerifySteps) * V, "verify_logits");
-        d_x_bf16 = dense_arena->alloc_typed<__nv_bfloat16>(static_cast<size_t>(max_chunk) * max_k_dim, "x_bf16");
+        d_verify_argmax = dense_arena->alloc_typed<int32_t>(static_cast<size_t>(kMaxVerifySteps), "verify_argmax");
+        d_x_bf16 = dense_arena->alloc_typed<__nv_bfloat16>(static_cast<size_t>(dense_tile) * max_k_dim, "x_bf16");
         d_w_bf16 = dense_arena->alloc_typed<__nv_bfloat16>(w_bf16_elems, "w_bf16");
-        d_y_bf16 = dense_arena->alloc_typed<__nv_bfloat16>(static_cast<size_t>(max_chunk) * max_n_dim, "y_bf16");
+        d_y_bf16 = dense_arena->alloc_typed<__nv_bfloat16>(static_cast<size_t>(dense_tile) * max_n_dim, "y_bf16");
         d_moe_f32_scratch = dense_arena->alloc_typed<float>(8ULL * (4096 + D_lat), "moe_f32_scratch");
+
+        const char* prof_env = std::getenv("NEFON_NEMOCHONK_PROFILE");
+        profile_enabled = (prof_env != nullptr && prof_env[0] != '\0' && prof_env[0] != '0');
 
         dense_arena->freeze();
         check_cuda(cudaStreamSynchronize(stream), "dense weights upload sync");
@@ -778,88 +843,202 @@ struct NemoChonkFullGpuRunner::Impl {
         const float rms_eps = cfg.rms_norm_eps;
         const float idx_eps = cfg.indexer_norm_eps;
 
-        ggml_q::launch_ggml_embed_lookup(w_embd.type, w_embd.ptr, d_tok_ids, d_emb, M, H, stream);
-        nemochonk::launch_hc_init_streams(d_emb, d_streams, M, S, H, stream);
+        const bool tiled_prefill = (M > dense_tile);
+        if (!tiled_prefill) {
+            ggml_q::launch_ggml_embed_lookup(w_embd.type, w_embd.ptr, d_tok_ids, d_emb, M, H, stream);
+            nemochonk::launch_hc_init_streams(d_emb, d_streams, M, S, H, stream);
+        } else {
+            for (int m0 = 0; m0 < M; m0 += dense_tile) {
+                const int sub = std::min(dense_tile, M - m0);
+                ggml_q::launch_ggml_embed_lookup(w_embd.type, w_embd.ptr, d_tok_ids + m0, d_emb, sub, H, stream);
+                nemochonk::launch_hc_init_streams(d_emb, d_streams + static_cast<size_t>(m0) * S * H, sub, S, H, stream);
+            }
+        }
+
+        const bool use_q8_prequant = (!tiled_prefill && M >= 2 && M <= 4 && (H & 31) == 0);
 
         for (int l = 0; l < cfg.num_layers; ++l) {
             const auto& lw = layers[static_cast<size_t>(l)];
 
-            nemochonk::launch_hc_read_rmsnorm(d_streams, lw.hc_attn_read, lw.attn_norm, d_cur, M, S, H, rms_eps, stream);
+            if (!tiled_prefill) {
+                nemochonk::launch_hc_read_rmsnorm(d_streams, lw.hc_attn_read, lw.attn_norm, d_cur, M, S, H, rms_eps, stream);
 
-            // Shortcut MoE Overlap: fire router + async InGraphMoeCache fill BEFORE GDP3/MQA!
-            if (lw.has_moe) {
-                nemochonk::launch_hc_read_rmsnorm(d_streams, lw.hc_moe_read, lw.ffn_pre_exp_norm, d_shortcut, M, S, H, rms_eps, stream);
-                moe_pool.begin_layer_async(lw.moe_idx, d_shortcut, M, stream);
-            }
+                // Shortcut MoE Overlap: fire router + async InGraphMoeCache fill BEFORE GDP3/MQA!
+                if (lw.has_moe) {
+                    nemochonk::launch_hc_read_rmsnorm(d_streams, lw.hc_moe_read, lw.ffn_pre_exp_norm, d_shortcut, M, S, H, rms_eps, stream);
+                    moe_pool.begin_layer_async(lw.moe_idx, d_shortcut, M, stream);
+                }
 
-            if (lw.has_gdp3) {
-                run_linear(lw.attn_q, d_cur, d_q, M);
-                run_linear(lw.attn_k, d_cur, d_k, M);
-                run_linear(lw.attn_v, d_cur, d_v, M);
-                run_linear(lw.attn_gate, d_cur, d_gate, M);
-                run_linear(lw.ssm_alpha, d_cur, d_alpha, M);
-                run_linear(lw.ssm_beta, d_cur, d_beta_raw, M);
+                if (lw.has_gdp3) {
+                    if (use_q8_prequant) {
+                        ggml_q::launch_ggml_quantize_q8_32(d_cur, d_x_bf16, M, H, stream);
+                    }
+                    run_linear_prequant(lw.attn_q, d_cur, d_q, M, use_q8_prequant);
+                    run_linear_prequant(lw.attn_k, d_cur, d_k, M, use_q8_prequant);
+                    run_linear_prequant(lw.attn_v, d_cur, d_v, M, use_q8_prequant);
+                    run_linear_prequant(lw.attn_gate, d_cur, d_gate, M, use_q8_prequant);
+                    run_linear_prequant(lw.ssm_alpha, d_cur, d_alpha, M, use_q8_prequant);
+                    run_linear_prequant(lw.ssm_beta, d_cur, d_beta_raw, M, use_q8_prequant);
 
-                float* conv_hist = record_gdp_hist ? (d_gdp_conv_hist[lw.gdp_idx] + gdp_conv_floats) : nullptr;
-                float* state_hist = record_gdp_hist ? (d_gdp_state_hist[lw.gdp_idx] + gdp_state_floats) : nullptr;
-                nemochonk::launch_gdp3_conv1d_silu(
-                    d_q, d_k, d_v, lw.ssm_conv1d, d_gdp_conv[lw.gdp_idx], d_mixed,
-                    M, C_q, C_k, C_v, K_conv, conv_hist, record_gdp_hist ? kMaxVerifySteps : 0, stream);
-                nemochonk::launch_gdp3_l2_norm_qk(d_mixed, M, groups, S_k, R, 1e-6f, stream);
-                nemochonk::launch_gdp3_alpha_beta_prep(
-                    d_alpha, lw.ssm_dt_bias, lw.ssm_a, d_beta_raw, d_g, d_beta,
-                    M, groups, R, cfg.ssm_decay_min, stream);
-                nemochonk::launch_gdp3_recurrence_rect(
-                    d_mixed, d_g, d_beta, d_gdp_state[lw.gdp_idx], d_gdp_out,
-                    M, groups, S_k, S_v, R, state_hist, stream);
-                nemochonk::launch_gdp3_gate_rmsnorm(
-                    d_gdp_out, d_gate, lw.ssm_norm, d_attn_mixed, M, groups, S_v, rms_eps, stream);
-                run_linear(lw.attn_output, d_attn_mixed, d_attn_out, M);
-            } else if (lw.has_mqa) {
-                run_linear(lw.attn_q, d_cur, d_q, M);
-                run_linear(lw.attn_k, d_cur, d_k, M);
-                run_linear(lw.attn_v, d_cur, d_v, M);
-                run_linear(lw.idx_k, d_cur, d_ik_raw, M);
-                nemochonk::launch_layernorm_f32(d_ik_raw, lw.idx_knorm_w, lw.idx_knorm_b, d_ik_norm, M, di, idx_eps, stream);
+                    float* conv_hist = record_gdp_hist ? (d_gdp_conv_hist[lw.gdp_idx] + gdp_conv_floats) : nullptr;
+                    float* state_hist = record_gdp_hist ? (d_gdp_state_hist[lw.gdp_idx] + gdp_state_floats) : nullptr;
+                    nemochonk::launch_gdp3_conv1d_silu(
+                        d_q, d_k, d_v, lw.ssm_conv1d, d_gdp_conv[lw.gdp_idx], d_mixed,
+                        M, C_q, C_k, C_v, K_conv, conv_hist, record_gdp_hist ? kMaxVerifySteps : 0, stream);
+                    nemochonk::launch_gdp3_l2_norm_qk(d_mixed, M, groups, S_k, R, 1e-6f, stream);
+                    nemochonk::launch_gdp3_alpha_beta_prep(
+                        d_alpha, lw.ssm_dt_bias, lw.ssm_a, d_beta_raw, d_g, d_beta,
+                        M, groups, R, cfg.ssm_decay_min, stream);
+                    nemochonk::launch_gdp3_recurrence_rect(
+                        d_mixed, d_g, d_beta, d_gdp_state[lw.gdp_idx], d_gdp_out,
+                        M, groups, S_k, S_v, R, state_hist, stream);
+                    nemochonk::launch_gdp3_gate_rmsnorm(
+                        d_gdp_out, d_gate, lw.ssm_norm, d_attn_mixed, M, groups, S_v, rms_eps, stream);
+                    run_linear(lw.attn_output, d_attn_mixed, d_attn_out, M);
+                } else if (lw.has_mqa) {
+                    if (use_q8_prequant) {
+                        ggml_q::launch_ggml_quantize_q8_32(d_cur, d_x_bf16, M, H, stream);
+                    }
+                    run_linear_prequant(lw.attn_q, d_cur, d_q, M, use_q8_prequant);
+                    run_linear_prequant(lw.attn_k, d_cur, d_k, M, use_q8_prequant);
+                    run_linear_prequant(lw.attn_v, d_cur, d_v, M, use_q8_prequant);
+                    run_linear_prequant(lw.idx_k, d_cur, d_ik_raw, M, use_q8_prequant);
+                    run_linear_prequant(lw.idx_proj, d_cur, d_iw, M, use_q8_prequant);
+                    nemochonk::launch_layernorm_f32(d_ik_raw, lw.idx_knorm_w, lw.idx_knorm_b, d_ik_norm, M, di, idx_eps, stream);
 
-                nemochonk::launch_mqa_append_kv(d_k, d_v, mqa_kv[lw.mqa_idx], M, dk, kv_mode, d_past_len, stream);
-                nemochonk::launch_indexer_write_k(d_ik_norm, d_idx_k_cache[lw.mqa_idx], M, d_past_len, di, stream);
+                    nemochonk::launch_mqa_append_kv(d_k, d_v, mqa_kv[lw.mqa_idx], M, dk, kv_mode, d_past_len, stream);
+                    nemochonk::launch_indexer_write_k(d_ik_norm, d_idx_k_cache[lw.mqa_idx], M, d_past_len, di, stream);
 
-                // Always run indexer projection & top-k on device (graph-static; dense path inside attend when <= top_k).
-                nemochonk::launch_layernorm_f32(d_cur, lw.idx_qnorm_w, lw.idx_qnorm_b, d_iq_norm, M, H, idx_eps, stream);
-                run_linear(lw.idx_qb, d_iq_norm, d_iq, M);
-                run_linear(lw.idx_proj, d_cur, d_iw, M);
-                nemochonk::launch_indexer_score_and_topk(
-                    d_iq, d_iw, d_idx_k_cache[lw.mqa_idx], d_topk_idx, d_idx_scores,
-                    M, d_past_len, di, hi, cfg.indexer_top_k, stream);
-                nemochonk::launch_mqa_nope_attend(
-                    d_q, d_attn_mixed, mqa_kv[lw.mqa_idx], d_topk_idx,
-                    M, nq, dk, cfg.indexer_top_k, kv_mode, d_past_len, stream);
-                run_linear(lw.attn_output, d_attn_mixed, d_attn_out, M);
-            }
+                    // Always run indexer projection & top-k on device (graph-static; dense path inside attend when <= top_k).
+                    nemochonk::launch_layernorm_f32(d_cur, lw.idx_qnorm_w, lw.idx_qnorm_b, d_iq_norm, M, H, idx_eps, stream);
+                    run_linear(lw.idx_qb, d_iq_norm, d_iq, M);
+                    nemochonk::launch_indexer_score_and_topk(
+                        d_iq, d_iw, d_idx_k_cache[lw.mqa_idx], d_topk_idx, d_idx_scores,
+                        M, d_past_len, di, hi, cfg.indexer_top_k, stream);
+                    nemochonk::launch_mqa_nope_attend(
+                        d_q, d_attn_mixed, mqa_kv[lw.mqa_idx], d_topk_idx,
+                        M, nq, dk, cfg.indexer_top_k, kv_mode, d_past_len, stream);
+                    run_linear(lw.attn_output, d_attn_mixed, d_attn_out, M);
+                }
 
-            nemochonk::launch_hc_write_mix(d_streams, lw.hc_attn_mix, lw.hc_attn_write, d_attn_out, M, S, H, stream);
+                nemochonk::launch_hc_write_mix(d_streams, lw.hc_attn_mix, lw.hc_attn_write, d_attn_out, M, S, H, stream);
 
-            if (lw.has_moe) {
-                nemochonk::launch_hc_read_rmsnorm(d_streams, lw.hc_ffn_read, lw.ffn_norm, d_cur, M, S, H, rms_eps, stream);
-                run_linear(lw.ffn_latent_down, d_shortcut, d_latent, M);
-                moe_pool.finish_layer(lw.moe_idx, d_latent, d_routed_out, M,
-                                      d_w_bf16, d_moe_f32_scratch, cublas, stream, /*add_to_y=*/false);
-                nemochonk::launch_rmsnorm_f32(d_routed_out, lw.ffn_routed_norm, d_routed_normed, M, D_lat, rms_eps, stream);
-                run_linear(lw.ffn_latent_up, d_routed_normed, d_ffn_out, M);
+                if (lw.has_moe) {
+                    nemochonk::launch_hc_read_rmsnorm(d_streams, lw.hc_ffn_read, lw.ffn_norm, d_cur, M, S, H, rms_eps, stream);
+                    run_linear(lw.ffn_latent_down, d_shortcut, d_latent, M);
+                    moe_pool.finish_layer(lw.moe_idx, d_latent, d_routed_out, M,
+                                          d_w_bf16, d_moe_f32_scratch, cublas, stream, /*add_to_y=*/false);
+                    nemochonk::launch_rmsnorm_f32(d_routed_out, lw.ffn_routed_norm, d_routed_normed, M, D_lat, rms_eps, stream);
+                    run_linear(lw.ffn_latent_up, d_routed_normed, d_ffn_out, M);
 
-                run_linear(lw.ffn_up_shexp, d_cur, d_ff_up, M);
-                nemochonk::launch_relu_clamp_sqr_inplace(d_ff_up, static_cast<int64_t>(M) * lw.ff_shared, cfg.relu_clamp, stream);
-                run_linear(lw.ffn_down_shexp, d_ff_up, d_sh_out, M);
-                nemochonk::launch_vec_add_inplace(d_ffn_out, d_sh_out, static_cast<int64_t>(M) * H, stream);
+                    run_linear(lw.ffn_up_shexp, d_cur, d_ff_up, M);
+                    nemochonk::launch_relu_clamp_sqr_inplace(d_ff_up, static_cast<int64_t>(M) * lw.ff_shared, cfg.relu_clamp, stream);
+                    run_linear(lw.ffn_down_shexp, d_ff_up, d_sh_out, M);
+                    nemochonk::launch_vec_add_inplace(d_ffn_out, d_sh_out, static_cast<int64_t>(M) * H, stream);
 
-                nemochonk::launch_hc_write_mix(d_streams, lw.hc_ffn_mix, lw.hc_ffn_write, d_ffn_out, M, S, H, stream);
-            } else if (lw.has_dense_ffn) {
-                nemochonk::launch_hc_read_rmsnorm(d_streams, lw.hc_ffn_read, lw.ffn_norm, d_cur, M, S, H, rms_eps, stream);
-                run_linear(lw.ffn_up, d_cur, d_ff_up, M);
-                nemochonk::launch_relu_clamp_sqr_inplace(d_ff_up, static_cast<int64_t>(M) * lw.ff_dim, cfg.relu_clamp, stream);
-                run_linear(lw.ffn_down, d_ff_up, d_ffn_out, M);
-                nemochonk::launch_hc_write_mix(d_streams, lw.hc_ffn_mix, lw.hc_ffn_write, d_ffn_out, M, S, H, stream);
+                    nemochonk::launch_hc_write_mix(d_streams, lw.hc_ffn_mix, lw.hc_ffn_write, d_ffn_out, M, S, H, stream);
+                } else if (lw.has_dense_ffn) {
+                    nemochonk::launch_hc_read_rmsnorm(d_streams, lw.hc_ffn_read, lw.ffn_norm, d_cur, M, S, H, rms_eps, stream);
+                    run_linear(lw.ffn_up, d_cur, d_ff_up, M);
+                    nemochonk::launch_relu_clamp_sqr_inplace(d_ff_up, static_cast<int64_t>(M) * lw.ff_dim, cfg.relu_clamp, stream);
+                    run_linear(lw.ffn_down, d_ff_up, d_ffn_out, M);
+                    nemochonk::launch_hc_write_mix(d_streams, lw.hc_ffn_mix, lw.hc_ffn_write, d_ffn_out, M, S, H, stream);
+                }
+            } else {
+                // Tiled prefill (M > dense_tile, up to 4096 tokens):
+                // Dense/GDP3/MQA/shared-expert run in dense_tile (<=512) slices to keep VRAM small,
+                // while MoE executes ONE full-M sweep over PCIe across all M tokens!
+                if (lw.has_moe) {
+                    for (int m0 = 0; m0 < M; m0 += dense_tile) {
+                        const int sub = std::min(dense_tile, M - m0);
+                        const float* st_ptr = d_streams + static_cast<size_t>(m0) * S * H;
+                        nemochonk::launch_hc_read_rmsnorm(st_ptr, lw.hc_moe_read, lw.ffn_pre_exp_norm, d_shortcut, sub, S, H, rms_eps, stream);
+                        moe_pool.route_slice(lw.moe_idx, d_shortcut, m0, sub, stream);
+                        run_linear(lw.ffn_latent_down, d_shortcut, d_latent + static_cast<size_t>(m0) * D_lat, sub);
+                    }
+                }
+
+                for (int m0 = 0; m0 < M; m0 += dense_tile) {
+                    const int sub = std::min(dense_tile, M - m0);
+                    float* st_ptr = d_streams + static_cast<size_t>(m0) * S * H;
+                    nemochonk::launch_hc_read_rmsnorm(st_ptr, lw.hc_attn_read, lw.attn_norm, d_cur, sub, S, H, rms_eps, stream);
+
+                    if (lw.has_gdp3) {
+                        run_linear(lw.attn_q, d_cur, d_q, sub);
+                        run_linear(lw.attn_k, d_cur, d_k, sub);
+                        run_linear(lw.attn_v, d_cur, d_v, sub);
+                        run_linear(lw.attn_gate, d_cur, d_gate, sub);
+                        run_linear(lw.ssm_alpha, d_cur, d_alpha, sub);
+                        run_linear(lw.ssm_beta, d_cur, d_beta_raw, sub);
+
+                        nemochonk::launch_gdp3_conv1d_silu(
+                            d_q, d_k, d_v, lw.ssm_conv1d, d_gdp_conv[lw.gdp_idx], d_mixed,
+                            sub, C_q, C_k, C_v, K_conv, nullptr, 0, stream);
+                        nemochonk::launch_gdp3_l2_norm_qk(d_mixed, sub, groups, S_k, R, 1e-6f, stream);
+                        nemochonk::launch_gdp3_alpha_beta_prep(
+                            d_alpha, lw.ssm_dt_bias, lw.ssm_a, d_beta_raw, d_g, d_beta,
+                            sub, groups, R, cfg.ssm_decay_min, stream);
+                        nemochonk::launch_gdp3_recurrence_rect(
+                            d_mixed, d_g, d_beta, d_gdp_state[lw.gdp_idx], d_gdp_out,
+                            sub, groups, S_k, S_v, R, nullptr, stream);
+                        nemochonk::launch_gdp3_gate_rmsnorm(
+                            d_gdp_out, d_gate, lw.ssm_norm, d_attn_mixed, sub, groups, S_v, rms_eps, stream);
+                        run_linear(lw.attn_output, d_attn_mixed, d_attn_out, sub);
+                    } else if (lw.has_mqa) {
+                        const int tile_past = static_cast<int>(cur_seq_len) + m0;
+                        run_linear(lw.attn_q, d_cur, d_q, sub);
+                        run_linear(lw.attn_k, d_cur, d_k, sub);
+                        run_linear(lw.attn_v, d_cur, d_v, sub);
+                        run_linear(lw.idx_k, d_cur, d_ik_raw, sub);
+                        nemochonk::launch_layernorm_f32(d_ik_raw, lw.idx_knorm_w, lw.idx_knorm_b, d_ik_norm, sub, di, idx_eps, stream);
+
+                        nemochonk::launch_mqa_append_kv(d_k, d_v, mqa_kv[lw.mqa_idx], sub, dk, kv_mode, tile_past, stream);
+                        nemochonk::launch_indexer_write_k(d_ik_norm, d_idx_k_cache[lw.mqa_idx], sub, tile_past, di, stream);
+
+                        nemochonk::launch_layernorm_f32(d_cur, lw.idx_qnorm_w, lw.idx_qnorm_b, d_iq_norm, sub, H, idx_eps, stream);
+                        run_linear(lw.idx_qb, d_iq_norm, d_iq, sub);
+                        run_linear(lw.idx_proj, d_cur, d_iw, sub);
+                        nemochonk::launch_indexer_score_and_topk(
+                            d_iq, d_iw, d_idx_k_cache[lw.mqa_idx], d_topk_idx, d_idx_scores,
+                            sub, tile_past, di, hi, cfg.indexer_top_k, stream);
+                        nemochonk::launch_mqa_nope_attend(
+                            d_q, d_attn_mixed, mqa_kv[lw.mqa_idx], d_topk_idx,
+                            sub, nq, dk, cfg.indexer_top_k, kv_mode, tile_past, stream);
+                        run_linear(lw.attn_output, d_attn_mixed, d_attn_out, sub);
+                    }
+
+                    nemochonk::launch_hc_write_mix(st_ptr, lw.hc_attn_mix, lw.hc_attn_write, d_attn_out, sub, S, H, stream);
+                }
+
+                if (lw.has_moe) {
+                    moe_pool.finish_layer(lw.moe_idx, d_latent, d_routed_out, M,
+                                          d_w_bf16, d_moe_f32_scratch, cublas, stream, /*add_to_y=*/false);
+                    for (int m0 = 0; m0 < M; m0 += dense_tile) {
+                        const int sub = std::min(dense_tile, M - m0);
+                        float* st_ptr = d_streams + static_cast<size_t>(m0) * S * H;
+                        nemochonk::launch_hc_read_rmsnorm(st_ptr, lw.hc_ffn_read, lw.ffn_norm, d_cur, sub, S, H, rms_eps, stream);
+                        nemochonk::launch_rmsnorm_f32(d_routed_out + static_cast<size_t>(m0) * D_lat,
+                                                      lw.ffn_routed_norm, d_routed_normed, sub, D_lat, rms_eps, stream);
+                        run_linear(lw.ffn_latent_up, d_routed_normed, d_ffn_out, sub);
+
+                        run_linear(lw.ffn_up_shexp, d_cur, d_ff_up, sub);
+                        nemochonk::launch_relu_clamp_sqr_inplace(d_ff_up, static_cast<int64_t>(sub) * lw.ff_shared, cfg.relu_clamp, stream);
+                        run_linear(lw.ffn_down_shexp, d_ff_up, d_sh_out, sub);
+                        nemochonk::launch_vec_add_inplace(d_ffn_out, d_sh_out, static_cast<int64_t>(sub) * H, stream);
+
+                        nemochonk::launch_hc_write_mix(st_ptr, lw.hc_ffn_mix, lw.hc_ffn_write, d_ffn_out, sub, S, H, stream);
+                    }
+                } else if (lw.has_dense_ffn) {
+                    for (int m0 = 0; m0 < M; m0 += dense_tile) {
+                        const int sub = std::min(dense_tile, M - m0);
+                        float* st_ptr = d_streams + static_cast<size_t>(m0) * S * H;
+                        nemochonk::launch_hc_read_rmsnorm(st_ptr, lw.hc_ffn_read, lw.ffn_norm, d_cur, sub, S, H, rms_eps, stream);
+                        run_linear(lw.ffn_up, d_cur, d_ff_up, sub);
+                        nemochonk::launch_relu_clamp_sqr_inplace(d_ff_up, static_cast<int64_t>(sub) * lw.ff_dim, cfg.relu_clamp, stream);
+                        run_linear(lw.ffn_down, d_ff_up, d_ffn_out, sub);
+                        nemochonk::launch_hc_write_mix(st_ptr, lw.hc_ffn_mix, lw.hc_ffn_write, d_ffn_out, sub, S, H, stream);
+                    }
+                }
             }
         }
 
@@ -890,6 +1069,7 @@ struct NemoChonkFullGpuRunner::Impl {
             out_all_hiddens->reserve(tokens.size());
         }
 
+        const auto t_pf0 = std::chrono::steady_clock::now();
         size_t pos = 0;
         std::vector<int32_t> chunk_ids;
         std::vector<float> flat_h;
@@ -962,6 +1142,19 @@ struct NemoChonkFullGpuRunner::Impl {
         check_cuda(cudaMemcpyAsync(out_hidden.data(), d_hidden_normed, static_cast<size_t>(H) * sizeof(float),
                                    cudaMemcpyDeviceToHost, stream), "prefill hidden D2H");
         check_cuda(cudaStreamSynchronize(stream), "prefill sync");
+        if (profile_enabled) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+            const auto st = moe_pool.stats();
+            const uint64_t dh = st.hits - prof_last_hits;
+            const uint64_t dm = st.misses - prof_last_misses;
+            prof_last_hits = st.hits;
+            prof_last_misses = st.misses;
+            const double hr = (dh + dm) ? (100.0 * double(dh) / double(dh + dm)) : 0.0;
+            std::fprintf(stderr, "[PROFILE] prefill(N=%zu) %.1fms (%.1f t/s) moe_dhit=%.1f%% bytes_total=%.1fGB\n",
+                         tokens.size(), ms, ms > 0.0 ? (1000.0 * double(tokens.size()) / ms) : 0.0,
+                         hr, double(st.bytes_fetched) / 1e9);
+            std::fflush(stderr);
+        }
         return 0;
     }
 
@@ -1024,9 +1217,7 @@ struct NemoChonkFullGpuRunner::Impl {
         }
     }
 
-    void forward_verify(const std::vector<int64_t>& tokens,
-                        std::vector<float>& out_all_logits,
-                        std::vector<std::vector<float>>& out_step_hiddens) {
+    void launch_verify_exec(const std::vector<int64_t>& tokens) {
         const int M = static_cast<int>(tokens.size());
         if (M <= 0 || M > kMaxVerifySteps) {
             throw std::invalid_argument("NemoChonkFullGpu: invalid verify batch size");
@@ -1034,7 +1225,6 @@ struct NemoChonkFullGpuRunner::Impl {
         if (cur_seq_len + M > max_seq) {
             throw std::runtime_error("NemoChonkFullGpu: verify exceeds max_seq");
         }
-        const int H = cfg.hidden_size;
         const int V = cfg.vocab_size;
 
         std::vector<int32_t> h_ids(static_cast<size_t>(M));
@@ -1050,6 +1240,8 @@ struct NemoChonkFullGpuRunner::Impl {
         auto launch_verify_body = [&]() {
             launch_trunk_layers(M, /*record_gdp_hist=*/true, /*compute_head_all=*/true, /*compute_last_logits=*/false);
             run_linear(w_output, d_hidden_normed, d_verify_logits, M);
+            nemochonk_argmax_rows_kernel<<<M, 256, 0, stream>>>(d_verify_logits, d_verify_argmax, M, V);
+            check_cuda(cudaGetLastError(), "verify argmax");
         };
         const bool can_graph =
             (options.graph_mode == NemoChonkGraphMode::Unified &&
@@ -1066,6 +1258,10 @@ struct NemoChonkFullGpuRunner::Impl {
                 cudaError_t inst_err = cudaGraphInstantiate(&verify_graph_exec[M], verify_graph[M], nullptr, nullptr, 0);
                 if (inst_err == cudaSuccess && verify_graph_exec[M] != nullptr) {
                     ++graph_captures_count;
+                    if (profile_enabled) {
+                        std::fprintf(stderr, "[PROFILE] verify_graph[%d] CAPTURED OK!\n", M);
+                        std::fflush(stderr);
+                    }
                     check_cuda(cudaGraphLaunch(verify_graph_exec[M], stream), "verify graph first launch");
                     ++graph_replays_count;
                 } else {
@@ -1083,6 +1279,17 @@ struct NemoChonkFullGpuRunner::Impl {
             if (can_graph) warmed_verify[M] = true;
         }
         cur_seq_len += M;
+        last_verify_m = M;
+    }
+
+    void forward_verify(const std::vector<int64_t>& tokens,
+                        std::vector<float>& out_all_logits,
+                        std::vector<std::vector<float>>& out_step_hiddens) {
+        const auto t0 = std::chrono::steady_clock::now();
+        launch_verify_exec(tokens);
+        const int M = static_cast<int>(tokens.size());
+        const int H = cfg.hidden_size;
+        const int V = cfg.vocab_size;
 
         out_all_logits.resize(static_cast<size_t>(M) * static_cast<size_t>(V));
         std::vector<float> flat_h(static_cast<size_t>(M) * static_cast<size_t>(H));
@@ -1099,37 +1306,113 @@ struct NemoChonkFullGpuRunner::Impl {
                 flat_h.begin() + static_cast<ptrdiff_t>(m * H),
                 flat_h.begin() + static_cast<ptrdiff_t>((m + 1) * H));
         }
+        if (profile_enabled) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            prof_verify_ms_acc += ms;
+            ++prof_verify_calls;
+            if ((prof_verify_calls % 50) == 0) {
+                const auto st = moe_pool.stats();
+                const uint64_t dh = st.hits - prof_last_hits;
+                const uint64_t dm = st.misses - prof_last_misses;
+                prof_last_hits = st.hits;
+                prof_last_misses = st.misses;
+                const double hr = (dh + dm) ? (100.0 * double(dh) / double(dh + dm)) : 0.0;
+                std::fprintf(stderr, "[PROFILE] verify_logits(M=%d) n=%llu avg=%.2fms commit=%.2fms moe_dhit=%.1f%%\n",
+                             M, static_cast<unsigned long long>(prof_verify_calls),
+                             prof_verify_ms_acc / 50.0, prof_commit_ms_acc / 50.0, hr);
+                std::fflush(stderr);
+                prof_verify_ms_acc = 0.0;
+                prof_commit_ms_acc = 0.0;
+            }
+        }
+    }
+
+    void forward_verify_argmax(const std::vector<int64_t>& tokens,
+                               std::vector<int32_t>& out_argmax,
+                               std::vector<std::vector<float>>& out_step_hiddens) {
+        const auto t0 = std::chrono::steady_clock::now();
+        launch_verify_exec(tokens);
+        const int M = static_cast<int>(tokens.size());
+        const int H = cfg.hidden_size;
+
+        out_argmax.resize(static_cast<size_t>(M));
+        std::vector<float> flat_h(static_cast<size_t>(M) * static_cast<size_t>(H));
+        check_cuda(cudaMemcpyAsync(out_argmax.data(), d_verify_argmax,
+                                   static_cast<size_t>(M) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream), "verify argmax D2H");
+        check_cuda(cudaMemcpyAsync(flat_h.data(), d_hidden_normed, flat_h.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream), "verify hidden D2H");
+        check_cuda(cudaStreamSynchronize(stream), "verify argmax sync");
+
+        out_step_hiddens.resize(static_cast<size_t>(M));
+        for (int m = 0; m < M; ++m) {
+            out_step_hiddens[static_cast<size_t>(m)].assign(
+                flat_h.begin() + static_cast<ptrdiff_t>(m * H),
+                flat_h.begin() + static_cast<ptrdiff_t>((m + 1) * H));
+        }
+        if (profile_enabled) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            prof_verify_ms_acc += ms;
+            ++prof_verify_calls;
+            if ((prof_verify_calls % 50) == 0) {
+                const auto st = moe_pool.stats();
+                const uint64_t dh = st.hits - prof_last_hits;
+                const uint64_t dm = st.misses - prof_last_misses;
+                prof_last_hits = st.hits;
+                prof_last_misses = st.misses;
+                const double hr = (dh + dm) ? (100.0 * double(dh) / double(dh + dm)) : 0.0;
+                std::fprintf(stderr, "[PROFILE] verify_argmax(M=%d) n=%llu avg=%.2fms commit=%.2fms moe_dhit=%.1f%%\n",
+                             M, static_cast<unsigned long long>(prof_verify_calls),
+                             prof_verify_ms_acc / 50.0, prof_commit_ms_acc / 50.0, hr);
+                std::fflush(stderr);
+                prof_verify_ms_acc = 0.0;
+                prof_commit_ms_acc = 0.0;
+            }
+        }
     }
 
     void commit_verify(int accept_idx, int new_seq) {
         if (accept_idx < -1 || accept_idx >= kMaxVerifySteps) {
             throw std::out_of_range("NemoChonkFullGpu: commit_verify accept_idx out of range");
         }
-        // d_gdp_*_hist slot 0 is pre-verify snapshot; slots 1..M are post-step 0..M-1.
-        for (int g = 0; g < num_gdp; ++g) {
-            nemochonk::launch_gdp3_rollback(
-                d_gdp_state[g], d_gdp_state_hist[g] + gdp_state_floats,
-                d_gdp_conv[g], d_gdp_conv_hist[g] + gdp_conv_floats,
-                accept_idx, gdp_state_floats, gdp_conv_floats, stream);
+        const auto t0 = std::chrono::steady_clock::now();
+        // Fast path: when all M verified tokens are accepted (accept_idx == last_verify_m - 1
+        // and new_seq == cur_seq_len), d_gdp_state, d_gdp_conv, and d_past_len ALREADY hold
+        // the exact post-step state — skip all 32 GDP3 rollback kernels and d_past_len H2D!
+        const bool all_accepted = (last_verify_m > 0 && accept_idx == last_verify_m - 1 && new_seq == cur_seq_len);
+        if (!all_accepted) {
+            // d_gdp_*_hist slot 0 is pre-verify snapshot; slots 1..M are post-step 0..M-1.
+            for (int g = 0; g < num_gdp; ++g) {
+                nemochonk::launch_gdp3_rollback(
+                    d_gdp_state[g], d_gdp_state_hist[g] + gdp_state_floats,
+                    d_gdp_conv[g], d_gdp_conv_hist[g] + gdp_conv_floats,
+                    accept_idx, gdp_state_floats, gdp_conv_floats, stream);
+            }
+            const int32_t seq32 = static_cast<int32_t>(new_seq);
+            check_cuda(cudaMemcpyAsync(d_past_len, &seq32, sizeof(seq32), cudaMemcpyHostToDevice, stream), "commit past_len");
+            if (kv_mode != nemochonk::NemoChonkKvMode::INT8) {
+                const int32_t tiles = new_seq / 128;
+                for (int m = 0; m < num_mqa; ++m) {
+                    if (mqa_kv[m].state) {
+                        check_cuda(cudaMemcpyAsync(mqa_kv[m].state, &tiles, sizeof(tiles), cudaMemcpyHostToDevice, stream), "commit kvarn tiles");
+                    }
+                }
+            }
         }
-        if (accept_idx >= 0) {
+        if (accept_idx > 0) {
             check_cuda(cudaMemcpyAsync(d_hidden_normed,
                                        d_hidden_normed + static_cast<size_t>(accept_idx) * cfg.hidden_size,
                                        static_cast<size_t>(cfg.hidden_size) * sizeof(float),
                                        cudaMemcpyDeviceToDevice, stream), "commit hidden");
         }
-        const int32_t seq32 = static_cast<int32_t>(new_seq);
-        check_cuda(cudaMemcpyAsync(d_past_len, &seq32, sizeof(seq32), cudaMemcpyHostToDevice, stream), "commit past_len");
-        if (kv_mode != nemochonk::NemoChonkKvMode::INT8) {
-            const int32_t tiles = new_seq / 128;
-            for (int m = 0; m < num_mqa; ++m) {
-                if (mqa_kv[m].state) {
-                    check_cuda(cudaMemcpyAsync(mqa_kv[m].state, &tiles, sizeof(tiles), cudaMemcpyHostToDevice, stream), "commit kvarn tiles");
-                }
-            }
+        if (!all_accepted || accept_idx > 0) {
+            check_cuda(cudaStreamSynchronize(stream), "commit_verify sync");
         }
-        check_cuda(cudaStreamSynchronize(stream), "commit_verify sync");
         cur_seq_len = new_seq;
+        last_verify_m = 0;
+        if (profile_enabled) {
+            prof_commit_ms_acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
     }
 
     bool export_prefix_state(std::vector<uint8_t>& blob) const {
@@ -1320,6 +1603,11 @@ void NemoChonkFullGpuRunner::forward_verify(const std::vector<int64_t>& tokens,
                                             std::vector<float>& out_all_logits,
                                             std::vector<std::vector<float>>& out_step_hiddens) {
     impl_->forward_verify(tokens, out_all_logits, out_step_hiddens);
+}
+void NemoChonkFullGpuRunner::forward_verify_argmax(const std::vector<int64_t>& tokens,
+                                                   std::vector<int32_t>& out_argmax,
+                                                   std::vector<std::vector<float>>& out_step_hiddens) {
+    impl_->forward_verify_argmax(tokens, out_argmax, out_step_hiddens);
 }
 void NemoChonkFullGpuRunner::commit_verify(int accept_idx, int new_seq) {
     impl_->commit_verify(accept_idx, new_seq);

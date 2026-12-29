@@ -573,5 +573,13 @@ void launch_ggml_moe_down_weighted_dispatch(
     const float* d_inter_pairs, float* d_out_all,
     int max_unique, int D_out, int FF, cudaStream_t stream);
 
+// Pre-quantize FP32 [M, K] into packed Q8Block32 (36 B / 32 elems, fits in M*K*2 bf16 scratch)
+// and run M=2..4 Q8_0 __dp4a GEMMs without re-quantizing shared inputs across Q/K/V/gate/a/b.
+void launch_ggml_quantize_q8_32(
+    const float* x_f32, void* x_q8_buf, int M, int K, cudaStream_t stream);
+void launch_ggml_q8_0_dp4a_prequant(
+    const void* W_dev, const void* x_q8_buf, float* y_f32,
+    int M, int N, int K, cudaStream_t stream);
+
 } // namespace ggml_q
 } // namespace hf

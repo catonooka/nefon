@@ -95,10 +95,14 @@ public:
                           float* d_routed_out, bool add_to_y,
                           cudaStream_t stream);
 
-    // Router + overlap entry points. M=1 uses Path A/C; M>1 with a cache uses
+    // Router + overlap entry points. M=1..8 uses Path A/C; M>8 with a cache uses
     // Path B (stream_prefill_layer + launch_ggml_moe_expert_multi_m_relu2).
     void begin_layer_async(int moe_layer, const float* d_shortcut, int M,
                            cudaStream_t compute_stream);
+    // Tiled prefill routing: routes M_sub tokens at token offset m_offset into
+    // layer's pending top-k buffers without requiring a full [M, H] shortcut buffer.
+    void route_slice(int moe_layer, const float* d_shortcut_slice,
+                     int m_offset, int M_sub, cudaStream_t compute_stream);
     void finish_layer(int moe_layer, const float* d_latent,
                       float* d_routed_out, int M,
                       __nv_bfloat16* d_bf16_scratch, float* d_f32_scratch,

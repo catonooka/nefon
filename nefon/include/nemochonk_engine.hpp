@@ -25,7 +25,7 @@ enum class NemoChonkMoeMode { PrefillResident, PrefillBorrow };
 
 struct NemoChonkEngineOptions {
     std::string model_path;
-    int prefill_batch = 1024;
+    int prefill_batch = 8192;
     NemoChonkMoeMode moe_mode = NemoChonkMoeMode::PrefillBorrow;
     NemoChonkGraphMode graph_mode = NemoChonkGraphMode::Unified;
     bool prefill_cache = true;

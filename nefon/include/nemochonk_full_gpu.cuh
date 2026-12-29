@@ -45,6 +45,9 @@ public:
     void forward_verify(const std::vector<int64_t>& tokens,
                         std::vector<float>& out_all_logits,
                         std::vector<std::vector<float>>& out_step_hiddens);
+    void forward_verify_argmax(const std::vector<int64_t>& tokens,
+                               std::vector<int32_t>& out_argmax,
+                               std::vector<std::vector<float>>& out_step_hiddens);
     void commit_verify(int accept_idx, int new_seq);
 
     bool export_prefix_state(std::vector<uint8_t>& blob) const;

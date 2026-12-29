@@ -789,14 +789,14 @@ struct NemoChonkMtpDraft::Impl {
                 cur_h = d_prev_h;
             }
         }
-        host_hidden_normed.resize(static_cast<size_t>(cfg.hidden_size));
-        HF_CUDA_CHECK(cudaMemcpyAsync(host_hidden_normed.data(), d_hidden_normed,
-                                      host_hidden_normed.size() * sizeof(float),
-                                      cudaMemcpyDeviceToHost, stream));
         if (draft_logits) {
+            host_hidden_normed.resize(static_cast<size_t>(cfg.hidden_size));
+            HF_CUDA_CHECK(cudaMemcpyAsync(host_hidden_normed.data(), d_hidden_normed,
+                                          host_hidden_normed.size() * sizeof(float),
+                                          cudaMemcpyDeviceToHost, stream));
             host_logits = step_logits;
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
         }
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
         return out;
     }
 };

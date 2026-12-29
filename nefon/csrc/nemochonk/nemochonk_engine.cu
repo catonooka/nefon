@@ -1886,7 +1886,6 @@ struct NemoChonkEngine::Impl {
             small_device->commit_verify(n_accepted, static_cast<int>(new_seq));
         } else if (rb.using_gpu && full_gpu_ready && full_gpu) {
             full_gpu->commit_verify(n_accepted, static_cast<int>(new_seq));
-            refresh_full_gpu_stats();
         } else {
             gdp = rb.gdp_hist[static_cast<size_t>(n_commit)];
             for (int l = 0; l < cfg.num_layers; ++l) {
@@ -1994,6 +1993,72 @@ struct NemoChonkEngine::Impl {
         if (!greedy && k > 0 &&
             (!draft_logits || draft_logits->size() != static_cast<size_t>(k) * cfg.vocab_size))
             throw std::invalid_argument("speculative sampling requires one draft logits row per token");
+
+        // Fast GPU greedy path: compute argmax on device (copying only M*4 bytes
+        // instead of M*V*4 = ~3.15 MiB logits D2H + host copies + CPU argmax).
+        if (greedy && full_gpu_ready && full_gpu && !small_ready &&
+            !photon_requested() && !spec_rollback.active && draft_tokens.size() <= 7) {
+            std::vector<int64_t> inputs;
+            inputs.reserve(static_cast<size_t>(k + 1));
+            inputs.push_back(pending_token);
+            inputs.insert(inputs.end(), draft_tokens.begin(), draft_tokens.end());
+
+            std::vector<int32_t> argmax_ids;
+            std::vector<std::vector<float>> step_hiddens;
+            full_gpu->begin_verify();
+            try {
+                full_gpu->forward_verify_argmax(inputs, argmax_ids, step_hiddens);
+            } catch (...) {
+                full_gpu->commit_verify(-1, static_cast<int>(sequence));
+                throw;
+            }
+            int accepted = 0;
+            for (; accepted < k; ++accepted) {
+                if (argmax_ids[static_cast<size_t>(accepted)] != draft_tokens[static_cast<size_t>(accepted)]) {
+                    break;
+                }
+            }
+            const int next_token = static_cast<int>(argmax_ids[static_cast<size_t>(accepted)]);
+            const int n_commit = accepted + 1;
+            const int64_t new_seq = sequence + n_commit;
+            const int64_t new_kv = state_kv_len + n_commit;
+            full_gpu->commit_verify(accepted, static_cast<int>(new_seq));
+
+            const size_t width = static_cast<size_t>(cfg.hidden_size);
+            const bool had_tokens = !tokens.empty();
+            for (int i = 0; i < n_commit; ++i) {
+                tokens.push_back(inputs[static_cast<size_t>(i)]);
+                if (draft) {
+                    if (i == 0) {
+                        if (had_tokens && hidden.size() == width) {
+                            draft_pending_prev_hidden.push_back(hidden);
+                        } else {
+                            draft_pending_prev_hidden.emplace_back(width, 0.0f);
+                        }
+                    } else {
+                        draft_pending_prev_hidden.push_back(step_hiddens[static_cast<size_t>(i - 1)]);
+                    }
+                } else if (hidden_history.size() < 4096 * width) {
+                    const auto& h_i = step_hiddens[static_cast<size_t>(i)];
+                    hidden_history.insert(hidden_history.end(), h_i.begin(), h_i.end());
+                }
+            }
+            hidden = std::move(step_hiddens[static_cast<size_t>(accepted)]);
+            sequence = new_seq;
+            state_kv_len = new_kv;
+            stats.mqa_kv_len = static_cast<size_t>(std::max<int64_t>(state_kv_len, 0));
+
+            NemoChonkSpecVerifyResult result;
+            result.n_accepted = accepted;
+            result.n_forwarded = k + 1;
+            result.tokens.insert(result.tokens.end(), draft_tokens.begin(),
+                                 draft_tokens.begin() + accepted);
+            result.tokens.push_back(next_token);
+            stats.spec_proposed += static_cast<uint64_t>(k);
+            stats.spec_accepted += static_cast<uint64_t>(accepted);
+            return result;
+        }
+
         const std::vector<float> all = forward_verify_logits_impl(pending_token, draft_tokens);
         const int vocab = cfg.vocab_size;
         int accepted = 0;
