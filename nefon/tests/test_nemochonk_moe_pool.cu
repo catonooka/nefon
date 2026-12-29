@@ -659,6 +659,31 @@ void test_ingraph(const SyntheticModel& model,
     expect(decode_err <= 5e-4, "M=1 decode after prefill must have a clean directory");
     std::printf("[cache post-prefill decode] max_abs_err=%.3e\n", decode_err);
 
+    // Verify opt-in PSR (tail-only cache-steered routing):
+    // 1. PSR off => exact identity against oracle.
+    // 2. PSR on (protect_top=1, tau=0.6) => finite output, and disabling PSR restores exact identity.
+    pool.set_psr(false, 0.35f, 2);
+    run_pool_layer(pool, dev, 0, 1, false);
+    expect(max_abs_diff(read_out(dev, 1), decode_expected) <= 5e-4,
+           "PSR disabled must match exact FP64 oracle");
+
+    pool.set_psr(true, 0.60f, 1);
+    const auto psr_shortcut = shortcut_for_step(41);
+    set_shortcut(dev, psr_shortcut, 1);
+    run_pool_layer(pool, dev, 0, 1, false);
+    const auto psr_on_got = read_out(dev, 1);
+    bool psr_finite = true;
+    for (float v : psr_on_got) {
+        if (!std::isfinite(v)) psr_finite = false;
+    }
+    expect(psr_finite, "PSR enabled output must be finite");
+    pool.set_psr(false, 0.35f, 2);
+    set_shortcut(dev, decode_shortcut, 1);
+    run_pool_layer(pool, dev, 0, 1, false);
+    expect(max_abs_diff(read_out(dev, 1), decode_expected) <= 5e-4,
+           "re-disabling PSR must restore exact FP64 oracle");
+    std::printf("[cache PSR toggle] OK\n");
+
     size_t free_now = 0, total = 0;
     CUDA_OK(cudaMemGetInfo(&free_now, &total));
     *peak_free = std::min(*peak_free, free_now);

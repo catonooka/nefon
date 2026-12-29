@@ -456,6 +456,17 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         else if (a == "--moe-cache-mib") opt.ecfg.moe_cache_mib = static_cast<size_t>(std::stoull(next()));
         else if (a == "--kv-min-tokens") opt.ecfg.kv_min_tokens = std::stoi(next());
         else if (a == "--moe-fill-ctas") opt.ecfg.moe_fill_ctas = std::stoi(next());
+        else if (a == "--moe-cache-psr") opt.ecfg.moe_cache_psr = true;
+        else if (a == "--moe-cache-psr-tau") {
+            float tau = std::stof(next());
+            if (!(tau >= 0.0f) || tau > 0.95f) throw std::invalid_argument("--moe-cache-psr-tau must be in [0.0, 0.95]");
+            opt.ecfg.moe_cache_psr_tau = tau;
+        }
+        else if (a == "--moe-cache-psr-protect") {
+            int p = std::stoi(next());
+            if (p < 1 || p > 15) throw std::invalid_argument("--moe-cache-psr-protect must be in [1, 15]");
+            opt.ecfg.moe_cache_psr_protect = p;
+        }
         else if (a == "--moe-tail-skip") {
             float ts = std::stof(next());
             if (!(ts >= 0.0f) || ts > 0.5f) throw std::invalid_argument("--moe-tail-skip must be in [0.0, 0.5]");
@@ -634,6 +645,7 @@ inline void print_serve_usage() {
                 "[--vram-kv-cap <tok>] [--max-context <tok> | --ctx-size <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4|fixed-frame>] [--max-batch <1..32>] [--moe-ram-gib <GiB>] "
                 "[--moe-cache-fit] [--moe-cache-mib <MiB>] [--kv-min-tokens <N>] [--moe-fill-ctas <N>] "
+                "[--moe-cache-psr] [--moe-cache-psr-tau <float>] [--moe-cache-psr-protect <N>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] [--mtp1-model <path.gguf>] "
                 "[--photon-c <2|4|8>] [--prefix-cache-slots <N>] [--prefix-spill-gb <GiB>] "
                 "[--think-budget <tok>] [--think-budget-from-effort] [--think-budget-ratio <0..0.95>] "

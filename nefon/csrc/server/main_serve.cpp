@@ -342,11 +342,14 @@ int main(int argc, char** argv) {
                 nopt.max_seq_len = opt.scfg.max_context_override;
             }
             if (opt.prefill_chunk > 0) {
-                nopt.prefill_batch = std::min(opt.prefill_chunk, 4096);
+                nopt.prefill_batch = std::min(opt.prefill_chunk, 8192);
             }
             nopt.moe_cache_fit = opt.ecfg.moe_cache_fit;
             nopt.moe_cache_mib = opt.ecfg.moe_cache_mib;
             nopt.moe_fill_ctas = opt.ecfg.moe_fill_ctas;
+            nopt.moe_cache_psr = opt.ecfg.moe_cache_psr;
+            nopt.moe_cache_psr_tau = opt.ecfg.moe_cache_psr_tau;
+            nopt.moe_cache_psr_protect = opt.ecfg.moe_cache_psr_protect;
             nopt.moe_tail_skip = opt.moe_tail_skip;
             if (!opt.ecfg.kv_cache_mode.empty()) {
                 nopt.kv_cache_mode = opt.ecfg.kv_cache_mode;

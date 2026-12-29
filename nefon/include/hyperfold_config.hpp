@@ -146,6 +146,10 @@ struct EngineRuntimeConfig {
     size_t moe_cache_mib = 0;
     int kv_min_tokens = 16384;
     int moe_fill_ctas = 4;
+    // Opt-in cache-steered tail routing (PSR: protect top-P experts, substitute cold tail misses with resident experts within tau)
+    bool moe_cache_psr = false;
+    float moe_cache_psr_tau = 0.35f;
+    int moe_cache_psr_protect = 4;
     // Optional PEFT QSA LoRA adapter directory (adapter_config.json + adapter_model.safetensors)
     std::string lora_dir;
     float lora_scale = 1.0f;

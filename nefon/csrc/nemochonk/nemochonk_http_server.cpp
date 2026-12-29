@@ -477,7 +477,10 @@ struct NemoChonkHttpServer::Impl {
                 {"misses", s.cache_misses},
                 {"hit_rate", moe_hit_rate},
                 {"bytes_fetched", s.moe_cache_bytes_fetched},
-                {"fill_ctas", eo.moe_fill_ctas > 0 ? eo.moe_fill_ctas : 4}
+                {"fill_ctas", eo.moe_fill_ctas > 0 ? eo.moe_fill_ctas : 4},
+                {"psr_enabled", eo.moe_cache_psr},
+                {"psr_tau", eo.moe_cache_psr_tau},
+                {"psr_protect_top", eo.moe_cache_psr_protect}
             }},
             {"mtp_draft", {
                 {"enabled", engine_.has_draft()},

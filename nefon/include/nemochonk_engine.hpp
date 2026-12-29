@@ -62,6 +62,9 @@ struct NemoChonkEngineOptions {
     bool moe_cache_fit = false;
     size_t moe_cache_mib = 0;
     int moe_fill_ctas = 0;
+    bool moe_cache_psr = false;
+    float moe_cache_psr_tau = 0.35f;
+    int moe_cache_psr_protect = 4;
     float moe_tail_skip = 0.0f;
     std::string kv_cache_mode = "int8";
 };

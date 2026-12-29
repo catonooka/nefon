@@ -115,6 +115,12 @@ public:
     void begin_prefill_borrow(cudaStream_t stream);
     void reset_directory_after_prefill(cudaStream_t stream);
 
+    // Opt-in GPU-side tail-only cache-steered routing (PSR).
+    // OFF by default (0 overhead). Protects top [0, protect_top) experts
+    // unconditionally; substitutes cold tail misses with resident experts
+    // within relative threshold `tau` (0..0.95) and renormalizes weights.
+    void set_psr(bool enabled, float tau = 0.35f, int protect_top = 4);
+
     // Blocking health/test only. Never call from a capture/replay hot path.
     NemoChonkMoeCacheStats stats();
     void sync_all(cudaStream_t compute_stream);

@@ -780,16 +780,20 @@ struct NemoChonkFullGpuRunner::Impl {
             const int fill_ctas = opts.moe_fill_ctas > 0 ? opts.moe_fill_ctas : 4;
             moe_pool.init(moe_cfg, specs, moe_base, moe_usable,
                           nemochonk::NemoChonkMoePoolMode::Auto, /*num_slots=*/0, fill_ctas);
+            if (opts.moe_cache_psr) {
+                moe_pool.set_psr(true, opts.moe_cache_psr_tau, opts.moe_cache_psr_protect);
+            }
             fadvise_dontneed_shards(loader);
             moe_vram_used = moe_cap;
         }
 
         total_vram = dense_arena_bytes + moe_vram_used;
         std::fprintf(stderr,
-                     "[NemoChonkFullGpu] Initialized %dL (GDP3=%d, MQA=%d, MoE=%zu, max_seq=%d, kv=%s): "
+                     "[NemoChonkFullGpu] Initialized %dL (GDP3=%d, MQA=%d, MoE=%zu, max_seq=%d, kv=%s, psr=%s): "
                      "dense+kv=%.1f MiB, moe_cache=%.1f MiB (%d slots), total=%.1f MiB\n",
                      cfg.num_layers, num_gdp, num_mqa, moe_layer_indices.size(), max_seq,
                      opts.kv_cache_mode.c_str(),
+                     opts.moe_cache_psr ? "on" : "off",
                      dense_arena_bytes / (1024.0 * 1024.0),
                      moe_vram_used / (1024.0 * 1024.0),
                      moe_pool.num_slots(),
@@ -926,14 +930,15 @@ struct NemoChonkFullGpuRunner::Impl {
                 if (lw.has_moe) {
                     nemochonk::launch_hc_read_rmsnorm(d_streams, lw.hc_ffn_read, lw.ffn_norm, d_cur, M, S, H, rms_eps, stream);
                     run_linear(lw.ffn_latent_down, d_shortcut, d_latent, M);
+                    // Overlap shared expert GEMMs with async PCIe cold-expert fills before wait_gu_ready!
+                    run_linear(lw.ffn_up_shexp, d_cur, d_ff_up, M);
+                    nemochonk::launch_relu_clamp_sqr_inplace(d_ff_up, static_cast<int64_t>(M) * lw.ff_shared, cfg.relu_clamp, stream);
+                    run_linear(lw.ffn_down_shexp, d_ff_up, d_sh_out, M);
+
                     moe_pool.finish_layer(lw.moe_idx, d_latent, d_routed_out, M,
                                           d_w_bf16, d_moe_f32_scratch, cublas, stream, /*add_to_y=*/false);
                     nemochonk::launch_rmsnorm_f32(d_routed_out, lw.ffn_routed_norm, d_routed_normed, M, D_lat, rms_eps, stream);
                     run_linear(lw.ffn_latent_up, d_routed_normed, d_ffn_out, M);
-
-                    run_linear(lw.ffn_up_shexp, d_cur, d_ff_up, M);
-                    nemochonk::launch_relu_clamp_sqr_inplace(d_ff_up, static_cast<int64_t>(M) * lw.ff_shared, cfg.relu_clamp, stream);
-                    run_linear(lw.ffn_down_shexp, d_ff_up, d_sh_out, M);
                     nemochonk::launch_vec_add_inplace(d_ffn_out, d_sh_out, static_cast<int64_t>(M) * H, stream);
 
                     nemochonk::launch_hc_write_mix(d_streams, lw.hc_ffn_mix, lw.hc_ffn_write, d_ffn_out, M, S, H, stream);

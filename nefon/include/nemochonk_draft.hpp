@@ -64,6 +64,14 @@ public:
                              const std::vector<std::vector<float>>& previous_trunk_hidden,
                              int m);
 
+    // Fast KV-only ingestion of `m` committed trunk tokens (including the last
+    // token) without running draft MQA/MoE/FFN or syncing to host; used on the
+    // speculative decode path where propose_tokens_device consumes the trunk's
+    // own normalized hidden state directly from VRAM.
+    void ingest_trunk_kv_only(const std::vector<int64_t>& tokens,
+                              const std::vector<std::vector<float>>& previous_trunk_hidden,
+                              int m);
+
     // Zero-copy device ingestion of `m` committed trunk tokens where
     // d_prev_trunk_hidden is [m, hidden_size] FP32 in VRAM.
     void ingest_trunk_states_device(const std::vector<int64_t>& tokens,

@@ -548,8 +548,13 @@ struct NemoChonkEngine::Impl {
         std::vector<int64_t> slice_tokens(tokens.begin() + static_cast<ptrdiff_t>(draft_synced_len),
                                           tokens.end());
         if (draft_pending_prev_hidden.size() == need) {
-            draft->ingest_trunk_states(slice_tokens, draft_pending_prev_hidden,
-                                       static_cast<int>(need));
+            if (full_gpu_ready || small_ready) {
+                draft->ingest_trunk_kv_only(slice_tokens, draft_pending_prev_hidden,
+                                            static_cast<int>(need));
+            } else {
+                draft->ingest_trunk_states(slice_tokens, draft_pending_prev_hidden,
+                                           static_cast<int>(need));
+            }
             draft_synced_len = total;
             draft_pending_prev_hidden.clear();
             return;
@@ -2646,7 +2651,15 @@ std::vector<int64_t> NemoChonkEngine::propose_draft_tokens(int64_t pending_token
     }
     if (!impl_->draft)
         throw std::runtime_error("no NemoChonk MTP or prompt-lookup drafter matched");
+    static const bool prof_draft = []() {
+        const char* p = std::getenv("NEFON_NEMOCHONK_PROFILE");
+        return p != nullptr && p[0] != '\0' && p[0] != '0';
+    }();
+    static uint64_t prof_d_calls = 0;
+    static double prof_d_sync_ms = 0.0, prof_d_prop_ms = 0.0;
+    const auto td0 = std::chrono::steady_clock::now();
     impl_->sync_draft_from_trunk();
+    const auto td1 = std::chrono::steady_clock::now();
 
     const auto saved = impl_->draft->snapshot();
     try {
@@ -2666,6 +2679,19 @@ std::vector<int64_t> NemoChonkEngine::propose_draft_tokens(int64_t pending_token
             result = impl_->draft->propose_tokens(pending_token, trunk_hidden, count, draft_logits);
         }
         impl_->draft->restore(saved);
+        if (prof_draft) {
+            const auto td2 = std::chrono::steady_clock::now();
+            prof_d_sync_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+            prof_d_prop_ms += std::chrono::duration<double, std::milli>(td2 - td1).count();
+            if ((++prof_d_calls % 50) == 0) {
+                std::fprintf(stderr, "[PROFILE] draft(k=%d) n=%llu sync=%.2fms propose=%.2fms\n",
+                             count, static_cast<unsigned long long>(prof_d_calls),
+                             prof_d_sync_ms / 50.0, prof_d_prop_ms / 50.0);
+                std::fflush(stderr);
+                prof_d_sync_ms = 0.0;
+                prof_d_prop_ms = 0.0;
+            }
+        }
         return result;
     } catch (...) {
         impl_->draft->restore(saved);

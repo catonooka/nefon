@@ -146,6 +146,123 @@ __global__ __launch_bounds__(256) void nemochonk_router_topk_kernel(
     }
 }
 
+// Opt-in GPU-side tail-only cache-steered routing (PSR):
+// Protects top [0, protect_top) experts unconditionally; substitutes cold tail
+// misses with highest-scoring resident experts within relative threshold `tau`
+// using each substitute's TRUE router probability, then renormalizes weights.
+__global__ void nemochonk_router_psr_kernel(
+    const float* __restrict__ logits, const float* __restrict__ exp_b,
+    const int32_t* __restrict__ layer_map,
+    int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
+    int E, int K, bool bias_on_logits, float scale,
+    int protect_top, float tau) {
+    __shared__ float s_score[kMaxRouterE];
+    __shared__ float s_prob[kMaxRouterE];
+    __shared__ uint8_t s_res[kMaxRouterE];
+    __shared__ uint8_t s_taken[kMaxRouterE];
+    __shared__ int32_t s_ids[kMaxRouterK];
+    __shared__ float s_probs[kMaxRouterK];
+    __shared__ float r_score[256];
+    __shared__ int32_t r_id[256];
+    __shared__ int s_has_cold;
+
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(m) * E;
+
+    for (int e = tid; e < E; e += 256) {
+        const float z = row[e];
+        const float p = (z >= 0.0f)
+            ? 1.0f / (1.0f + expf(-z))
+            : expf(z) / (1.0f + expf(z));
+        s_prob[e] = p;
+        s_score[e] = (bias_on_logits ? z : p) + (exp_b ? exp_b[e] : 0.0f);
+        s_res[e] = (layer_map[e] >= 0) ? 1u : 0u;
+        s_taken[e] = 0u;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int cold = 0;
+        for (int k = 0; k < K; ++k) {
+            const int32_t id = out_ids[static_cast<size_t>(m) * K + k];
+            s_ids[k] = id;
+            s_probs[k] = (id >= 0 && id < E) ? s_prob[id] : 0.0f;
+            if (id >= 0 && id < E) {
+                s_taken[id] = 1u;
+                if (k >= protect_top && !s_res[id]) ++cold;
+            }
+        }
+        s_has_cold = cold;
+    }
+    __syncthreads();
+
+    if (s_has_cold == 0 || protect_top >= K) return;
+
+    int replaced = 0;
+    for (int j = K - 1; j >= protect_top; --j) {
+        const int32_t cold_id = s_ids[j];
+        if (cold_id < 0 || cold_id >= E || s_res[cold_id]) continue;
+
+        const float cold_score = s_score[cold_id];
+        const float cold_prob = s_prob[cold_id];
+        const float min_score = (cold_score >= 0.0f)
+            ? cold_score * (1.0f - tau)
+            : cold_score * (1.0f + tau);
+        const float min_prob = cold_prob * (1.0f - tau);
+
+        float best_s = -3.402823466e+38f;
+        int32_t best_e = -1;
+        for (int e = tid; e < E; e += 256) {
+            if (!s_res[e] || s_taken[e]) continue;
+            const float sc = s_score[e];
+            const float pr = s_prob[e];
+            if (sc >= min_score && pr >= min_prob && pr > 0.0f) {
+                if (best_e < 0 || sc > best_s || (sc == best_s && e < best_e)) {
+                    best_s = sc;
+                    best_e = e;
+                }
+            }
+        }
+        r_score[tid] = best_s;
+        r_id[tid] = best_e;
+        __syncthreads();
+
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                const int32_t oi = r_id[tid + stride];
+                const float os = r_score[tid + stride];
+                const int32_t ci = r_id[tid];
+                const float cs = r_score[tid];
+                if (oi >= 0 && (ci < 0 || os > cs || (os == cs && oi < ci))) {
+                    r_score[tid] = os;
+                    r_id[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0 && r_id[0] >= 0) {
+            const int32_t cand = r_id[0];
+            s_ids[j] = cand;
+            s_probs[j] = s_prob[cand];
+            s_taken[cand] = 1u;
+            ++replaced;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0 && replaced > 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += s_probs[k];
+        const float denom = fmaxf(sum, kWeightFloor);
+        for (int k = 0; k < K; ++k) {
+            out_ids[static_cast<size_t>(m) * K + k] = s_ids[k];
+            out_weights[static_cast<size_t>(m) * K + k] = s_probs[k] / denom * scale;
+        }
+    }
+}
+
 __global__ void nemochonk_router_kernel(
     const float* __restrict__ weight, const float* __restrict__ bias,
     const float* __restrict__ exp_b, const float* __restrict__ shortcut,
@@ -334,6 +451,11 @@ struct NemoChonkMoePool::State {
     uint64_t prefill_hits = 0;
     uint64_t prefill_misses = 0;
     uint64_t prefill_bytes = 0;
+
+    // Opt-in GPU-side tail-only cache-steered routing (PSR; OFF by default).
+    bool psr_enabled = false;
+    float psr_tau = 0.35f;
+    int psr_protect_top = 4;
 
     ~State() {
         if (cache.is_initialized()) cache.release();
@@ -1015,6 +1137,15 @@ void NemoChonkMoePool::begin_layer_async(int moe_layer, const float* d_shortcut,
         (s.actual_mode == NemoChonkMoePoolMode::InGraphCache && M <= 8 &&
          M * s.cfg.top_k <= kMaxUnique && M * s.cfg.top_k <= kMaxPairs);
     if (ingraph_batch) {
+        if (s.psr_enabled && s.psr_tau > 0.0f && s.psr_protect_top < s.cfg.top_k && r.E <= kMaxRouterE) {
+            nemochonk_router_psr_kernel<<<M, 256, 0, compute_stream>>>(
+                s.d_router_logits, r.d_exp_probs_b,
+                s.cache.d_map() + static_cast<size_t>(moe_layer) * r.E,
+                r.d_topk_ids, r.d_topk_w,
+                r.E, s.cfg.top_k, r.router_bias_on_logits, s.cfg.expert_weights_scale,
+                s.psr_protect_top, s.psr_tau);
+            check_cuda(cudaGetLastError(), "nemochonk router PSR");
+        }
         // Assign & async-fill ALL M tokens' deduplicated experts together so cold
         // misses for the whole verify batch overlap GDP3/MQA completely!
         s.cache.launch_assign(moe_layer, r.d_topk_ids, r.d_topk_w, M, s.cfg.top_k, compute_stream);
@@ -1113,6 +1244,13 @@ void NemoChonkMoePool::reset_directory_after_prefill(cudaStream_t stream) {
         state_->cache.prefill_borrow_active()) {
         state_->cache.end_prefill_borrow(stream);
     }
+}
+
+void NemoChonkMoePool::set_psr(bool enabled, float tau, int protect_top) {
+    if (!state_) return;
+    state_->psr_enabled = enabled && (tau > 0.0f);
+    state_->psr_tau = std::clamp(tau, 0.0f, 0.95f);
+    state_->psr_protect_top = std::max(0, protect_top);
 }
 
 NemoChonkMoeCacheStats NemoChonkMoePool::stats() {

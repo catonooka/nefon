@@ -94,13 +94,26 @@ __global__ void mtp_mqa_append_fp16_kernel(
     v_cache[off] = __float2half_rn(v[d]);
 }
 
+__global__ void mtp_mqa_append_fp16_dev_kernel(
+    const float* __restrict__ k, const float* __restrict__ v,
+    __half* __restrict__ k_cache, __half* __restrict__ v_cache,
+    const int32_t* __restrict__ d_past_len, int D) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    const int pos = *d_past_len;
+    const size_t off = static_cast<size_t>(pos) * static_cast<size_t>(D) + d;
+    k_cache[off] = __float2half_rn(k[d]);
+    v_cache[off] = __float2half_rn(v[d]);
+}
+
 // NoPE MQA attention over FP16 1-layer KV cache (works for any D <= 512,
 // supporting both dense full-prefix and sparse Lightning Indexer top-k).
 __global__ void mtp_mqa_attend_fp16_kernel(
     const float* __restrict__ q, float* __restrict__ out,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
     const int32_t* __restrict__ topk_idx,
-    int N_q, int D, int n_kv, int top_k) {
+    int N_q, int D, int n_kv_arg, int top_k,
+    const int32_t* __restrict__ d_past_len = nullptr) {
     constexpr int kBlock = 256;
     constexpr float kNegInf = -1.0e29f;
     const int head = blockIdx.x;
@@ -108,6 +121,7 @@ __global__ void mtp_mqa_attend_fp16_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int n_kv = (d_past_len != nullptr) ? (*d_past_len + 1) : n_kv_arg;
     const bool sparse = (top_k > 0 && n_kv > top_k && topk_idx != nullptr);
     const int n_keys = sparse ? top_k : n_kv;
     if (n_keys <= 0) return;
@@ -268,6 +282,8 @@ struct NemoChonkMtpDraft::Impl {
     // Activation scratch in VRAM
     int32_t* d_tok_id = nullptr;
     int32_t* d_argmax = nullptr;
+    int32_t* d_past_len = nullptr;
+    int32_t* d_draft_out = nullptr;
     float* d_prev_h = nullptr;
     float* d_emb = nullptr;
     float* d_eh = nullptr;
@@ -294,12 +310,29 @@ struct NemoChonkMtpDraft::Impl {
     float* d_hidden_normed = nullptr;
     float* d_logits = nullptr;
 
+    cudaGraph_t step_graph = nullptr;
+    cudaGraphExec_t step_graph_exec = nullptr;
+    bool step_graph_warmed = false;
+
     std::vector<float> host_hidden_normed;
     std::vector<float> host_logits;
 
     ~Impl() { release(); }
 
+    void destroy_graph() {
+        if (step_graph_exec) {
+            cudaGraphExecDestroy(step_graph_exec);
+            step_graph_exec = nullptr;
+        }
+        if (step_graph) {
+            cudaGraphDestroy(step_graph);
+            step_graph = nullptr;
+        }
+        step_graph_warmed = false;
+    }
+
     void release() {
+        destroy_graph();
         moe_pool.release();
         if (stream) {
             cudaStreamDestroy(stream);
@@ -550,6 +583,8 @@ struct NemoChonkMtpDraft::Impl {
         // 6. Activation scratch buffers
         d_tok_id = arena.alloc_typed<int32_t>(1, "mtp_tok_id");
         d_argmax = arena.alloc_typed<int32_t>(1, "mtp_argmax");
+        d_past_len = arena.alloc_typed<int32_t>(1, "mtp_past_len");
+        d_draft_out = arena.alloc_typed<int32_t>(8, "mtp_draft_out");
         d_prev_h = arena.alloc_typed<float>(H, "mtp_prev_h");
         d_emb = arena.alloc_typed<float>(H, "mtp_emb");
         d_eh = arena.alloc_typed<float>(2 * H, "mtp_eh");
@@ -748,11 +783,152 @@ struct NemoChonkMtpDraft::Impl {
         return host_logits;
     }
 
+    void forward_one_graph_body() {
+        const int H = cfg.hidden_size;
+        const int V = cfg.vocab_size;
+        const int nq = cfg.attention_query_heads;
+        const int dk = cfg.attention_key_length;
+        const int dv = cfg.attention_value_length;
+        const int di = cfg.indexer_key_length;
+        const int hi = cfg.indexer_heads;
+        const int D_lat = cfg.moe_latent_size;
+        const float rms_eps = cfg.rms_norm_eps;
+        const float idx_eps = cfg.indexer_norm_eps;
+
+        ggml_q::launch_ggml_embed_lookup(w_embd.type, w_embd.ptr, d_tok_id, d_emb, 1, H, stream);
+        nemochonk::launch_rmsnorm_f32(d_emb, d_enorm, d_eh, 1, H, rms_eps, stream);
+        nemochonk::launch_rmsnorm_f32(d_prev_h, d_hnorm, d_eh + H, 1, H, rms_eps, stream);
+        ggml_q::launch_ggml_gemv_f32(w_eh_proj.type, w_eh_proj.ptr, d_eh, d_base, H, 2 * H, stream);
+
+        nemochonk::launch_rmsnorm_f32(d_base, d_attn_norm, d_cur, 1, H, rms_eps, stream);
+        ggml_q::launch_ggml_gemv_f32(w_attn_q.type, w_attn_q.ptr, d_cur, d_q, nq * dk, H, stream);
+        ggml_q::launch_ggml_gemv_f32(w_attn_k.type, w_attn_k.ptr, d_cur, d_k, dk, H, stream);
+        ggml_q::launch_ggml_gemv_f32(w_attn_v.type, w_attn_v.ptr, d_cur, d_v, dv, H, stream);
+        ggml_q::launch_ggml_gemv_f32(w_idx_k.type, w_idx_k.ptr, d_cur, d_ik_raw, di, H, stream);
+        nemochonk::launch_layernorm_f32(d_ik_raw, d_idx_knorm_w, d_idx_knorm_b, d_ik_norm, 1, di, idx_eps, stream);
+
+        mtp_mqa_append_fp16_dev_kernel<<<(dk + 255) / 256, 256, 0, stream>>>(
+            d_k, d_v, d_kv_k, d_kv_v, d_past_len, dk);
+        HF_CUDA_CHECK(cudaGetLastError());
+        nemochonk::launch_indexer_write_k(d_ik_norm, d_idx_k_cache, 1, d_past_len, di, stream);
+
+        nemochonk::launch_layernorm_f32(d_cur, d_idx_qnorm_w, d_idx_qnorm_b, d_iq_norm, 1, H, idx_eps, stream);
+        ggml_q::launch_ggml_gemv_f32(w_idx_qb.type, w_idx_qb.ptr, d_iq_norm, d_iq, hi * di, H, stream);
+        ggml_q::launch_ggml_gemv_f32(w_idx_proj.type, w_idx_proj.ptr, d_cur, d_iw, hi, H, stream);
+        nemochonk::launch_indexer_score_and_topk(
+            d_iq, d_iw, d_idx_k_cache, d_topk_idx, d_idx_scores,
+            1, d_past_len, di, hi, cfg.indexer_top_k, stream);
+
+        const size_t attend_smem = static_cast<size_t>(std::max(1, cfg.indexer_top_k)) * sizeof(float);
+        mtp_mqa_attend_fp16_kernel<<<nq, 256, attend_smem, stream>>>(
+            d_q, d_attn_out, d_kv_k, d_kv_v, d_topk_idx, nq, dk, 0, cfg.indexer_top_k, d_past_len);
+        HF_CUDA_CHECK(cudaGetLastError());
+        nemochonk::launch_mqa_advance_past_len(d_past_len, 1, stream);
+
+        ggml_q::launch_ggml_gemv_f32(w_attn_o.type, w_attn_o.ptr, d_attn_out, d_res, H, nq * dv, stream);
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_x, d_base, static_cast<size_t>(H) * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream));
+        nemochonk::launch_vec_add_inplace(d_x, d_res, H, stream);
+
+        nemochonk::launch_rmsnorm_f32(d_x, d_ffn_norm, d_cur_ffn, 1, H, rms_eps, stream);
+        if (has_pre_exp_norm) {
+            nemochonk::launch_rmsnorm_f32(d_base, d_ffn_pre_exp_norm, d_routed_in, 1, H, rms_eps, stream);
+        } else {
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_routed_in, d_cur_ffn, static_cast<size_t>(H) * sizeof(float),
+                                          cudaMemcpyDeviceToDevice, stream));
+        }
+
+        moe_pool.begin_layer_async(0, d_routed_in, 1, stream);
+        ggml_q::launch_ggml_gemv_f32(w_latent_down.type, w_latent_down.ptr, d_routed_in, d_latent, D_lat, H, stream);
+        moe_pool.finish_decode_m1(0, d_latent, d_routed_out, false, stream);
+        nemochonk::launch_rmsnorm_f32(d_routed_out, d_routed_norm, d_routed_normed, 1, D_lat, rms_eps, stream);
+        ggml_q::launch_ggml_gemv_f32(w_latent_up.type, w_latent_up.ptr, d_routed_normed, d_moe_out, H, D_lat, stream);
+
+        ggml_q::launch_ggml_gemv_f32(w_up_shexp.type, w_up_shexp.ptr, d_cur_ffn, d_sh_up, ff_shared, H, stream);
+        nemochonk::launch_relu_clamp_sqr_inplace(d_sh_up, ff_shared, cfg.relu_clamp, stream);
+        ggml_q::launch_ggml_gemv_f32(w_down_shexp.type, w_down_shexp.ptr, d_sh_up, d_moe_out,
+                                     H, ff_shared, stream, /*add_to_y=*/true, 1.0f);
+        nemochonk::launch_vec_add_inplace(d_x, d_moe_out, H, stream);
+
+        nemochonk::launch_rmsnorm_f32(d_x, d_shared_head_norm, d_hidden_normed, 1, H, rms_eps, stream);
+        ggml_q::launch_ggml_gemv_f32(w_output.type, w_output.ptr, d_hidden_normed, d_logits, V, H, stream);
+        mtp_argmax_kernel<<<1, 256, 0, stream>>>(d_logits, V, d_argmax);
+        HF_CUDA_CHECK(cudaGetLastError());
+    }
+
     std::vector<int64_t> propose_device(int64_t pending_token, const float* d_trunk_h,
                                         int max_draft, std::vector<float>* draft_logits) {
         if (!loaded) throw std::runtime_error("MTP draft is not loaded");
         if (max_draft <= 0) return {};
         max_draft = std::min(max_draft, 7);
+
+        // Fast graphed greedy path: captures 1-step draft forward+argmax as a CUDA Graph
+        // and chains all `max_draft` steps on GPU with ZERO intermediate host syncs!
+        const bool can_graph =
+            (draft_logits == nullptr &&
+             moe_pool.mode() == nemochonk::NemoChonkMoePoolMode::Resident &&
+             cfg.indexer_top_k > 0 && cfg.indexer_top_k <= 4096 &&
+             past_len + max_draft <= max_seq &&
+             pending_token >= 0 && pending_token < cfg.vocab_size);
+        if (can_graph) {
+            const int32_t tok0 = static_cast<int32_t>(pending_token);
+            const int32_t p0 = static_cast<int32_t>(past_len);
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_id, &tok0, sizeof(tok0),
+                                          cudaMemcpyHostToDevice, stream));
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_past_len, &p0, sizeof(p0),
+                                          cudaMemcpyHostToDevice, stream));
+            if (d_trunk_h != d_prev_h) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_prev_h, d_trunk_h,
+                                              static_cast<size_t>(cfg.hidden_size) * sizeof(float),
+                                              cudaMemcpyDeviceToDevice, stream));
+            }
+            for (int step = 0; step < max_draft; ++step) {
+                if (step_graph_exec) {
+                    HF_CUDA_CHECK(cudaGraphLaunch(step_graph_exec, stream));
+                } else if (step_graph_warmed) {
+                    HF_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+                    forward_one_graph_body();
+                    cudaError_t end_err = cudaStreamEndCapture(stream, &step_graph);
+                    if (end_err == cudaSuccess && step_graph != nullptr) {
+                        cudaError_t inst_err = cudaGraphInstantiate(&step_graph_exec, step_graph, nullptr, nullptr, 0);
+                        if (inst_err == cudaSuccess && step_graph_exec != nullptr) {
+                            HF_CUDA_CHECK(cudaGraphLaunch(step_graph_exec, stream));
+                        } else {
+                            if (step_graph_exec) { cudaGraphExecDestroy(step_graph_exec); step_graph_exec = nullptr; }
+                            if (step_graph) { cudaGraphDestroy(step_graph); step_graph = nullptr; }
+                            forward_one_graph_body();
+                        }
+                    } else {
+                        (void)cudaGetLastError();
+                        if (step_graph) { cudaGraphDestroy(step_graph); step_graph = nullptr; }
+                        forward_one_graph_body();
+                    }
+                } else {
+                    forward_one_graph_body();
+                    step_graph_warmed = true;
+                }
+                ++past_len;
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_draft_out + step, d_argmax, sizeof(int32_t),
+                                              cudaMemcpyDeviceToDevice, stream));
+                if (step + 1 < max_draft) {
+                    HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_id, d_argmax, sizeof(int32_t),
+                                                  cudaMemcpyDeviceToDevice, stream));
+                    HF_CUDA_CHECK(cudaMemcpyAsync(d_prev_h, d_hidden_normed,
+                                                  static_cast<size_t>(cfg.hidden_size) * sizeof(float),
+                                                  cudaMemcpyDeviceToDevice, stream));
+                }
+            }
+            int32_t h_out[8] = {};
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_out, d_draft_out,
+                                          static_cast<size_t>(max_draft) * sizeof(int32_t),
+                                          cudaMemcpyDeviceToHost, stream));
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<int64_t> out;
+            out.reserve(static_cast<size_t>(max_draft));
+            for (int step = 0; step < max_draft; ++step) out.push_back(h_out[step]);
+            return out;
+        }
+
         if (draft_logits) {
             draft_logits->clear();
             draft_logits->reserve(static_cast<size_t>(max_draft) * static_cast<size_t>(cfg.vocab_size));
@@ -848,6 +1024,26 @@ void NemoChonkMtpDraft::ingest_trunk_states(
     impl_->host_hidden_normed.resize(H);
     HF_CUDA_CHECK(cudaMemcpyAsync(impl_->host_hidden_normed.data(), impl_->d_hidden_normed,
                                   H * sizeof(float), cudaMemcpyDeviceToHost, impl_->stream));
+    HF_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
+}
+
+void NemoChonkMtpDraft::ingest_trunk_kv_only(
+    const std::vector<int64_t>& tokens,
+    const std::vector<std::vector<float>>& previous_trunk_hidden, int m) {
+    if (!impl_->loaded) throw std::runtime_error("MTP draft is not loaded");
+    if (m < 0 || static_cast<size_t>(m) > tokens.size() ||
+        static_cast<size_t>(m) > previous_trunk_hidden.size())
+        throw std::invalid_argument("MTP trunk ingest shape mismatch");
+    if (m == 0) return;
+    const size_t H = static_cast<size_t>(impl_->cfg.hidden_size);
+    for (int i = 0; i < m; ++i) {
+        if (previous_trunk_hidden[i].size() != H)
+            throw std::invalid_argument("MTP trunk hidden shape mismatch");
+        HF_CUDA_CHECK(cudaMemcpyAsync(impl_->d_prev_h, previous_trunk_hidden[i].data(),
+                                      H * sizeof(float), cudaMemcpyHostToDevice, impl_->stream));
+        impl_->ingest_kv_only_gpu(tokens[i], impl_->d_prev_h);
+    }
+    // Wait only if host memory might be freed immediately after return (unpinned H2D).
     HF_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
 }
 
