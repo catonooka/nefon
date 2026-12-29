@@ -29,6 +29,7 @@ struct NemoChonkEngineOptions {
     int moe_cache_capacity = 32;
     int encoder_layers = 0;
     int encoder_experts = 0;
+    int max_batch_slots = 1;  // independent continuous-batching slots (1..4)
     std::string draft_model_path;
     int draft_k = 2;
     bool ngram_draft = true;
@@ -104,6 +105,18 @@ public:
     int decode_step(int64_t token, std::atomic_bool& cancel);
     int decode_greedy(int64_t token, std::atomic_bool& cancel);
 
+    // Independent slot API.  Slot zero is also the default single-slot path;
+    // the other slots retain their own recurrent, MQA/Indexer and token state.
+    int prefill_slot(int slot, const std::vector<int64_t>& tokens, std::atomic_bool& cancel);
+    int decode_step_slot(int slot, int64_t token, std::atomic_bool& cancel);
+    int decode_greedy_slot(int slot, int64_t token, std::atomic_bool& cancel);
+    int decode_batch(const std::vector<int>& slot_ids,
+                     const std::vector<int64_t>& tokens,
+                     std::vector<std::vector<float>>& out_logits,
+                     std::atomic_bool& cancel);
+    void reset_slot(int slot);
+    int max_batch_slots() const;
+
     // Prompt-lookup draft and lossless speculative verification.  The pending
     // token is not committed; verify commits pending + accepted draft tokens only.
     std::vector<int64_t> lookup_ngram_draft(int64_t pending_token, int max_draft,
@@ -124,6 +137,7 @@ public:
 
     const Stats& stats() const;
     int64_t seq_len() const;
+    int64_t seq_len(int slot) const;
     bool loaded() const;
 
     void set_tenant_salt(uint64_t salt, uint64_t salt_hi = 0);
@@ -131,7 +145,9 @@ public:
     bool restore_session(const std::string& dir = {});
     bool load_session(const std::string& dir = {}) { return restore_session(dir); }
     const std::vector<float>& logits_cpu() const;
+    const std::vector<float>& logits_cpu(int slot) const;
     const std::vector<float>& last_hidden_normed_device() const;
+    const std::vector<float>& last_hidden_normed_device(int slot) const;
 
 private:
     struct Impl;

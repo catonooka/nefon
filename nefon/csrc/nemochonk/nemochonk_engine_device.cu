@@ -686,6 +686,13 @@ __global__ void nemo_small_forward_kernel(const DeviceTensorDesc* descs,
         layer_name(norm, layer, "attn_norm", ".weight");
         hc_read_device(descs, count, weights, name, norm, streams, cur,
                        rt->hidden_size, rt->stream_count, rt->rms_eps);
+        if (li.flags & 8) {
+            layer_name(name, layer, "hc_moe_read", ".weight");
+            layer_name(norm, layer, "ffn_pre_exp_norm", ".weight");
+            hc_read_device(descs, count, weights, name, norm, streams,
+                           shortcut, rt->hidden_size, rt->stream_count,
+                           rt->rms_eps);
+        }
         if (li.flags & 2) gdp3_device(descs, count, weights, rt, layer, cur);
         else mqa_device(descs, count, weights, rt, layer, cur);
         layer_name(name, layer, "hc_attn_mix", ".weight");
@@ -699,11 +706,6 @@ __global__ void nemo_small_forward_kernel(const DeviceTensorDesc* descs,
             hc_read_device(descs, count, weights, name, norm, streams, cur,
                            rt->hidden_size, rt->stream_count, rt->rms_eps);
             if (li.flags & 8) {
-                layer_name(name, layer, "hc_moe_read", ".weight");
-                layer_name(norm, layer, "ffn_pre_exp_norm", ".weight");
-                hc_read_device(descs, count, weights, name, norm, streams,
-                               shortcut, rt->hidden_size, rt->stream_count,
-                               rt->rms_eps);
                 moe_device(descs, count, weights, rt, layer, cur, shortcut);
                 for (int i = threadIdx.x; i < rt->hidden_size; i += blockDim.x)
                     ffn[i] = shared_at(kProj)[i];

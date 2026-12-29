@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -444,6 +445,72 @@ struct NemoChonkMoePool::State {
         (void)r;
     }
 
+    void finish_resident_batch(int index, const float* latent, float* out, int M,
+                               __nv_bfloat16* bf16_scratch, float* f32_scratch,
+                               cublasHandle_t cublas, bool add_to_y, cudaStream_t stream) {
+        auto& r = layer(index);
+        if (M <= 0 || M > kMaxTokens || M * cfg.top_k > kMaxPairs)
+            throw std::runtime_error("NemoChonkMoePool: resident batch exceeds dispatch bounds");
+        if (!add_to_y) {
+            check_cuda(cudaMemsetAsync(out, 0, static_cast<size_t>(M) * r.H * sizeof(float), stream),
+                       "resident batch output clear");
+        }
+        std::vector<int32_t> h_ids(static_cast<size_t>(M) * cfg.top_k);
+        std::vector<float> h_w(h_ids.size());
+        check_cuda(cudaMemcpyAsync(h_ids.data(), pending_ids[index],
+                                   h_ids.size() * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream), "resident batch ids D2H");
+        check_cuda(cudaMemcpyAsync(h_w.data(), pending_w[index],
+                                   h_w.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream), "resident batch weights D2H");
+        check_cuda(cudaStreamSynchronize(stream), "resident batch routing sync");
+
+        std::map<int, std::vector<std::pair<int, float>>> grouped;
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < cfg.top_k; ++k) {
+                const int e = h_ids[static_cast<size_t>(m) * cfg.top_k + k];
+                if (e >= 0 && e < r.E)
+                    grouped[e].push_back({m, h_w[static_cast<size_t>(m) * cfg.top_k + k]});
+            }
+        }
+        std::vector<int32_t> flat_idx;
+        std::vector<float> flat_w;
+        std::vector<int> offsets(r.E, 0), counts(r.E, 0);
+        flat_idx.reserve(h_ids.size());
+        flat_w.reserve(h_w.size());
+        for (const auto& entry : grouped) {
+            const int e = entry.first;
+            offsets[e] = static_cast<int>(flat_idx.size());
+            counts[e] = static_cast<int>(entry.second.size());
+            for (const auto& pair : entry.second) {
+                flat_idx.push_back(pair.first);
+                flat_w.push_back(pair.second);
+            }
+        }
+        if (flat_idx.empty()) return;
+        check_cuda(cudaMemcpyAsync(d_prefill_idx, flat_idx.data(),
+                                   flat_idx.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream), "resident batch indices H2D");
+        check_cuda(cudaMemcpyAsync(d_prefill_w, flat_w.data(),
+                                   flat_w.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream), "resident batch weights H2D");
+        check_cuda(cudaStreamSynchronize(stream), "resident batch dispatch sync");
+        for (const auto& entry : grouped) {
+            const int e = entry.first;
+            const int off = offsets[e];
+            const int cnt = counts[e];
+            const size_t slot = static_cast<size_t>(index) * r.E + e;
+            const uint8_t* up = bank_up + slot * layout.up_stride;
+            const uint8_t* down = bank_down + slot * layout.down_stride;
+            ggml_q::launch_ggml_moe_expert_multi_m_relu2(
+                r.up_type, up, r.down_type, down,
+                latent, out, d_prefill_idx + off, d_prefill_w + off,
+                cnt, r.D, r.ff, bf16_scratch, f32_scratch, cublas, stream);
+        }
+        resident_stats_kernel<<<1, 1, 0, stream>>>(d_lookups, d_hits, M, cfg.top_k);
+        check_cuda(cudaGetLastError(), "resident batch stats");
+    }
+
     void finish_prefill(int index, const float* latent, float* out, int M,
                         __nv_bfloat16* bf16_scratch, float* f32_scratch,
                         cublasHandle_t cublas, bool add_to_y, cudaStream_t stream) {
@@ -813,6 +880,11 @@ void NemoChonkMoePool::finish_layer(int moe_layer, const float* d_latent,
         }
         s.finish_prefill(moe_layer, d_latent, d_routed_out, M,
                          d_bf16_scratch, d_f32_scratch, cublas, add_to_y, compute_stream);
+    } else if (s.actual_mode == NemoChonkMoePoolMode::Resident &&
+               d_bf16_scratch && d_f32_scratch && cublas) {
+        s.finish_resident_batch(moe_layer, d_latent, d_routed_out, M,
+                                d_bf16_scratch, d_f32_scratch, cublas,
+                                add_to_y, compute_stream);
     } else {
         s.finish_sequential(moe_layer, d_latent, d_routed_out, M, add_to_y, compute_stream);
     }

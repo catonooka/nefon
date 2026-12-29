@@ -1887,6 +1887,34 @@ void ggml_moe_gate_up_silu_small_m_same_kernel(
     }
 }
 
+__device__ __forceinline__ double shfl_down_f64(double v, int delta) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    uint32_t lo = static_cast<uint32_t>(bits);
+    uint32_t hi = static_cast<uint32_t>(bits >> 32);
+    lo = __shfl_down_sync(0xFFFFFFFFu, lo, delta);
+    hi = __shfl_down_sync(0xFFFFFFFFu, hi, delta);
+    bits = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+    double out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+__device__ __forceinline__ double dot_group32_mxfp4_f64(
+    const uint8_t* __restrict__ row, int g32, const float* __restrict__ x32)
+{
+    const uint8_t* b = row + size_t(g32) * 17;
+    const double d = static_cast<double>(e8m0_to_fp32_half(b[0]));
+    const uint8_t* qs = b + 1;
+    double acc = 0.0;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        acc += static_cast<double>(d_kvalues_mxfp4[qs[j] & 0x0Fu]) * static_cast<double>(x32[j]);
+        acc += static_cast<double>(d_kvalues_mxfp4[qs[j] >> 4]) * static_cast<double>(x32[j + 16]);
+    }
+    return d * acc;
+}
+
 template <uint32_t TYPE>
 __global__ __launch_bounds__(128)
 void ggml_moe_proj_small_m_kernel(
@@ -1905,17 +1933,27 @@ void ggml_moe_proj_small_m_kernel(
     const float* xt = x_f32 + size_t(tok_idx[t]) * size_t(H);
     const uint8_t* w_row = W + size_t(row) * rbytes;
     const int ng = H >> 5;
-    float acc = 0.0f;
-    for (int g = lane; g < ng; g += 32) acc += dot_group32<TYPE>(w_row, g, xt + (g << 5));
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    float acc_f32 = 0.0f;
+    if constexpr (TYPE == uint32_t(GgmlType::MXFP4)) {
+        double acc = 0.0;
+        for (int g = lane; g < ng; g += 32) acc += dot_group32_mxfp4_f64(w_row, g, xt + (g << 5));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += shfl_down_f64(acc, off);
+        acc_f32 = static_cast<float>(acc);
+    } else {
+        float acc = 0.0f;
+        for (int g = lane; g < ng; g += 32) acc += dot_group32<TYPE>(w_row, g, xt + (g << 5));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        acc_f32 = acc;
+    }
     if (lane == 0) {
         const size_t idx = size_t(t) * size_t(FF) + size_t(row);
         if (mul_silu) {
             const float gv = out_f32[idx];
-            out_f32[idx] = (gv / (1.0f + __expf(-gv))) * acc;
+            out_f32[idx] = (gv / (1.0f + __expf(-gv))) * acc_f32;
         } else {
-            out_f32[idx] = acc;
+            out_f32[idx] = acc_f32;
         }
     }
 }
@@ -1939,12 +1977,22 @@ void ggml_moe_down_scatter_small_m_kernel(
     const uint8_t* w_row = down_w + size_t(row) * rbytes;
     const float* in_t = inter_f32 + size_t(t) * size_t(FF);
     const int ng = FF >> 5;
-    float acc = 0.0f;
-    for (int g = lane; g < ng; g += 32) acc += dot_group32<TYPE>(w_row, g, in_t + (g << 5));
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    float acc_f32 = 0.0f;
+    if constexpr (TYPE == uint32_t(GgmlType::MXFP4)) {
+        double acc = 0.0;
+        for (int g = lane; g < ng; g += 32) acc += dot_group32_mxfp4_f64(w_row, g, in_t + (g << 5));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += shfl_down_f64(acc, off);
+        acc_f32 = static_cast<float>(acc);
+    } else {
+        float acc = 0.0f;
+        for (int g = lane; g < ng; g += 32) acc += dot_group32<TYPE>(w_row, g, in_t + (g << 5));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        acc_f32 = acc;
+    }
     if (lane == 0) {
-        y_out_f32[size_t(tok_idx[t]) * size_t(H) + size_t(row)] += tok_w[t] * acc;
+        y_out_f32[size_t(tok_idx[t]) * size_t(H) + size_t(row)] += tok_w[t] * acc_f32;
     }
 }
 

@@ -205,6 +205,7 @@ if(BUILD_TESTING)
             tests/test_nemochonk_config_and_cache.cu
             tests/test_nemochonk_engine_synthetic.cu
             tests/test_nemochonk_mtp_spec.cu
+            tests/test_nemochonk_batch_decode.cu
             tests/test_nemochonk_prefix_photon.cu
             tests/test_nemochonk_moe_pool.cu
             tests/test_nemochonk_hc_ffn.cu
@@ -314,6 +315,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_mtp_spec PRIVATE nefon_core)
     add_test(NAME nemochonk_mtp_spec COMMAND test_nemochonk_mtp_spec)
     set_tests_properties(nemochonk_mtp_spec PROPERTIES LABELS "gpu" TIMEOUT 300)
+    # NemoChonk independent continuous-batching slots and slot recycling.
+    add_executable(test_nemochonk_batch_decode tests/test_nemochonk_batch_decode.cu)
+    target_link_libraries(test_nemochonk_batch_decode PRIVATE nefon_core)
+    add_test(NAME nemochonk_batch_decode COMMAND test_nemochonk_batch_decode)
+    set_tests_properties(nemochonk_batch_decode PROPERTIES LABELS "gpu" TIMEOUT 300)
     # NemoChonk synthetic three-tier prefix/session/PHOTON state (CPU path, < 48 MiB VRAM).
     add_executable(test_nemochonk_prefix_photon tests/test_nemochonk_prefix_photon.cu)
     target_link_libraries(test_nemochonk_prefix_photon PRIVATE nefon_core)

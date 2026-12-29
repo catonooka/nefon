@@ -2,6 +2,9 @@
 
 #include "nemochonk_draft.hpp"
 #include "nemochonk_engine_device.cuh"
+#include "nemochonk_moe.cuh"
+#include "mapped_host_store.cuh"
+#include "arena_allocator.cuh"
 #include "ggml_quants.cuh"
 #include "gguf_loader.hpp"
 #include "nemochonk_config.hpp"
@@ -18,6 +21,7 @@
 #include <iostream>
 #include <limits>
 #include <list>
+#include <map>
 #include <numeric>
 #include <random>
 #include <set>
@@ -29,6 +33,11 @@
 
 namespace hf {
 namespace {
+
+inline void check_cuda(cudaError_t status, const char* what) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
+}
 
 inline float sigmoid(float x) {
     if (x >= 0.0f) return 1.0f / (1.0f + std::exp(-x));
@@ -114,6 +123,52 @@ struct NemoChonkEngine::Impl {
         int photon_tail = 0;
         int photon_c = 1;
     };
+
+    struct BatchItem {
+        int slot = 0;
+        int64_t token = 0;
+        Snapshot snap;
+        std::vector<GdpState> gdp;
+        std::vector<MqaState> mqa;
+        std::vector<float> streams;
+        std::vector<float> hidden;
+        std::vector<float> logits;
+        int64_t sequence = 0;
+        int64_t kv_len = 0;
+    };
+
+    struct BatchMoeState {
+        std::unique_ptr<StaticGpuArena> arena;
+        nemochonk::NemoChonkMoePool pool;
+        cudaStream_t stream = nullptr;
+        cublasHandle_t cublas = nullptr;
+        float* d_shortcut = nullptr;
+        float* d_latent = nullptr;
+        float* d_routed = nullptr;
+        __nv_bfloat16* d_bf16 = nullptr;
+        float* d_f32 = nullptr;
+        int max_batch = 0;
+        size_t vram_bytes = 0;
+        std::vector<int> layer_map;
+        ~BatchMoeState() {
+            pool.release();
+            if (d_shortcut) cudaFree(d_shortcut);
+            if (d_latent) cudaFree(d_latent);
+            if (d_routed) cudaFree(d_routed);
+            if (d_bf16) cudaFree(d_bf16);
+            if (d_f32) cudaFree(d_f32);
+            if (cublas) cublasDestroy(cublas);
+            if (stream) cudaStreamDestroy(stream);
+        }
+    };
+    std::unique_ptr<BatchMoeState> batch_moe;
+    bool batch_moe_attempted = false;
+    size_t base_vram_bytes = 0;
+    // The engine's traditional members always describe active_slot.  The
+    // remaining snapshots are the independent continuous-batching state pool.
+    int active_slot = 0;
+    std::vector<Snapshot> batch_slots;
+
     struct CacheEntry {
         Hash128 key;
         int64_t prefix_len = 0;
@@ -387,6 +442,61 @@ struct NemoChonkEngine::Impl {
         return true;
     }
 
+    void initialize_batch_slots() {
+        options.max_batch_slots = std::clamp(options.max_batch_slots, 1, 4);
+        const int count = options.max_batch_slots;
+        batch_slots.assign(static_cast<size_t>(count), Snapshot{});
+        // Materialize every slot from a clean state.  The device has one
+        // physical state arena; switching slots imports/exports the snapshot,
+        // so existing single-slot graph and speculative paths remain intact.
+        for (int slot = 0; slot < count; ++slot) {
+            active_slot = slot;
+            fresh_state();
+            batch_slots[static_cast<size_t>(slot)] = capture_snapshot();
+        }
+        active_slot = 0;
+        if (!restore_snapshot(batch_slots[0]))
+            throw std::runtime_error("failed to initialize NemoChonk slot pool");
+    }
+
+    void sync_active_slot() {
+        if (active_slot >= 0 && active_slot < static_cast<int>(batch_slots.size()))
+            batch_slots[static_cast<size_t>(active_slot)] = capture_snapshot();
+    }
+
+    void switch_slot(int slot) {
+        if (slot < 0 || slot >= static_cast<int>(batch_slots.size()))
+            throw std::invalid_argument("NemoChonk slot out of range");
+        if (slot == active_slot) return;
+        sync_active_slot();
+        active_slot = slot;
+        if (!restore_snapshot(batch_slots[static_cast<size_t>(slot)]))
+            throw std::runtime_error("failed to restore NemoChonk slot");
+    }
+
+    void check_slot(int slot) const {
+        if (!is_loaded) throw std::runtime_error("NemoChonk engine is not loaded");
+        if (slot < 0 || slot >= static_cast<int>(batch_slots.size()))
+            throw std::invalid_argument("NemoChonk slot out of range");
+    }
+
+    struct SlotGuard {
+        Impl* self;
+        int prev_slot;
+        explicit SlotGuard(Impl* impl, int slot)
+            : self(impl), prev_slot(impl->active_slot) {
+            self->switch_slot(slot);
+        }
+        ~SlotGuard() {
+            try {
+                self->sync_active_slot();
+                self->switch_slot(prev_slot);
+            } catch (...) {
+                // The operation's original result/exception takes precedence.
+            }
+        }
+    };
+
     void sync_draft_from_trunk() {
         if (!draft) return;
         const size_t total = tokens.size();
@@ -523,6 +633,82 @@ struct NemoChonkEngine::Impl {
         }
     }
 
+    // Continuous batching uses a real M=B GEMM, rather than calling the
+    // single-row GEMV once per slot.  The quantized row is dequantized once
+    // and then shared by every active row.  `active` is useful for the sparse
+    // indexer path, where only some slots need an additional projection.
+    void linear_batch(const std::string& name,
+                      const std::vector<std::vector<float>>& xs,
+                      std::vector<std::vector<float>>& ys,
+                      const std::vector<int>* active = nullptr) const {
+        const auto& t = info(name);
+        const int k = cols(t);
+        const int n = rows(t);
+        std::vector<int> all(xs.size());
+        std::iota(all.begin(), all.end(), 0);
+        const std::vector<int>& rows_to_compute = active ? *active : all;
+        for (int b : rows_to_compute) {
+            if (b < 0 || b >= static_cast<int>(xs.size()) ||
+                b >= static_cast<int>(ys.size()) ||
+                static_cast<int>(xs[b].size()) != k)
+                throw std::runtime_error("batched linear input/output size mismatch: " + name);
+            ys[b].assign(static_cast<size_t>(n), 0.0f);
+        }
+        const uint8_t* base = static_cast<const uint8_t*>(raw(name));
+        const size_t rb = ggml_q::row_bytes(t.type, k);
+        if (rb == 0) throw std::runtime_error("unsupported batched linear tensor type: " + name);
+        std::vector<float> w(static_cast<size_t>(k));
+        for (int r = 0; r < n; ++r) {
+            const uint8_t* row = base + static_cast<size_t>(r) * rb;
+            if (t.type == uint32_t(GgmlType::F32) && (k & 31) != 0) {
+                const float* fw = reinterpret_cast<const float*>(row);
+                std::copy(fw, fw + k, w.begin());
+            } else {
+                ggml_q::dequant_row_cpu(t.type, row, w.data(), k);
+            }
+            for (int b : rows_to_compute) {
+                double sum = 0.0;
+                const std::vector<float>& x = xs[b];
+                for (int j = 0; j < k; ++j) sum += double(w[j]) * double(x[j]);
+                ys[b][r] = static_cast<float>(sum);
+            }
+        }
+    }
+
+    // Group rows by expert before entering this function.  Each weight row is
+    // read once for the whole group, which is the CPU counterpart of the M=B
+    // expert grouping performed by NemoChonkMoePool on the GPU path.
+    void expert_linear_batch(const std::string& name, int expert,
+                             const std::vector<std::vector<float>>& xs,
+                             std::vector<std::vector<float>>& ys,
+                             const std::vector<int>& active) const {
+        const auto& t = info(name);
+        if (t.dims.size() != 3) throw std::runtime_error("expert tensor must be 3D: " + name);
+        const int k = static_cast<int>(t.dims[0]);
+        const int n = static_cast<int>(t.dims[1]);
+        const int ecount = static_cast<int>(t.dims[2]);
+        if (expert < 0 || expert >= ecount) throw std::runtime_error("expert id outside tensor: " + name);
+        const uint8_t* base = static_cast<const uint8_t*>(raw(name));
+        const size_t rb = ggml_q::row_bytes(t.type, k);
+        if (rb == 0) throw std::runtime_error("unsupported expert tensor type: " + name);
+        base += static_cast<size_t>(expert) * static_cast<size_t>(n) * rb;
+        for (int b : active) {
+            if (b < 0 || b >= static_cast<int>(xs.size()) ||
+                static_cast<int>(xs[b].size()) != k)
+                throw std::runtime_error("expert batched input size mismatch: " + name);
+            ys[b].assign(static_cast<size_t>(n), 0.0f);
+        }
+        std::vector<float> w(static_cast<size_t>(k));
+        for (int r = 0; r < n; ++r) {
+            ggml_q::dequant_row_cpu(t.type, base + static_cast<size_t>(r) * rb, w.data(), k);
+            for (int b : active) {
+                double sum = 0.0;
+                for (int j = 0; j < k; ++j) sum += double(w[j]) * double(xs[b][j]);
+                ys[b][r] = static_cast<float>(sum);
+            }
+        }
+    }
+
     void expert_linear(const std::string& name, int expert,
                        const std::vector<float>& x, std::vector<float>& y) const {
         const auto& t = info(name);
@@ -632,7 +818,13 @@ struct NemoChonkEngine::Impl {
         }
     }
 
-    std::vector<float> gdp_forward(int layer, const std::vector<float>& x) {
+    struct GdpProjection {
+        std::vector<float> q, k, val, gate, alpha, beta;
+    };
+
+    std::vector<float> gdp_forward(int layer, const std::vector<float>& x,
+                                   const GdpProjection* pre = nullptr,
+                                   bool defer_output = false) {
         const std::string p = "blk." + std::to_string(layer) + ".";
         const int groups = cfg.ssm_groups;
         const int d = cfg.ssm_key_size;
@@ -640,12 +832,17 @@ struct NemoChonkEngine::Impl {
         const int r = cfg.ssm_householder_count;
         const int channels = cfg.gdp3_conv_channels();
         std::vector<float> q, k, val, gate, alpha, beta;
-        linear(p + "attn_q.weight", x, q);
-        linear(p + "attn_k.weight", x, k);
-        linear(p + "attn_v.weight", x, val);
-        linear(p + "attn_gate.weight", x, gate);
-        linear(p + "ssm_alpha.weight", x, alpha);
-        linear(p + "ssm_beta.weight", x, beta);
+        if (pre) {
+            q = pre->q; k = pre->k; val = pre->val;
+            gate = pre->gate; alpha = pre->alpha; beta = pre->beta;
+        } else {
+            linear(p + "attn_q.weight", x, q);
+            linear(p + "attn_k.weight", x, k);
+            linear(p + "attn_v.weight", x, val);
+            linear(p + "attn_gate.weight", x, gate);
+            linear(p + "ssm_alpha.weight", x, alpha);
+            linear(p + "ssm_beta.weight", x, beta);
+        }
         std::vector<float> qkv;
         qkv.reserve(q.size() + k.size() + val.size());
         qkv.insert(qkv.end(), q.begin(), q.end());
@@ -716,12 +913,20 @@ struct NemoChonkEngine::Impl {
             const float scale = 1.0f / std::sqrt(static_cast<float>(mean) + cfg.rms_norm_eps);
             for (int j = 0; j < v; ++j) out[size_t(g) * v + j] *= scale * sn[size_t(g) * v + j];
         }
+        if (defer_output) return out;
         std::vector<float> result;
         linear(p + "attn_output.weight", out, result);
         return result;
     }
 
-    std::vector<float> mqa_forward(int layer, const std::vector<float>& x) {
+    struct MqaProjection {
+        std::vector<float> q, k, v, ik, ikn, qnorm, qi, iw;
+        bool sparse = false;
+    };
+
+    std::vector<float> mqa_forward(int layer, const std::vector<float>& x,
+                                   const MqaProjection* pre = nullptr,
+                                   bool defer_output = false) {
         const std::string p = "blk." + std::to_string(layer) + ".";
         const int nq = cfg.attention_query_heads;
         const int nkv = cfg.layers[layer].n_head_kv;
@@ -730,9 +935,13 @@ struct NemoChonkEngine::Impl {
         const int di = cfg.indexer_key_length;
         const int hi = cfg.indexer_heads;
         std::vector<float> q, k, v;
-        linear(p + "attn_q.weight", x, q);
-        linear(p + "attn_k.weight", x, k);
-        linear(p + "attn_v.weight", x, v);
+        if (pre) {
+            q = pre->q; k = pre->k; v = pre->v;
+        } else {
+            linear(p + "attn_q.weight", x, q);
+            linear(p + "attn_k.weight", x, k);
+            linear(p + "attn_v.weight", x, v);
+        }
         auto& state = mqa[layer];
         // Each layer owns its KV length.  Exact execution has sequence == pos;
         // PHOTON layers may deliberately have different compressed lengths.
@@ -756,19 +965,27 @@ struct NemoChonkEngine::Impl {
 
         // The indexer K write is unconditional, including the dense path.
         std::vector<float> ik, ikn;
-        linear(p + "indexer.attn_k.weight", x, ik);
-        layer_norm(ik, p + "indexer.k_norm.weight", p + "indexer.k_norm.bias",
-                   cfg.indexer_norm_eps, ikn);
+        if (pre) {
+            ik = pre->ik; ikn = pre->ikn;
+        } else {
+            linear(p + "indexer.attn_k.weight", x, ik);
+            layer_norm(ik, p + "indexer.k_norm.weight", p + "indexer.k_norm.bias",
+                       cfg.indexer_norm_eps, ikn);
+        }
         state.indexer_k.resize((pos + 1) * idx_width, 0.0f);
         std::copy(ikn.begin(), ikn.end(), state.indexer_k.begin() + pos * idx_width);
         const int n_kv = static_cast<int>(pos) + 1;
         std::vector<std::vector<int>> selected;
         if (n_kv > cfg.indexer_top_k) {
             std::vector<float> qnorm, qi, iw;
-            layer_norm(x, p + "indexer.q_norm.weight", p + "indexer.q_norm.bias",
-                       cfg.indexer_norm_eps, qnorm);
-            linear(p + "indexer.attn_q_b.weight", qnorm, qi);
-            linear(p + "indexer.proj.weight", x, iw);
+            if (pre && pre->sparse) {
+                qnorm = pre->qnorm; qi = pre->qi; iw = pre->iw;
+            } else {
+                layer_norm(x, p + "indexer.q_norm.weight", p + "indexer.q_norm.bias",
+                           cfg.indexer_norm_eps, qnorm);
+                linear(p + "indexer.attn_q_b.weight", qnorm, qi);
+                linear(p + "indexer.proj.weight", x, iw);
+            }
             const float iscale = 1.0f / std::sqrt(static_cast<float>(di * hi));
             for (int h = 0; h < hi; ++h) iw[h] *= iscale;
             selected.resize(1);
@@ -830,6 +1047,7 @@ struct NemoChonkEngine::Impl {
                     attended[h * dv + d] += probs[j] * state.v[(static_cast<size_t>(past) * nkv + kh) * dv + d];
             }
         }
+        if (defer_output) return attended;
         std::vector<float> result;
         linear(p + "attn_output.weight", attended, result);
         return result;
@@ -889,6 +1107,435 @@ struct NemoChonkEngine::Impl {
         linear(p + "ffn_down_shexp.weight", shared_act, shared);
         for (size_t i = 0; i < projected.size(); ++i) shared[i] += projected[i];
         return shared;
+    }
+
+    // Execute one layer for all slots in lockstep.  Slot-local GDP/MQA state
+    // updates remain independent, while every projection is an M=B GEMM and
+    // the output projection is likewise shared by the whole batch.
+    void forward_layer_batch(std::vector<BatchItem>& items, int layer) {
+        const int B = static_cast<int>(items.size());
+        const auto& spec = cfg.layers[layer];
+        const std::string p = "blk." + std::to_string(layer) + ".";
+        std::vector<std::vector<float>> cur(B), shortcut(B);
+        for (int b = 0; b < B; ++b) {
+            cur[b] = read(p, "attn", "attn_norm.weight", items[b].streams);
+            if (spec.has_moe) shortcut[b] = read(p, "moe", "ffn_pre_exp_norm.weight", items[b].streams);
+        }
+
+        std::vector<std::vector<float>> mixed(B), attn_out(B);
+        if (spec.has_mqa) {
+            std::vector<MqaProjection> pre(B);
+            std::vector<std::vector<float>> xs(B), q(B), k(B), v(B), ik(B), ikn(B);
+            for (int b = 0; b < B; ++b) xs[b] = cur[b];
+            linear_batch(p + "attn_q.weight", xs, q);
+            linear_batch(p + "attn_k.weight", xs, k);
+            linear_batch(p + "attn_v.weight", xs, v);
+            linear_batch(p + "indexer.attn_k.weight", xs, ik);
+            std::vector<int> sparse;
+            for (int b = 0; b < B; ++b) {
+                pre[b].q = std::move(q[b]); pre[b].k = std::move(k[b]); pre[b].v = std::move(v[b]);
+                pre[b].ik = std::move(ik[b]);
+                layer_norm(pre[b].ik, p + "indexer.k_norm.weight", p + "indexer.k_norm.bias",
+                           cfg.indexer_norm_eps, pre[b].ikn);
+                const auto& layer_cfg = cfg.layers[layer];
+                const size_t width = static_cast<size_t>(layer_cfg.n_head_kv) *
+                                     static_cast<size_t>(cfg.attention_key_length);
+                const auto& state = items[b].mqa[layer];
+                if (width != 0 && state.k.size() % width != 0)
+                    throw std::runtime_error("invalid MQA K cache while preparing batch");
+                const int64_t pos = width == 0 ? items[b].sequence : static_cast<int64_t>(state.k.size() / width);
+                pre[b].sparse = pos + 1 > cfg.indexer_top_k;
+                if (pre[b].sparse) {
+                    layer_norm(cur[b], p + "indexer.q_norm.weight", p + "indexer.q_norm.bias",
+                               cfg.indexer_norm_eps, pre[b].qnorm);
+                    sparse.push_back(b);
+                }
+            }
+            if (!sparse.empty()) {
+                std::vector<std::vector<float>> qnorm_xs(B), qi(B), iw(B);
+                for (int b : sparse) qnorm_xs[b] = pre[b].qnorm;
+                linear_batch(p + "indexer.attn_q_b.weight", qnorm_xs, qi, &sparse);
+                linear_batch(p + "indexer.proj.weight", xs, iw, &sparse);
+                for (int b : sparse) {
+                    pre[b].qi = std::move(qi[b]);
+                    pre[b].iw = std::move(iw[b]);
+                }
+            }
+            for (int b = 0; b < B; ++b) {
+                mqa = std::move(items[b].mqa);
+                mixed[b] = mqa_forward(layer, cur[b], &pre[b], true);
+                items[b].mqa = std::move(mqa);
+            }
+        } else {
+            std::vector<GdpProjection> pre(B);
+            std::vector<std::vector<float>> xs(B), q(B), k(B), val(B), gate(B), alpha(B), beta(B);
+            for (int b = 0; b < B; ++b) xs[b] = cur[b];
+            linear_batch(p + "attn_q.weight", xs, q);
+            linear_batch(p + "attn_k.weight", xs, k);
+            linear_batch(p + "attn_v.weight", xs, val);
+            linear_batch(p + "attn_gate.weight", xs, gate);
+            linear_batch(p + "ssm_alpha.weight", xs, alpha);
+            linear_batch(p + "ssm_beta.weight", xs, beta);
+            for (int b = 0; b < B; ++b) {
+                pre[b].q = std::move(q[b]); pre[b].k = std::move(k[b]); pre[b].val = std::move(val[b]);
+                pre[b].gate = std::move(gate[b]); pre[b].alpha = std::move(alpha[b]); pre[b].beta = std::move(beta[b]);
+                gdp = std::move(items[b].gdp);
+                mixed[b] = gdp_forward(layer, cur[b], &pre[b], true);
+                items[b].gdp = std::move(gdp);
+            }
+        }
+        linear_batch(p + "attn_output.weight", mixed, attn_out);
+        for (int b = 0; b < B; ++b) write(p, "attn", attn_out[b], items[b].streams);
+
+        if (!spec.has_dense_ffn && !spec.has_moe) return;
+        std::vector<std::vector<float>> ffn_input(B), ffn_out(B);
+        for (int b = 0; b < B; ++b) ffn_input[b] = read(p, "ffn", "ffn_norm.weight", items[b].streams);
+        if (spec.has_moe) {
+            ffn_out = moe_forward_batch(layer, ffn_input, shortcut);
+        } else {
+            std::vector<std::vector<float>> up(B), act(B), down(B);
+            linear_batch(p + "ffn_up.weight", ffn_input, up);
+            for (int b = 0; b < B; ++b) {
+                act[b].resize(up[b].size());
+                for (size_t i = 0; i < up[b].size(); ++i)
+                    act[b][i] = relu_clamp_sqr(up[b][i], cfg.relu_clamp);
+            }
+            linear_batch(p + "ffn_down.weight", act, down);
+            ffn_out = std::move(down);
+        }
+        for (int b = 0; b < B; ++b) write(p, "ffn", ffn_out[b], items[b].streams);
+    }
+
+    std::vector<float> tensor_f32(const std::string& name) const {
+        const auto& t = info(name);
+        size_t count = 1;
+        for (size_t d : t.dims) count *= d;
+        std::vector<float> out(count);
+        const uint8_t* base = static_cast<const uint8_t*>(raw(name));
+        if (t.type == uint32_t(GgmlType::F32)) {
+            std::copy(reinterpret_cast<const float*>(base),
+                      reinterpret_cast<const float*>(base) + count, out.begin());
+            return out;
+        }
+        const int k = t.dims.empty() ? static_cast<int>(count) : static_cast<int>(t.dims[0]);
+        const int n = t.dims.size() <= 1 ? 1 : static_cast<int>(count / static_cast<size_t>(k));
+        const size_t rb = ggml_q::row_bytes(t.type, k);
+        if (rb == 0) throw std::runtime_error("unsupported tensor type: " + name);
+        for (int r = 0; r < n; ++r)
+            ggml_q::dequant_row_cpu(t.type, base + static_cast<size_t>(r) * rb,
+                                    out.data() + static_cast<size_t>(r) * k, k);
+        return out;
+    }
+
+    bool ensure_batch_moe(int batch_size) {
+        if (options.force_cpu) return false;
+        if (!cfg.expert_weights_norm || std::fabs(cfg.relu_clamp - 16.0f) > 1e-6f) return false;
+        if (batch_moe) return batch_size <= batch_moe->max_batch;
+        if (batch_moe_attempted) return false;
+        batch_moe_attempted = true;
+        std::vector<int> moe_layers;
+        for (int l = 0; l < cfg.num_layers; ++l)
+            if (cfg.layers[l].has_moe) moe_layers.push_back(l);
+        if (moe_layers.empty()) return false;
+        try {
+            auto state = std::make_unique<BatchMoeState>();
+            state->layer_map.assign(static_cast<size_t>(cfg.num_layers), -1);
+            NemoChonkConfig moe_cfg = cfg;
+            // The pool's H/D are the routed latent width.  Its shortcut input
+            // remains the trunk hidden width, exactly like ffn_latent_down.
+            moe_cfg.hidden_size = cfg.moe_latent_size;
+            moe_cfg.moe_latent_size = cfg.moe_latent_size;
+            std::vector<nemochonk::NemoChonkMoeLayer> specs(moe_layers.size());
+            std::vector<std::vector<const void*>> up_ptrs(moe_layers.size());
+            std::vector<std::vector<const void*>> down_ptrs(moe_layers.size());
+            std::vector<size_t> up_bytes(moe_layers.size(), 0), down_bytes(moe_layers.size(), 0);
+            for (size_t li = 0; li < moe_layers.size(); ++li) {
+                const int l = moe_layers[li];
+                state->layer_map[l] = static_cast<int>(li);
+                const std::string p = "blk." + std::to_string(l) + ".";
+                const auto& up_info = info(p + "ffn_up_exps.weight");
+                const auto& down_info = info(p + "ffn_down_exps.weight");
+                const int D = cfg.moe_latent_size;
+                const int FF = cfg.layers[l].ff_exp;
+                const int H = cfg.hidden_size;
+                const int E = cfg.num_experts;
+                if (up_info.dims.size() != 3 || down_info.dims.size() != 3 ||
+                    static_cast<int>(up_info.dims[2]) != E ||
+                    static_cast<int>(down_info.dims[2]) != E)
+                    throw std::runtime_error("invalid NemoChonk expert tensor geometry");
+                const size_t up_rb = ggml_q::row_bytes(up_info.type, D);
+                const size_t down_rb = ggml_q::row_bytes(down_info.type, FF);
+                if (up_rb == 0 || down_rb == 0) throw std::runtime_error("unsupported expert quantization");
+                const uint8_t* up_base = static_cast<const uint8_t*>(raw(p + "ffn_up_exps.weight"));
+                const uint8_t* down_base = static_cast<const uint8_t*>(raw(p + "ffn_down_exps.weight"));
+                up_ptrs[li].reserve(E);
+                down_ptrs[li].reserve(E);
+                for (int e = 0; e < E; ++e) {
+                    up_ptrs[li].push_back(up_base + static_cast<size_t>(e) * FF * up_rb);
+                    down_ptrs[li].push_back(down_base + static_cast<size_t>(e) * D * down_rb);
+                }
+                auto& spec = specs[li];
+                spec.ff = FF;
+                spec.shortcut_size = H;
+                spec.up_type = up_info.type;
+                spec.down_type = down_info.type;
+                spec.up = up_ptrs[li].data();
+                spec.down = down_ptrs[li].data();
+                spec.router_bias_on_logits = cfg.router_bias_on_logits;
+                up_bytes[li] = up_rb * static_cast<size_t>(FF);
+                down_bytes[li] = down_rb * static_cast<size_t>(D);
+            }
+            // Rebuild router storage with stable lifetime (the specs are copied
+            // by pool::init, but their pointer fields must remain valid for it).
+            std::vector<std::vector<float>> router_storage(moe_layers.size());
+            std::vector<std::vector<float>> exp_storage(moe_layers.size());
+            for (size_t li = 0; li < moe_layers.size(); ++li) {
+                const int l = moe_layers[li];
+                const std::string p = "blk." + std::to_string(l) + ".";
+                router_storage[li] = tensor_f32(p + "ffn_gate_inp.weight");
+                exp_storage[li] = tensor_f32(p + "exp_probs_b.bias");
+                specs[li].router_weight = router_storage[li].data();
+                // NemoChonk's exp_probs_b is a routing score bias, not an
+                // additional logit bias.  The pool applies it through its
+                // exp_probs_b argument; leave router_bias null to avoid adding
+                // the same tensor twice.
+                specs[li].router_bias = nullptr;
+                specs[li].exp_probs_b = exp_storage[li].data();
+            }
+            std::vector<size_t> gate_bytes(moe_layers.size(), 0);
+            const auto layout = MappedExpertLayout::make_heterogeneous(
+                cfg.num_experts, gate_bytes, up_bytes, down_bytes);
+            const size_t resident = moe_layers.size() * static_cast<size_t>(cfg.num_experts) *
+                                    (layout.up_stride + layout.down_stride);
+            const int B = std::max({1, options.max_batch_slots, batch_size});
+            const int P = B * cfg.top_k;
+            int max_ff = 0;
+            for (int l : moe_layers) max_ff = std::max(max_ff, cfg.layers[l].ff_exp);
+            const size_t bf16_elements = static_cast<size_t>(P) * cfg.moe_latent_size +
+                                         static_cast<size_t>(P) * max_ff +
+                                         static_cast<size_t>(cfg.moe_latent_size) * max_ff + 1024;
+            const size_t f32_elements = static_cast<size_t>(P) * max_ff +
+                                        static_cast<size_t>(P) * cfg.moe_latent_size + 1024;
+            // Large checkpoints retain the proven CPU grouped path rather than
+            // exhausting the engine's VRAM budget.  Tiny/synthetic checkpoints
+            // use the real resident M=B pool here.
+            if (base_vram_bytes + resident + bf16_elements * sizeof(__nv_bfloat16) +
+                    f32_elements * sizeof(float) + (8ULL << 20) > (40ULL << 20))
+                return false;
+            const size_t arena_target = std::max<size_t>(1ULL << 20,
+                (resident + (1ULL << 20) - 1) & ~((1ULL << 20) - 1));
+            state->arena = std::make_unique<StaticGpuArena>();
+            state->arena->init(0, arena_target);
+            if (state->arena->capacity() < resident) return false;
+            state->pool.init(moe_cfg, specs, state->arena->base(), state->arena->capacity(),
+                             nemochonk::NemoChonkMoePoolMode::Resident, moe_layers.size() * cfg.num_experts, 4);
+            check_cuda(cudaStreamCreateWithFlags(&state->stream, cudaStreamNonBlocking),
+                       "NemoChonk batch MoE stream");
+            if (cublasCreate(&state->cublas) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("NemoChonk batch MoE cublas init");
+            if (cublasSetStream(state->cublas, state->stream) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("NemoChonk batch MoE cublas stream");
+            size_t extra_bytes = 0;
+            auto alloc = [&](void** ptr, size_t bytes, const char* what) {
+                if (cudaMalloc(ptr, bytes) != cudaSuccess)
+                    throw std::runtime_error(std::string("NemoChonk batch MoE allocation: ") + what);
+                extra_bytes += bytes;
+            };
+            alloc(reinterpret_cast<void**>(&state->d_shortcut),
+                  static_cast<size_t>(B) * cfg.hidden_size * sizeof(float), "shortcut");
+            alloc(reinterpret_cast<void**>(&state->d_latent),
+                  static_cast<size_t>(B) * cfg.moe_latent_size * sizeof(float), "latent");
+            alloc(reinterpret_cast<void**>(&state->d_routed),
+                  static_cast<size_t>(B) * cfg.moe_latent_size * sizeof(float), "routed");
+            alloc(reinterpret_cast<void**>(&state->d_bf16), bf16_elements * sizeof(__nv_bfloat16), "bf16 scratch");
+            alloc(reinterpret_cast<void**>(&state->d_f32), f32_elements * sizeof(float), "f32 scratch");
+            state->max_batch = B;
+            state->vram_bytes = state->arena->capacity() + extra_bytes;
+            stats.vram_bytes = base_vram_bytes + state->vram_bytes;
+            batch_moe = std::move(state);
+            return true;
+        } catch (const std::exception& e) {
+            std::cerr << "NemoChonk batch MoE fallback: " << e.what() << "\n";
+            batch_moe.reset();
+            return false;
+        } catch (...) {
+            batch_moe.reset();
+            return false;
+        }
+    }
+
+    bool moe_pool_forward(int layer,
+                          const std::vector<std::vector<float>>& shortcut,
+                          const std::vector<std::vector<float>>& latent,
+                          std::vector<std::vector<float>>& routed) {
+        const int B = static_cast<int>(shortcut.size());
+        if (B <= 0 || !ensure_batch_moe(B)) return false;
+        auto& s = *batch_moe;
+        if (B > s.max_batch) return false;
+        const int pool_layer = s.layer_map[layer];
+        if (pool_layer < 0) return false;
+        std::vector<float> h_shortcut, h_latent;
+        h_shortcut.reserve(static_cast<size_t>(B) * cfg.hidden_size);
+        h_latent.reserve(static_cast<size_t>(B) * cfg.moe_latent_size);
+        for (int b = 0; b < B; ++b) {
+            h_shortcut.insert(h_shortcut.end(), shortcut[b].begin(), shortcut[b].end());
+            h_latent.insert(h_latent.end(), latent[b].begin(), latent[b].end());
+        }
+        check_cuda(cudaMemcpyAsync(s.d_shortcut, h_shortcut.data(),
+                                   h_shortcut.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, s.stream),
+                   "NemoChonk batch MoE shortcut H2D");
+        check_cuda(cudaMemcpyAsync(s.d_latent, h_latent.data(),
+                                   h_latent.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, s.stream),
+                   "NemoChonk batch MoE latent H2D");
+        s.pool.begin_layer_async(pool_layer, s.d_shortcut, B, s.stream);
+        s.pool.finish_layer(pool_layer, s.d_latent, s.d_routed, B,
+                            s.d_bf16, s.d_f32, s.cublas, s.stream, false);
+        std::vector<float> h_routed(static_cast<size_t>(B) * cfg.moe_latent_size);
+        check_cuda(cudaMemcpyAsync(h_routed.data(), s.d_routed,
+                                   h_routed.size() * sizeof(float),
+                                   cudaMemcpyDeviceToHost, s.stream),
+                   "NemoChonk batch MoE routed D2H");
+        check_cuda(cudaStreamSynchronize(s.stream), "NemoChonk batch MoE sync");
+        routed.assign(B, std::vector<float>(cfg.moe_latent_size));
+        for (int b = 0; b < B; ++b) {
+            const float* src = h_routed.data() + static_cast<size_t>(b) * cfg.moe_latent_size;
+            std::copy(src, src + cfg.moe_latent_size, routed[b].begin());
+        }
+        return true;
+    }
+
+    std::vector<std::vector<float>> moe_finish_shared_batch(
+        int layer, std::vector<std::vector<float>> routed,
+        const std::vector<std::vector<float>>& shared_input) {
+        const int B = static_cast<int>(routed.size());
+        const std::string p = "blk." + std::to_string(layer) + ".";
+        std::vector<std::vector<float>> routed_norm(B), projected(B);
+        for (int b = 0; b < B; ++b)
+            rms(routed[b], p + "ffn_routed_norm.weight", cfg.rms_norm_eps, routed_norm[b]);
+        linear_batch(p + "ffn_latent_up.weight", routed_norm, projected);
+        std::vector<std::vector<float>> shared_up(B), shared_act(B), shared(B);
+        linear_batch(p + "ffn_up_shexp.weight", shared_input, shared_up);
+        for (int b = 0; b < B; ++b) {
+            shared_act[b].resize(shared_up[b].size());
+            for (size_t i = 0; i < shared_up[b].size(); ++i)
+                shared_act[b][i] = relu_clamp_sqr(shared_up[b][i], cfg.relu_clamp);
+        }
+        linear_batch(p + "ffn_down_shexp.weight", shared_act, shared);
+        for (int b = 0; b < B; ++b)
+            for (size_t i = 0; i < shared[b].size(); ++i) shared[b][i] += projected[b][i];
+        return shared;
+    }
+
+    std::vector<std::vector<float>> moe_forward_batch(
+        int layer, const std::vector<std::vector<float>>& shared_input,
+        const std::vector<std::vector<float>>& routed_input) {
+        const int B = static_cast<int>(shared_input.size());
+        const std::string p = "blk." + std::to_string(layer) + ".";
+        std::vector<std::vector<float>> latent(B);
+        linear_batch(p + "ffn_latent_down.weight", routed_input, latent);
+        std::vector<std::vector<float>> routed;
+        if (moe_pool_forward(layer, routed_input, latent, routed))
+            return moe_finish_shared_batch(layer, std::move(routed), shared_input);
+        std::vector<std::vector<float>> router(B);
+        linear_batch(p + "ffn_gate_inp.weight", routed_input, router);
+        const float* bias_tensor = floats(p + "exp_probs_b.bias");
+        const bool use_logits = cfg.router_bias_on_logits;
+        const int take = std::min(cfg.top_k, cfg.num_experts);
+        std::vector<std::vector<int>> order(B);
+        std::vector<std::vector<float>> weights(B);
+        for (int b = 0; b < B; ++b) {
+            std::vector<float> probs(router[b].size()), bias(router[b].size());
+            for (size_t i = 0; i < router[b].size(); ++i) {
+                probs[i] = sigmoid(router[b][i]);
+                bias[i] = bias_tensor[i];
+            }
+            order[b].resize(router[b].size());
+            std::iota(order[b].begin(), order[b].end(), 0);
+            std::sort(order[b].begin(), order[b].end(), [&](int a, int c) {
+                const float sa = (use_logits ? router[b][a] : probs[a]) + bias[a];
+                const float sc = (use_logits ? router[b][c] : probs[c]) + bias[c];
+                return sa != sc ? sa > sc : a < c;
+            });
+            order[b].resize(take);
+            weights[b].assign(take, 0.0f);
+            float sum = 0.0f;
+            for (int j = 0; j < take; ++j) {
+                weights[b][j] = probs[order[b][j]];
+                sum += weights[b][j];
+            }
+            if (cfg.expert_weights_norm) sum = std::max(sum, 6.103515625e-5f);
+            else sum = 1.0f;
+            for (float& w : weights[b]) w = w / sum * cfg.expert_weights_scale;
+        }
+
+        // Group (slot, top-k slot) pairs by expert.  A weight row is dequantized
+        // once for the entire group, and each slot still accumulates in its
+        // original router order below, preserving single-slot numerics.
+        std::map<int, std::vector<std::pair<int, int>>> groups;
+        for (int b = 0; b < B; ++b)
+            for (int j = 0; j < take; ++j) groups[order[b][j]].push_back({b, j});
+        std::vector<std::vector<std::vector<float>>> expert_down(B,
+            std::vector<std::vector<float>>(take));
+        for (const auto& entry : groups) {
+            const int expert = entry.first;
+            const auto& pairs = entry.second;
+            const int P = static_cast<int>(pairs.size());
+            std::vector<std::vector<float>> latent_rows(P), up(P), act(P), down(P);
+            std::vector<int> all(P);
+            std::iota(all.begin(), all.end(), 0);
+            for (int i = 0; i < P; ++i) latent_rows[i] = latent[pairs[i].first];
+            expert_linear_batch(p + "ffn_up_exps.weight", expert, latent_rows, up, all);
+            for (int i = 0; i < P; ++i) {
+                act[i].resize(up[i].size());
+                for (size_t j = 0; j < up[i].size(); ++j)
+                    act[i][j] = relu_clamp_sqr(up[i][j], cfg.relu_clamp);
+            }
+            expert_linear_batch(p + "ffn_down_exps.weight", expert, act, down, all);
+            for (int i = 0; i < P; ++i)
+                expert_down[pairs[i].first][pairs[i].second] = std::move(down[i]);
+        }
+
+        routed.assign(B, std::vector<float>());
+        for (int b = 0; b < B; ++b) {
+            routed[b].assign(latent[b].size(), 0.0f);
+            for (int j = 0; j < take; ++j)
+                for (size_t i = 0; i < routed[b].size(); ++i)
+                    routed[b][i] += weights[b][j] * expert_down[b][j][i];
+        }
+        return moe_finish_shared_batch(layer, std::move(routed), shared_input);
+    }
+
+    bool forward_batch_items(std::vector<BatchItem>& items, std::atomic_bool& cancel) {
+        const int B = static_cast<int>(items.size());
+        if (B == 0) return true;
+        std::vector<std::vector<float>> head_reads(B), all_logits(B);
+        for (int b = 0; b < B; ++b) {
+            BatchItem& item = items[b];
+            if (item.token < 0 || item.token >= cfg.vocab_size)
+                throw std::runtime_error("token outside vocabulary");
+            if (static_cast<int>(item.gdp.size()) != cfg.num_layers ||
+                static_cast<int>(item.mqa.size()) != cfg.num_layers)
+                throw std::runtime_error("invalid batch slot state");
+            item.streams = initial_streams(item.token);
+        }
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            if (cancel.load()) return false;
+            forward_layer_batch(items, l);
+        }
+        if (cancel.load()) return false;
+        for (int b = 0; b < B; ++b)
+            head_reads[b] = read("", "head", "output_norm.weight", items[b].streams);
+        linear_batch("output.weight", head_reads, all_logits);
+        for (int b = 0; b < B; ++b) {
+            items[b].hidden = std::move(head_reads[b]);
+            items[b].logits = std::move(all_logits[b]);
+            items[b].snap.tokens.push_back(items[b].token);
+            ++items[b].sequence;
+            items[b].kv_len = items[b].sequence;
+        }
+        return true;
     }
 
     int64_t current_kv_len() const {
@@ -1748,7 +2395,11 @@ struct NemoChonkEngine::Impl {
     }
 
     void load_impl(const Options& opts) {
+        batch_moe.reset();
+        batch_moe_attempted = false;
+        base_vram_bytes = 0;
         options = opts;
+        options.max_batch_slots = std::clamp(options.max_batch_slots, 1, 4);
         small_device.reset();
         small_ready = false;
         loader.close();
@@ -1766,7 +2417,8 @@ struct NemoChonkEngine::Impl {
             small_device = std::make_unique<NemoChonkSmallDevice>();
             if (small_device->init(loader, cfg, options.graph_mode == NemoChonkGraphMode::Unified)) {
                 small_ready = true;
-                stats.vram_bytes = small_device->vram_bytes();
+                base_vram_bytes = small_device->vram_bytes();
+                stats.vram_bytes = base_vram_bytes;
             } else {
                 small_device.reset();
                 small_ready = false;
@@ -1775,6 +2427,7 @@ struct NemoChonkEngine::Impl {
         fresh_state();
         init_prefix_cache();
         is_loaded = true;
+        initialize_batch_slots();
         if (!options.draft_model_path.empty()) load_draft_impl(options.draft_model_path);
         if (!options.session_resume_dir.empty()) restore_session_impl({});
     }
@@ -1836,10 +2489,20 @@ std::vector<int64_t> NemoChonkEngine::propose_draft_tokens(int64_t pending_token
     }
 }
 
-void NemoChonkEngine::reset() { if (impl_->is_loaded) impl_->fresh_state(); }
+void NemoChonkEngine::reset() {
+    if (impl_->is_loaded) {
+        impl_->fresh_state();
+        impl_->sync_active_slot();
+    }
+}
 void NemoChonkEngine::release() {
     if (impl_->is_loaded) impl_->persist_session_if_configured();
     if (impl_->spill_ready) { impl_->spill_.flush(); impl_->spill_.release(); impl_->spill_ready = false; }
+    impl_->batch_moe.reset();
+    impl_->batch_moe_attempted = false;
+    impl_->base_vram_bytes = 0;
+    impl_->batch_slots.clear();
+    impl_->active_slot = 0;
     impl_->small_device.reset();
     impl_->small_ready = false;
     impl_->loader.close();
@@ -1963,6 +2626,185 @@ bool NemoChonkEngine::restore_session(const std::string& dir) {
     return impl_->is_loaded && impl_->restore_session_impl(dir);
 }
 const std::vector<float>& NemoChonkEngine::logits_cpu() const { return impl_->logits; }
-const std::vector<float>& NemoChonkEngine::last_hidden_normed_device() const { return impl_->hidden; }
+const std::vector<float>& NemoChonkEngine::last_hidden_normed_device() const {
+    return impl_->hidden;
+}
+
+int NemoChonkEngine::prefill_slot(int slot, const std::vector<int64_t>& input,
+                                  std::atomic_bool& cancel) {
+    if (!impl_ || !impl_->is_loaded) return -1;
+    impl_->check_slot(slot);
+    Impl::SlotGuard guard(impl_.get(), slot);
+    return prefill(input, cancel);
+}
+
+int NemoChonkEngine::decode_step_slot(int slot, int64_t token, std::atomic_bool& cancel) {
+    if (!impl_ || !impl_->is_loaded) return -1;
+    impl_->check_slot(slot);
+    Impl::SlotGuard guard(impl_.get(), slot);
+    return decode_step(token, cancel);
+}
+
+int NemoChonkEngine::decode_greedy_slot(int slot, int64_t token, std::atomic_bool& cancel) {
+    if (!impl_ || !impl_->is_loaded) return -1;
+    impl_->check_slot(slot);
+    Impl::SlotGuard guard(impl_.get(), slot);
+    const int rc = decode_step(token, cancel);
+    if (rc != 0) return rc;
+    return static_cast<int>(std::max_element(impl_->logits.begin(), impl_->logits.end()) -
+                            impl_->logits.begin());
+}
+
+int NemoChonkEngine::decode_batch(const std::vector<int>& slot_ids,
+                                  const std::vector<int64_t>& tokens,
+                                  std::vector<std::vector<float>>& out_logits,
+                                  std::atomic_bool& cancel) {
+    if (!impl_ || !impl_->is_loaded) return -1;
+    if (slot_ids.empty() || slot_ids.size() != tokens.size())
+        throw std::invalid_argument("NemoChonk batch slot/token size mismatch");
+    if (slot_ids.size() > static_cast<size_t>(impl_->batch_slots.size()))
+        throw std::invalid_argument("NemoChonk batch exceeds max_batch_slots");
+    std::set<int> unique_slots(slot_ids.begin(), slot_ids.end());
+    if (unique_slots.size() != slot_ids.size())
+        throw std::invalid_argument("NemoChonk batch contains duplicate slot ids");
+    for (int slot : slot_ids) impl_->check_slot(slot);
+    for (int64_t token : tokens)
+        if (token < 0 || token >= impl_->cfg.vocab_size)
+            throw std::invalid_argument("NemoChonk batch token outside vocabulary");
+    if (cancel.load()) { ++impl_->stats.cancelled; return -2; }
+    out_logits.clear();
+    out_logits.reserve(slot_ids.size());
+
+    // PHOTON-compressed and speculative states have their own cache invariants.
+    // Keep the established sequential path for those states; ordinary decode
+    // uses the lockstep M=B path below.
+    impl_->sync_active_slot();
+    bool needs_sequential = impl_->spec_rollback.active;
+    for (int slot : unique_slots) {
+        const auto& s = impl_->batch_slots[static_cast<size_t>(slot)];
+        needs_sequential = needs_sequential || s.photon_compressed;
+    }
+    if (needs_sequential) {
+        const int original_slot = impl_->active_slot;
+        std::vector<std::pair<int, Impl::Snapshot>> saved;
+        saved.reserve(unique_slots.size());
+        for (int slot : unique_slots)
+            saved.emplace_back(slot, impl_->batch_slots[static_cast<size_t>(slot)]);
+        const Impl::Snapshot saved_active = impl_->batch_slots[static_cast<size_t>(original_slot)];
+        auto rollback_seq = [&]() {
+            for (const auto& entry : saved)
+                impl_->batch_slots[static_cast<size_t>(entry.first)] = entry.second;
+            impl_->active_slot = original_slot;
+            (void)impl_->restore_snapshot(saved_active);
+            out_logits.clear();
+        };
+        try {
+            for (size_t i = 0; i < slot_ids.size(); ++i) {
+                impl_->switch_slot(slot_ids[i]);
+                const int rc = decode_step(tokens[i], cancel);
+                if (rc != 0) {
+                    rollback_seq();
+                    return rc;
+                }
+                out_logits.push_back(impl_->logits);
+            }
+            impl_->sync_active_slot();
+            impl_->switch_slot(original_slot);
+            return 0;
+        } catch (...) {
+            rollback_seq();
+            throw;
+        }
+    }
+
+    const int original_slot = impl_->active_slot;
+    const Impl::Snapshot original_snapshot = impl_->batch_slots[static_cast<size_t>(original_slot)];
+    try {
+        std::vector<Impl::BatchItem> items;
+        items.reserve(slot_ids.size());
+        for (size_t i = 0; i < slot_ids.size(); ++i) {
+            Impl::BatchItem item;
+            item.slot = slot_ids[i];
+            item.token = tokens[i];
+            item.snap = impl_->batch_slots[static_cast<size_t>(item.slot)];
+            item.gdp = item.snap.gdp;
+            item.mqa = item.snap.mqa;
+            item.sequence = item.snap.sequence;
+            item.kv_len = item.snap.kv_len;
+            items.push_back(std::move(item));
+        }
+        const bool completed = impl_->forward_batch_items(items, cancel);
+        if (!completed || cancel.load()) {
+            impl_->active_slot = original_slot;
+            (void)impl_->restore_snapshot(original_snapshot);
+            ++impl_->stats.cancelled;
+            return -2;
+        }
+
+        // Validate every row before committing so a malformed slot cannot
+        // leave a partially advanced continuous batch.
+        std::vector<Impl::Snapshot> updated_snaps;
+        std::vector<std::vector<float>> staged_logits;
+        updated_snaps.reserve(items.size());
+        staged_logits.reserve(items.size());
+        for (size_t i = 0; i < items.size(); ++i) {
+            Impl::BatchItem& item = items[i];
+            Impl::Snapshot updated = item.snap;
+            updated.gdp = std::move(item.gdp);
+            updated.mqa = std::move(item.mqa);
+            updated.logits = item.logits;
+            updated.hidden = item.hidden;
+            updated.sequence = item.sequence;
+            updated.kv_len = item.kv_len;
+            if (!impl_->validate_snapshot(updated))
+                throw std::runtime_error("invalid state after batched NemoChonk decode");
+            updated_snaps.push_back(std::move(updated));
+            staged_logits.push_back(std::move(item.logits));
+        }
+        for (size_t i = 0; i < items.size(); ++i)
+            impl_->batch_slots[static_cast<size_t>(items[i].slot)] = std::move(updated_snaps[i]);
+        out_logits = std::move(staged_logits);
+        impl_->stats.decode_calls += static_cast<uint64_t>(items.size());
+        impl_->stats.tokens_processed += static_cast<uint64_t>(items.size());
+        impl_->active_slot = original_slot;
+        if (!impl_->restore_snapshot(impl_->batch_slots[static_cast<size_t>(original_slot)]))
+            throw std::runtime_error("failed to restore active NemoChonk slot");
+        impl_->persist_session_if_configured();
+        return 0;
+    } catch (...) {
+        impl_->active_slot = original_slot;
+        (void)impl_->restore_snapshot(original_snapshot);
+        out_logits.clear();
+        throw;
+    }
+}
+
+void NemoChonkEngine::reset_slot(int slot) {
+    impl_->check_slot(slot);
+    Impl::SlotGuard guard(impl_.get(), slot);
+    impl_->fresh_state();
+}
+
+int NemoChonkEngine::max_batch_slots() const {
+    return impl_ ? static_cast<int>(impl_->batch_slots.size()) : 0;
+}
+
+int64_t NemoChonkEngine::seq_len(int slot) const {
+    impl_->check_slot(slot);
+    if (slot == impl_->active_slot) return impl_->sequence;
+    return impl_->batch_slots[static_cast<size_t>(slot)].sequence;
+}
+
+const std::vector<float>& NemoChonkEngine::logits_cpu(int slot) const {
+    impl_->check_slot(slot);
+    if (slot == impl_->active_slot) return impl_->logits;
+    return impl_->batch_slots[static_cast<size_t>(slot)].logits;
+}
+
+const std::vector<float>& NemoChonkEngine::last_hidden_normed_device(int slot) const {
+    impl_->check_slot(slot);
+    if (slot == impl_->active_slot) return impl_->hidden;
+    return impl_->batch_slots[static_cast<size_t>(slot)].hidden;
+}
 
 }  // namespace hf
