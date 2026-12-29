@@ -91,6 +91,7 @@ set(NEFON_GPU_SOURCES
     csrc/nemochonk/nemochonk_engine.cu
     csrc/nemochonk/nemochonk_draft.cu
     csrc/nemochonk/nemochonk_engine_device.cu
+    csrc/nemochonk/nemochonk_full_gpu.cu
 )
 
 set(NEFON_HOST_SOURCES

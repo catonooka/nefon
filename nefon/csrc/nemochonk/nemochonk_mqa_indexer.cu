@@ -305,7 +305,7 @@ __global__ void indexer_topk_kernel(
     for (int i = tid; i < 512; i += kBlock) sc[i] = 0u;
     __syncthreads();
     if (valid <= top_k) {
-        if (tid < valid) row[tid] = tid;
+        for (int i = tid; i < valid; i += kBlock) row[i] = i;
         return;
     }
     if (tid == 0) sc[257] = static_cast<uint32_t>(top_k); // rank within prefix
@@ -460,7 +460,7 @@ __global__ __launch_bounds__(256) void mqa_nope_attend_kernel(
                 dot = warp_sum(dot);
             }
         }
-        if (lane == 0) s_scores[j] = valid ? dot * 0.0625f : kNegInf;
+        if (lane == 0) s_scores[j] = valid ? dot * rsqrtf(static_cast<float>(D)) : kNegInf;
     }
     __syncthreads();
 

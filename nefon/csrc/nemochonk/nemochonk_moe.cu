@@ -7,8 +7,12 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 #include "arena_allocator.cuh"
 #include "ggml_quants.cuh"
@@ -722,24 +726,65 @@ void NemoChonkMoePool::init(const NemoChonkConfig& cfg,
         }
         for (int l = 0; l < L; ++l) {
             const auto& spec = layers[l];
-            for (int e = 0; e < E; ++e) {
-                uint8_t* hu = s.store.host_expert_ptr(l, e, MoeTensorKind::Up);
-                uint8_t* hd = s.store.host_expert_ptr(l, e, MoeTensorKind::Down);
-                if (!hu || !hd) throw std::runtime_error("NemoChonkMoePool::init: host expert store");
-                std::memcpy(hu, spec.up[e], s.layout.layer_bytes(l, MoeTensorKind::Up));
-                std::memcpy(hd, spec.down[e], s.layout.layer_bytes(l, MoeTensorKind::Down));
-                if (mode == NemoChonkMoePoolMode::Resident) {
+            const size_t up_b = s.layout.layer_bytes(l, MoeTensorKind::Up);
+            const size_t dn_b = s.layout.layer_bytes(l, MoeTensorKind::Down);
+            if (mode == NemoChonkMoePoolMode::Resident) {
+                for (int e = 0; e < E; ++e) {
+                    uint8_t* hu = s.store.host_expert_ptr(l, e, MoeTensorKind::Up);
+                    uint8_t* hd = s.store.host_expert_ptr(l, e, MoeTensorKind::Down);
+                    if (!hu || !hd) throw std::runtime_error("NemoChonkMoePool::init: host expert store");
+                    std::memcpy(hu, spec.up[e], up_b);
+                    std::memcpy(hd, spec.down[e], dn_b);
                     const size_t slot = static_cast<size_t>(l) * E + e;
                     check_cuda(cudaMemcpyAsync(s.bank_up + slot * s.layout.up_stride,
-                                               spec.up[e], s.layout.layer_bytes(l, MoeTensorKind::Up),
+                                               spec.up[e], up_b,
                                                cudaMemcpyHostToDevice, nullptr),
                                "resident Up upload");
                     check_cuda(cudaMemcpyAsync(s.bank_down + slot * s.layout.down_stride,
-                                               spec.down[e], s.layout.layer_bytes(l, MoeTensorKind::Down),
+                                               spec.down[e], dn_b,
                                                cudaMemcpyHostToDevice, nullptr),
                                "resident Down upload");
                 }
+            } else {
+                const int n_threads = std::min(E, 16);
+                if (n_threads <= 1 || up_b * static_cast<size_t>(E) < (8ULL << 20)) {
+                    for (int e = 0; e < E; ++e) {
+                        uint8_t* hu = s.store.host_expert_ptr(l, e, MoeTensorKind::Up);
+                        uint8_t* hd = s.store.host_expert_ptr(l, e, MoeTensorKind::Down);
+                        if (hu && spec.up[e]) std::memcpy(hu, spec.up[e], up_b);
+                        if (hd && spec.down[e]) std::memcpy(hd, spec.down[e], dn_b);
+                    }
+                } else {
+                    std::vector<std::thread> workers;
+                    workers.reserve(static_cast<size_t>(n_threads));
+                    for (int t = 0; t < n_threads; ++t) {
+                        const int e0 = (t * E) / n_threads;
+                        const int e1 = ((t + 1) * E) / n_threads;
+                        workers.emplace_back([&, e0, e1]() {
+                            for (int e = e0; e < e1; ++e) {
+                                uint8_t* hu = s.store.host_expert_ptr(l, e, MoeTensorKind::Up);
+                                uint8_t* hd = s.store.host_expert_ptr(l, e, MoeTensorKind::Down);
+                                if (hu && spec.up[e]) std::memcpy(hu, spec.up[e], up_b);
+                                if (hd && spec.down[e]) std::memcpy(hd, spec.down[e], dn_b);
+                            }
+                        });
+                    }
+                    for (auto& w : workers) w.join();
+                }
             }
+#if !defined(_WIN32)
+            if (spec.mmap_backed && E > 0) {
+                auto drop_mmap = [](const void* base, size_t len) {
+                    if (!base || len < 4096) return;
+                    const uintptr_t a = reinterpret_cast<uintptr_t>(base);
+                    const uintptr_t start = (a + 4095u) & ~uintptr_t(4095u);
+                    const uintptr_t end = (a + len) & ~uintptr_t(4095u);
+                    if (end > start) (void)madvise(reinterpret_cast<void*>(start), end - start, MADV_DONTNEED);
+                };
+                drop_mmap(spec.up[0], up_b * static_cast<size_t>(E));
+                drop_mmap(spec.down[0], dn_b * static_cast<size_t>(E));
+            }
+#endif
         }
         if (mode == NemoChonkMoePoolMode::Resident) check_cuda(cudaDeviceSynchronize(), "resident upload sync");
 
@@ -848,7 +893,7 @@ void NemoChonkMoePool::begin_layer_async(int moe_layer, const float* d_shortcut,
     s.pending_ids[moe_layer] = r.d_topk_ids;
     s.pending_w[moe_layer] = r.d_topk_w;
     s.last_stream = compute_stream;
-    if (s.actual_mode == NemoChonkMoePoolMode::InGraphCache && M == 1) {
+    if (s.actual_mode == NemoChonkMoePoolMode::InGraphCache && M <= 8) {
         s.cache.launch_assign(moe_layer, r.d_topk_ids, r.d_topk_w, 1, s.cfg.top_k, compute_stream);
         s.cache.launch_fill_async(compute_stream, moe_layer);
         s.cache.launch_book_async(compute_stream);
@@ -877,6 +922,23 @@ void NemoChonkMoePool::finish_layer(int moe_layer, const float* d_latent,
         } else {
             s.finish_legacy_one(moe_layer, s.pending_ids[moe_layer], s.pending_w[moe_layer],
                                 d_latent, d_routed_out, add_to_y, compute_stream);
+        }
+    } else if (s.actual_mode == NemoChonkMoePoolMode::InGraphCache && M <= 8) {
+        // Small verify/decode batches (e.g. MTP-2 M=3): keep the in-graph VRAM cache hot
+        // with zero CPU syncs instead of borrowing/resetting the cache directory.
+        // Token 0 was already assigned/filled in begin_layer_async (overlapping GDP3/MQA).
+        s.finish_cache_one(moe_layer, d_latent, d_routed_out, add_to_y, compute_stream);
+        const int K = s.cfg.top_k;
+        for (int m = 1; m < M; ++m) {
+            s.cache.launch_assign(moe_layer, s.pending_ids[moe_layer] + static_cast<size_t>(m) * K,
+                                  s.pending_w[moe_layer] + static_cast<size_t>(m) * K,
+                                  1, K, compute_stream);
+            s.cache.launch_fill_async(compute_stream, moe_layer);
+            s.cache.launch_book_async(compute_stream);
+            s.finish_cache_one(moe_layer,
+                               d_latent + static_cast<size_t>(m) * r.D,
+                               d_routed_out + static_cast<size_t>(m) * r.H,
+                               add_to_y, compute_stream);
         }
     } else if (s.actual_mode == NemoChonkMoePoolMode::InGraphCache) {
         if (!d_bf16_scratch || !d_f32_scratch || !cublas) {

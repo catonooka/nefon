@@ -469,14 +469,15 @@ struct NemoChonkHttpServer::Impl {
             {"context_length", effective_max_ctx()},
             {"kv_mode", eo.kv_cache_mode.empty() ? "int8" : eo.kv_cache_mode},
             {"moe_cache", {
-                {"enabled", eo.moe_cache_fit || eo.moe_cache_mib > 0 || eo.moe_cache_capacity > 0},
-                {"num_slots", eo.moe_cache_capacity},
-                {"vram_mib", std::round((s.vram_bytes / (1024.0 * 1024.0)) * 100.0) / 100.0},
+                {"enabled", eo.moe_cache_fit || eo.moe_cache_mib > 0 || eo.moe_cache_capacity > 0 || s.moe_cache_slots > 0},
+                {"num_slots", s.moe_cache_slots > 0 ? s.moe_cache_slots : eo.moe_cache_capacity},
+                {"vram_mib", s.moe_cache_vram_mib > 0.0 ? std::round(s.moe_cache_vram_mib * 100.0) / 100.0
+                                                        : std::round((s.vram_bytes / (1024.0 * 1024.0)) * 100.0) / 100.0},
                 {"hits", s.cache_hits},
                 {"misses", s.cache_misses},
                 {"hit_rate", moe_hit_rate},
-                {"bytes_fetched", 0},
-                {"fill_ctas", eo.moe_fill_ctas}
+                {"bytes_fetched", s.moe_cache_bytes_fetched},
+                {"fill_ctas", eo.moe_fill_ctas > 0 ? eo.moe_fill_ctas : 4}
             }},
             {"mtp_draft", {
                 {"enabled", engine_.has_draft()},

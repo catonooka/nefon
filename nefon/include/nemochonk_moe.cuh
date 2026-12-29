@@ -30,6 +30,7 @@ struct NemoChonkMoeLayer {
     const float* router_bias = nullptr;    // [E], host FP32; null means zero
     const float* exp_probs_b = nullptr;    // [E], host FP32; null means zero
     bool router_bias_on_logits = false;
+    bool mmap_backed = false;              // true when up/down point into file-backed GGUF mmap (enables per-layer MADV_DONTNEED)
 };
 
 enum class NemoChonkMoePoolMode {

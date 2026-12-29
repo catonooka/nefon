@@ -2,6 +2,7 @@
 
 #include "nemochonk_draft.hpp"
 #include "nemochonk_engine_device.cuh"
+#include "nemochonk_full_gpu.cuh"
 #include "nemochonk_moe.cuh"
 #include "mapped_host_store.cuh"
 #include "arena_allocator.cuh"
@@ -90,6 +91,31 @@ struct NemoChonkEngine::Impl {
     bool is_loaded = false;
     std::unique_ptr<NemoChonkSmallDevice> small_device;
     bool small_ready = false;
+    std::unique_ptr<NemoChonkFullGpuRunner> full_gpu;
+    bool full_gpu_ready = false;
+
+    struct FullGpuPrefixEntry {
+        Hash128 key{};
+        std::vector<int64_t> tokens;
+        std::vector<uint8_t> blob;
+        std::vector<float> logits;
+        std::vector<float> hidden;
+        std::vector<std::vector<float>> all_hiddens;
+    };
+    std::list<FullGpuPrefixEntry> full_gpu_prefix_lru;
+
+    void refresh_full_gpu_stats() {
+        if (!full_gpu_ready || !full_gpu) return;
+        const auto ms = full_gpu->moe_stats();
+        stats.cache_hits = ms.hits;
+        stats.cache_misses = ms.misses;
+        stats.moe_cache_slots = ms.num_slots;
+        stats.moe_cache_vram_mib = ms.vram_mib;
+        stats.moe_cache_bytes_fetched = ms.bytes_fetched;
+        stats.graph_captures = full_gpu->graph_captures();
+        stats.graph_replays = full_gpu->graph_replays();
+        stats.vram_bytes = full_gpu->vram_bytes();
+    }
 
     struct QsaExtractCapture {
         bool want_k = false;
@@ -550,15 +576,25 @@ struct NemoChonkEngine::Impl {
 
     void load_draft_impl(const std::string& path) {
         auto next = std::make_unique<NemoChonkMtpDraft>();
+        NemoChonkMtpDraftOptions dopts;
+        dopts.device_id = options.device_id;
+        if (options.max_seq_len > 0) dopts.max_seq_len = std::min(options.max_seq_len, 65536);
         if (small_ready && small_device && small_device->token_embd_device() != nullptr) {
             NemoChonkMtpSharedEmbedding shared;
             shared.d_ptr = small_device->token_embd_device();
             shared.type = uint32_t(GgmlType::F32);
             shared.vocab_size = cfg.vocab_size;
             shared.hidden_size = cfg.hidden_size;
-            next->load_shared_device(path, shared);
+            next->load_shared_device(path, shared, dopts);
+        } else if (full_gpu_ready && full_gpu && full_gpu->token_embd_device() != nullptr) {
+            NemoChonkMtpSharedEmbedding shared;
+            shared.d_ptr = full_gpu->token_embd_device();
+            shared.type = full_gpu->token_embd_type();
+            shared.vocab_size = cfg.vocab_size;
+            shared.hidden_size = cfg.hidden_size;
+            next->load_shared_device(path, shared, dopts);
         } else {
-            next->load_shared(path, loader);
+            next->load_shared(path, loader, dopts);
         }
         draft = std::move(next);
         options.draft_model_path = path;
@@ -600,6 +636,12 @@ struct NemoChonkEngine::Impl {
             small_ready = true;
         } else {
             small_ready = false;
+        }
+        if (full_gpu && !options.force_cpu) {
+            full_gpu->reset();
+            full_gpu_ready = true;
+        } else {
+            full_gpu_ready = false;
         }
     }
 
@@ -1653,6 +1695,20 @@ struct NemoChonkEngine::Impl {
             }
             return;
         }
+        if (full_gpu_ready && full_gpu) {
+            full_gpu->decode_one(token, logits, hidden);
+            sequence = full_gpu->seq_len();
+            tokens.push_back(token);
+            state_kv_len = sequence;
+            stats.mqa_kv_len = static_cast<size_t>(std::max<int64_t>(sequence, 0));
+            refresh_full_gpu_stats();
+            if (draft) {
+                draft_pending_prev_hidden.push_back(std::move(prev_h));
+            } else if (hidden_history.size() < 4096 * width) {
+                hidden_history.insert(hidden_history.end(), hidden.begin(), hidden.end());
+            }
+            return;
+        }
         std::vector<float> streams = initial_streams(token);
         for (int l = 0; l < cfg.num_layers; ++l) forward_layer(l, streams);
         // hc_head_read is a global tensor, not a block tensor.
@@ -1704,6 +1760,8 @@ struct NemoChonkEngine::Impl {
         auto& rb = spec_rollback;
         if (rb.using_gpu && small_ready && small_device) {
             small_device->commit_verify(-1, static_cast<int>(rb.sequence));
+        } else if (rb.using_gpu && full_gpu_ready && full_gpu) {
+            full_gpu->commit_verify(-1, static_cast<int>(rb.sequence));
         } else {
             // MQA/Indexer caches are append-only. Discard only the unverified
             // suffix instead of copying a complete KV cache for every draft token.
@@ -1743,7 +1801,8 @@ struct NemoChonkEngine::Impl {
         if (draft_tokens.size() > 7) throw std::invalid_argument("draft_k must be <= 7");
         auto& rb = spec_rollback;
         rb = SpecRollback{};
-        rb.using_gpu = (small_ready && small_device != nullptr);
+        rb.using_gpu = (small_ready && small_device != nullptr) ||
+                       (full_gpu_ready && full_gpu != nullptr);
         rb.tokens = tokens;
         rb.logits = logits;
         rb.hidden = hidden;
@@ -1765,13 +1824,21 @@ struct NemoChonkEngine::Impl {
         std::vector<float> all_logits;
         all_logits.reserve(rb.inputs.size() * static_cast<size_t>(cfg.vocab_size));
         try {
-            if (rb.using_gpu) {
+            if (rb.using_gpu && small_ready && small_device) {
                 small_device->begin_verify();
                 for (size_t i = 0; i < rb.inputs.size(); ++i) {
                     small_device->verify_step(static_cast<int>(i), rb.inputs[i],
                                               rb.step_logits[i], rb.step_hiddens[i]);
                     all_logits.insert(all_logits.end(),
                                       rb.step_logits[i].begin(), rb.step_logits[i].end());
+                }
+            } else if (rb.using_gpu && full_gpu_ready && full_gpu) {
+                full_gpu->begin_verify();
+                full_gpu->forward_verify(rb.inputs, all_logits, rb.step_hiddens);
+                const size_t V = static_cast<size_t>(cfg.vocab_size);
+                for (size_t i = 0; i < rb.inputs.size(); ++i) {
+                    rb.step_logits[i].assign(all_logits.begin() + static_cast<ptrdiff_t>(i * V),
+                                             all_logits.begin() + static_cast<ptrdiff_t>((i + 1) * V));
                 }
             } else {
                 rb.gdp_hist.reserve(rb.inputs.size() + 1);
@@ -1817,6 +1884,9 @@ struct NemoChonkEngine::Impl {
         // - CPU path restores gdp_hist[n_commit] and trims append-only MQA/Indexer tails.
         if (rb.using_gpu && small_ready && small_device) {
             small_device->commit_verify(n_accepted, static_cast<int>(new_seq));
+        } else if (rb.using_gpu && full_gpu_ready && full_gpu) {
+            full_gpu->commit_verify(n_accepted, static_cast<int>(new_seq));
+            refresh_full_gpu_stats();
         } else {
             gdp = rb.gdp_hist[static_cast<size_t>(n_commit)];
             for (int l = 0; l < cfg.num_layers; ++l) {
@@ -2434,6 +2504,9 @@ struct NemoChonkEngine::Impl {
         options.max_batch_slots = std::clamp(options.max_batch_slots, 1, 4);
         small_device.reset();
         small_ready = false;
+        full_gpu.reset();
+        full_gpu_ready = false;
+        full_gpu_prefix_lru.clear();
         loader.close();
         loader.open(options.model_path);
         if (loader.get_string("general.architecture") != "nemochonk")
@@ -2454,6 +2527,16 @@ struct NemoChonkEngine::Impl {
             } else {
                 small_device.reset();
                 small_ready = false;
+                full_gpu = std::make_unique<NemoChonkFullGpuRunner>();
+                if (full_gpu->init(loader, cfg, options)) {
+                    full_gpu_ready = true;
+                    base_vram_bytes = full_gpu->vram_bytes();
+                    stats.vram_bytes = base_vram_bytes;
+                    refresh_full_gpu_stats();
+                } else {
+                    full_gpu.reset();
+                    full_gpu_ready = false;
+                }
             }
         }
         fresh_state();
@@ -2507,6 +2590,10 @@ std::vector<int64_t> NemoChonkEngine::propose_draft_tokens(int64_t pending_token
             impl_->small_device->hidden_device() != nullptr) {
             result = impl_->draft->propose_tokens_device(
                 pending_token, impl_->small_device->hidden_device(), count, draft_logits);
+        } else if (impl_->full_gpu_ready && impl_->full_gpu && !impl_->tokens.empty() &&
+                   impl_->full_gpu->last_hidden_normed_device() != nullptr) {
+            result = impl_->draft->propose_tokens_device(
+                pending_token, impl_->full_gpu->last_hidden_normed_device(), count, draft_logits);
         } else {
             std::vector<float> trunk_hidden = impl_->hidden;
             const size_t width = static_cast<size_t>(impl_->cfg.hidden_size);
@@ -2537,6 +2624,9 @@ void NemoChonkEngine::release() {
     impl_->active_slot = 0;
     impl_->small_device.reset();
     impl_->small_ready = false;
+    impl_->full_gpu.reset();
+    impl_->full_gpu_ready = false;
+    impl_->full_gpu_prefix_lru.clear();
     impl_->loader.close();
     impl_->is_loaded = false;
     impl_->fresh_state();
@@ -2552,6 +2642,10 @@ void NemoChonkEngine::extract_qsa_indexer_nope(const int64_t* tokens, int n_toke
         throw std::runtime_error("NemoChonk engine is not loaded");
     }
     if (!tokens || n_tokens <= 0) return;
+    if (impl_->full_gpu_ready && impl_->full_gpu) {
+        impl_->full_gpu->extract_qsa_indexer_nope(tokens, n_tokens, extract_keys, extract_queries, keys, queries);
+        return;
+    }
 
     const auto& cfg = impl_->cfg;
     const int di = std::max(1, cfg.indexer_key_length);
@@ -2657,6 +2751,143 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
     if (cancel.load()) { ++impl_->stats.cancelled; return -2; }
     if (input.empty()) return 0;
     impl_->stats.reused_tokens = 0;
+
+    // Fast Full-Scale GPU path (40L 95B-A7B with InGraphMoeCache + Prefix LRU + MTP hidden sync)
+    if (impl_->full_gpu_ready && impl_->full_gpu) {
+        size_t begin = 0;
+        const size_t width = static_cast<size_t>(impl_->cfg.hidden_size);
+        const size_t max_lru = static_cast<size_t>(std::max(8, impl_->options.prefix_cache_slots));
+        std::vector<std::vector<float>> acc_hiddens;
+
+        // 1. Check live state first (pure append extension), then prefix LRU.
+        bool restored = false;
+        if (impl_->options.prefill_cache && !impl_->tokens.empty() &&
+            input.size() >= impl_->tokens.size() &&
+            std::equal(impl_->tokens.begin(), impl_->tokens.end(), input.begin())) {
+            begin = impl_->tokens.size();
+            impl_->stats.reused_tokens = begin;
+            ++impl_->stats.prefix_hits;
+            ++impl_->stats.prefix_cache_hits;
+            restored = true;
+        } else if (impl_->options.prefill_cache) {
+            auto best_it = impl_->full_gpu_prefix_lru.end();
+            size_t best_len = 0;
+            for (auto it = impl_->full_gpu_prefix_lru.begin(); it != impl_->full_gpu_prefix_lru.end(); ++it) {
+                const size_t elen = it->tokens.size();
+                if (elen == 0 || elen > input.size() || elen <= best_len) continue;
+                if (impl_->prefix_hash(input, elen) == it->key &&
+                    std::equal(it->tokens.begin(), it->tokens.end(), input.begin())) {
+                    best_it = it;
+                    best_len = elen;
+                }
+            }
+            if (best_it != impl_->full_gpu_prefix_lru.end() &&
+                impl_->full_gpu->import_prefix_state(best_it->blob, static_cast<int64_t>(best_len))) {
+                impl_->tokens = best_it->tokens;
+                impl_->logits = best_it->logits;
+                impl_->hidden = best_it->hidden;
+                impl_->sequence = static_cast<int64_t>(best_len);
+                impl_->state_kv_len = impl_->sequence;
+                impl_->stats.mqa_kv_len = best_len;
+                impl_->stats.reused_tokens = best_len;
+                ++impl_->stats.prefix_hits;
+                ++impl_->stats.prefix_cache_hits;
+                if (impl_->draft) {
+                    impl_->draft->reset();
+                    impl_->draft_synced_len = 0;
+                    impl_->draft_pending_prev_hidden.clear();
+                    acc_hiddens = best_it->all_hiddens;
+                    if (acc_hiddens.size() == best_len) {
+                        impl_->draft_pending_prev_hidden.reserve(best_len);
+                        for (size_t i = 0; i < best_len; ++i) {
+                            if (i == 0) impl_->draft_pending_prev_hidden.emplace_back(width, 0.0f);
+                            else impl_->draft_pending_prev_hidden.push_back(acc_hiddens[i - 1]);
+                        }
+                    }
+                }
+                begin = best_len;
+                impl_->full_gpu_prefix_lru.splice(impl_->full_gpu_prefix_lru.begin(),
+                                                  impl_->full_gpu_prefix_lru, best_it);
+                restored = true;
+            }
+        }
+        if (!restored) {
+            impl_->fresh_state();
+            ++impl_->stats.prefix_misses;
+            ++impl_->stats.prefix_cache_misses;
+        }
+
+        auto save_lru = [&](size_t len) {
+            if (!impl_->options.prefill_cache || len < 32) return;
+            std::vector<uint8_t> blob;
+            if (!impl_->full_gpu->export_prefix_state(blob)) return;
+            const Hash128 key = impl_->prefix_hash(impl_->tokens, len);
+            for (auto it = impl_->full_gpu_prefix_lru.begin(); it != impl_->full_gpu_prefix_lru.end(); ++it) {
+                if (it->key == key && it->tokens.size() == len) {
+                    impl_->full_gpu_prefix_lru.erase(it);
+                    break;
+                }
+            }
+            Impl::FullGpuPrefixEntry entry;
+            entry.key = key;
+            entry.tokens.assign(impl_->tokens.begin(), impl_->tokens.begin() + static_cast<ptrdiff_t>(len));
+            entry.blob = std::move(blob);
+            entry.logits = impl_->logits;
+            entry.hidden = impl_->hidden;
+            if (impl_->draft && acc_hiddens.size() == len) entry.all_hiddens = acc_hiddens;
+            impl_->full_gpu_prefix_lru.push_front(std::move(entry));
+            while (impl_->full_gpu_prefix_lru.size() > max_lru) impl_->full_gpu_prefix_lru.pop_back();
+        };
+
+        auto run_span = [&](size_t from, size_t to) -> int {
+            if (from >= to) return 0;
+            std::vector<int64_t> slice(input.begin() + static_cast<ptrdiff_t>(from),
+                                       input.begin() + static_cast<ptrdiff_t>(to));
+            std::vector<std::vector<float>> span_h;
+            const bool want_h = static_cast<bool>(impl_->draft);
+            const std::vector<float> prev_before = (!impl_->tokens.empty() && impl_->hidden.size() == width)
+                ? impl_->hidden : std::vector<float>(width, 0.0f);
+            const int rc = impl_->full_gpu->prefill(slice, cancel, impl_->logits, impl_->hidden,
+                                                    want_h ? &span_h : nullptr);
+            if (rc != 0) {
+                if (rc == -2) ++impl_->stats.cancelled;
+                return rc;
+            }
+            impl_->tokens.insert(impl_->tokens.end(), slice.begin(), slice.end());
+            impl_->sequence = impl_->full_gpu->seq_len();
+            impl_->state_kv_len = impl_->sequence;
+            impl_->stats.mqa_kv_len = static_cast<size_t>(std::max<int64_t>(impl_->sequence, 0));
+            impl_->stats.tokens_processed += slice.size();
+            if (want_h && span_h.size() == slice.size()) {
+                for (size_t i = 0; i < slice.size(); ++i) {
+                    if (i == 0) impl_->draft_pending_prev_hidden.push_back(prev_before);
+                    else impl_->draft_pending_prev_hidden.push_back(span_h[i - 1]);
+                    acc_hiddens.push_back(span_h[i]);
+                }
+            }
+            return 0;
+        };
+
+        // Checkpoint right after [/MODEL_SETTINGS] (37) or [/SYSTEM_PROMPT] (18) for system-prompt reuse.
+        size_t sys_ckpt = 0;
+        for (size_t i = begin; i + 1 < input.size(); ++i) {
+            if (input[i] == 37 || input[i] == 18) sys_ckpt = i + 1;
+        }
+        if (sys_ckpt > begin + 32 && sys_ckpt < input.size()) {
+            const int rc1 = run_span(begin, sys_ckpt);
+            if (rc1 != 0) return rc1;
+            save_lru(sys_ckpt);
+            const int rc2 = run_span(sys_ckpt, input.size());
+            if (rc2 != 0) return rc2;
+        } else if (begin < input.size()) {
+            const int rc = run_span(begin, input.size());
+            if (rc != 0) return rc;
+        }
+        if (begin < input.size()) save_lru(input.size());
+        impl_->refresh_full_gpu_stats();
+        return 0;
+    }
+
     size_t begin = 0;
     bool cache_hit = false;
     if (impl_->photon_applicable(input)) {

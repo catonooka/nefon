@@ -91,6 +91,9 @@ struct NemoChonkEngineStats {
     size_t mqa_kv_len = 0;
     size_t vram_bytes = 0;
     size_t draft_vram_bytes = 0;
+    int moe_cache_slots = 0;
+    double moe_cache_vram_mib = 0.0;
+    uint64_t moe_cache_bytes_fetched = 0;
     bool draft_shared_embed = false;
 };
 
