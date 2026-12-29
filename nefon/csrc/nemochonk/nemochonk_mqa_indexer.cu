@@ -263,9 +263,12 @@ __global__ void indexer_write_k_kernel(
 __global__ void indexer_score_kernel(
     const float* __restrict__ q, const float* __restrict__ w,
     const __half* __restrict__ k_cache, float* __restrict__ scores,
-    int M, int D_idx, int H_idx, PastRef past) {
-    const int past_len = past_value(past);
+    int M, int m_offset, int D_idx, int H_idx, int top_k, PastRef past) {
+    const int past_len = past_value(past) + m_offset;
     const int n_kv = past_len + M;
+    // When every query in this slice sees <= top_k keys, indexer_topk_kernel
+    // selects [0..valid-1] directly without reading scores.
+    if (n_kv <= top_k) return;
     const int stride = gridDim.x * blockDim.x;
     // Grid-stride scoring keeps launch dimensions graph-static: the device
     // past-length pointer is read only on device, never on the host.
@@ -294,10 +297,10 @@ __global__ void indexer_score_kernel(
 
 __global__ void indexer_topk_kernel(
     const float* __restrict__ scores, int32_t* __restrict__ out,
-    int M, int top_k, PastRef past) {
+    int M, int m_offset, int top_k, PastRef past) {
     const int m = blockIdx.x;
     const int tid = threadIdx.x;
-    const int valid = past_value(past) + m + 1;
+    const int valid = past_value(past) + m_offset + m + 1;
     int32_t* row = out + static_cast<size_t>(m) * top_k;
     for (int i = tid; i < top_k; i += kBlock) row[i] = -1;
     __shared__ uint32_t sc[512];
@@ -707,9 +710,17 @@ void launch_indexer_score_and_topk(
     int M, int past_len, int D_idx, int H_idx, int top_k, cudaStream_t stream) {
     if (M <= 0 || D_idx <= 0 || H_idx <= 0 || top_k <= 0) return;
     const PastRef past{nullptr, past_len};
-    indexer_score_kernel<<<256, kBlock, 0, stream>>>(
-        d_q_idx, d_w_idx, d_k_cache, d_scores, M, D_idx, H_idx, past);
-    indexer_topk_kernel<<<M, kBlock, 0, stream>>>(d_scores, d_topk_idx, M, top_k, past);
+    constexpr int kIdxSlice = 64;
+    for (int off = 0; off < M; off += kIdxSlice) {
+        const int sub = (M - off < kIdxSlice) ? (M - off) : kIdxSlice;
+        indexer_score_kernel<<<256, kBlock, 0, stream>>>(
+            d_q_idx + static_cast<size_t>(off) * H_idx * D_idx,
+            d_w_idx + static_cast<size_t>(off) * H_idx,
+            d_k_cache, d_scores, sub, off, D_idx, H_idx, top_k, past);
+        indexer_topk_kernel<<<sub, kBlock, 0, stream>>>(
+            d_scores, d_topk_idx + static_cast<size_t>(off) * top_k,
+            sub, off, top_k, past);
+    }
 }
 
 void launch_indexer_score_and_topk(
@@ -718,9 +729,17 @@ void launch_indexer_score_and_topk(
     int M, const int32_t* d_past_len, int D_idx, int H_idx, int top_k, cudaStream_t stream) {
     if (M <= 0 || D_idx <= 0 || H_idx <= 0 || top_k <= 0 || d_past_len == nullptr) return;
     const PastRef past{d_past_len, 0};
-    indexer_score_kernel<<<256, kBlock, 0, stream>>>(
-        d_q_idx, d_w_idx, d_k_cache, d_scores, M, D_idx, H_idx, past);
-    indexer_topk_kernel<<<M, kBlock, 0, stream>>>(d_scores, d_topk_idx, M, top_k, past);
+    constexpr int kIdxSlice = 64;
+    for (int off = 0; off < M; off += kIdxSlice) {
+        const int sub = (M - off < kIdxSlice) ? (M - off) : kIdxSlice;
+        indexer_score_kernel<<<256, kBlock, 0, stream>>>(
+            d_q_idx + static_cast<size_t>(off) * H_idx * D_idx,
+            d_w_idx + static_cast<size_t>(off) * H_idx,
+            d_k_cache, d_scores, sub, off, D_idx, H_idx, top_k, past);
+        indexer_topk_kernel<<<sub, kBlock, 0, stream>>>(
+            d_scores, d_topk_idx + static_cast<size_t>(off) * top_k,
+            sub, off, top_k, past);
+    }
 }
 
 void launch_mqa_advance_past_len(int32_t* d_past_len, int M, cudaStream_t stream) {

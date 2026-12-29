@@ -730,6 +730,7 @@ private:
     int32_t* d_tick_      = nullptr;  // current step counter
     int32_t* d_borrow_begin_ = nullptr;
     int32_t* d_borrow_end_   = nullptr;
+    int32_t* d_free_count_   = nullptr;  // O(1) fast-path guard for free-slot scan
     // 8-class LRU as per-class doubly-linked lists over slots.
     int32_t* d_lru_next_  = nullptr;
     int32_t* d_lru_prev_  = nullptr;
@@ -775,6 +776,8 @@ private:
     cudaEvent_t  ev_gu_done_ = nullptr;
     cudaEvent_t  ev_down_done_ = nullptr;
     cudaEvent_t  ev_book_done_ = nullptr;
+    cudaEvent_t  ev_prefill_ready_[2] = {nullptr, nullptr};
+    cudaEvent_t  ev_prefill_done_[2]  = {nullptr, nullptr};
 };
 
 }  // namespace hf

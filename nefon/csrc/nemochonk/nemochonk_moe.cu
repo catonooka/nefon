@@ -25,10 +25,125 @@ namespace {
 
 constexpr int kMaxUnique = kMoeCacheMaxUnique;
 constexpr int kMaxPairs = kMoeCacheMaxPairs;
-constexpr int kMaxTokens = kMoeCacheMaxBatchM;
+constexpr int kMaxPrefillTokens = 1024;
 constexpr int kMaxRouterE = 512;
 constexpr int kMaxRouterK = 16;
 constexpr float kWeightFloor = 6.103515625e-5f;
+
+// Full-GPU parallel router stage 1: compute [M, E] logits across all SMs
+// (8 experts/CTA, 16-lane half-warps, float4 vectorized loads when 4-aligned).
+__global__ __launch_bounds__(128) void nemochonk_router_gemv_kernel(
+    const float* __restrict__ weight, const float* __restrict__ bias,
+    const float* __restrict__ shortcut, float* __restrict__ out_logits,
+    int M, int shortcut_size, int E) {
+    const int m = blockIdx.y;
+    const int hw = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int e = blockIdx.x * 8 + hw;
+    if (m >= M || e >= E) return;
+
+    const float* w = weight + static_cast<size_t>(e) * shortcut_size;
+    const float* x = shortcut + static_cast<size_t>(m) * shortcut_size;
+    float acc = 0.0f;
+    if ((shortcut_size & 3) == 0) {
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const int n4 = shortcut_size >> 2;
+        for (int i = lane; i < n4; i += 16) {
+            const float4 a = w4[i];
+            const float4 b = x4[i];
+            acc = fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, fmaf(a.w, b.w, acc))));
+        }
+    } else {
+        for (int h = lane; h < shortcut_size; h += 16) {
+            acc = fmaf(w[h], x[h], acc);
+        }
+    }
+#if !defined(__HIP_PLATFORM_AMD__)
+    acc += __shfl_down_sync(0xffffffffu, acc, 8);
+    acc += __shfl_down_sync(0xffffffffu, acc, 4);
+    acc += __shfl_down_sync(0xffffffffu, acc, 2);
+    acc += __shfl_down_sync(0xffffffffu, acc, 1);
+#else
+    acc += __shfl_down(acc, 8, 16);
+    acc += __shfl_down(acc, 4, 16);
+    acc += __shfl_down(acc, 2, 16);
+    acc += __shfl_down(acc, 1, 16);
+#endif
+    if (lane == 0) {
+        out_logits[static_cast<size_t>(m) * E + e] = acc + (bias ? bias[e] : 0.0f);
+    }
+}
+
+// Full-GPU parallel router stage 2: 256-thread parallel sigmoid + bias + K tree argmax passes
+// with deterministic smallest-id tie-breaking (identical to scalar top-K, ~15-20x faster).
+__global__ __launch_bounds__(256) void nemochonk_router_topk_kernel(
+    const float* __restrict__ in_logits, const float* __restrict__ exp_b,
+    int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
+    int E, int K, bool bias_on_logits, float scale) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* logits = in_logits + static_cast<size_t>(m) * E;
+    __shared__ float s_score[kMaxRouterE];
+    __shared__ float s_prob[kMaxRouterE];
+    __shared__ float red_val[256];
+    __shared__ int32_t red_id[256];
+    __shared__ int32_t sel_id[kMaxRouterK];
+    __shared__ float sel_prob[kMaxRouterK];
+
+    for (int e = tid; e < E; e += 256) {
+        const float z = logits[e];
+        const float p = (z >= 0.0f)
+            ? 1.0f / (1.0f + __expf(-z))
+            : __expf(z) / (1.0f + __expf(z));
+        s_prob[e] = p;
+        s_score[e] = (bias_on_logits ? z : p) + (exp_b ? exp_b[e] : 0.0f);
+    }
+    __syncthreads();
+
+    for (int k = 0; k < K; ++k) {
+        float best_v = -std::numeric_limits<float>::infinity();
+        int32_t best_e = std::numeric_limits<int32_t>::max();
+        for (int e = tid; e < E; e += 256) {
+            const float v = s_score[e];
+            if (v > best_v || (v == best_v && e < best_e)) {
+                best_v = v;
+                best_e = e;
+            }
+        }
+        red_val[tid] = best_v;
+        red_id[tid] = best_e;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                const float ov = red_val[tid + s];
+                const int32_t oe = red_id[tid + s];
+                if (ov > red_val[tid] || (ov == red_val[tid] && oe < red_id[tid])) {
+                    red_val[tid] = ov;
+                    red_id[tid] = oe;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const int32_t win = red_id[0];
+            sel_id[k] = win;
+            sel_prob[k] = (win < E) ? s_prob[win] : 0.0f;
+            if (win < E) s_score[win] = -std::numeric_limits<float>::infinity();
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += sel_prob[k];
+        const float denom = fmaxf(sum, kWeightFloor);
+        for (int k = 0; k < K; ++k) {
+            out_ids[static_cast<size_t>(m) * K + k] = sel_id[k];
+            out_weights[static_cast<size_t>(m) * K + k] = sel_prob[k] / denom * scale;
+        }
+    }
+}
 
 __global__ void nemochonk_router_kernel(
     const float* __restrict__ weight, const float* __restrict__ bias,
@@ -126,39 +241,6 @@ __global__ void resident_desc_kernel(
     count[0] = n;
 }
 
-__global__ void cache_desc_kernel(
-    const MoeCacheDispatchList* __restrict__ hit,
-    const MoeCacheDispatchList* __restrict__ miss,
-    const uint8_t* __restrict__ bank_up, const uint8_t* __restrict__ bank_down,
-    size_t up_stride, size_t down_stride,
-    void** __restrict__ up_desc, void** __restrict__ down_desc,
-    float* __restrict__ weight_desc,
-    void** __restrict__ miss_up_desc, void** __restrict__ miss_down_desc,
-    float* __restrict__ miss_weight_desc,
-    int32_t* __restrict__ hit_count, int32_t* __restrict__ miss_count) {
-    const int u = threadIdx.x;
-    if (u < kMaxUnique) {
-        if (u < hit->num_unique) {
-            const int slot = hit->slot_id[u];
-            const int row = hit->row_off[u];
-            up_desc[u] = const_cast<uint8_t*>(bank_up + static_cast<size_t>(slot) * up_stride);
-            down_desc[u] = const_cast<uint8_t*>(bank_down + static_cast<size_t>(slot) * down_stride);
-            weight_desc[u] = (row >= 0 && row < hit->num_pairs) ? hit->row_wt[row] : 0.0f;
-        }
-        if (u < miss->num_unique) {
-            const int slot = miss->slot_id[u];
-            const int row = miss->row_off[u];
-            miss_up_desc[u] = const_cast<uint8_t*>(bank_up + static_cast<size_t>(slot) * up_stride);
-            miss_down_desc[u] = const_cast<uint8_t*>(bank_down + static_cast<size_t>(slot) * down_stride);
-            miss_weight_desc[u] = (row >= 0 && row < miss->num_pairs) ? miss->row_wt[row] : 0.0f;
-        }
-    }
-    if (u == 0) {
-        hit_count[0] = hit->num_unique;
-        miss_count[0] = miss->num_unique;
-    }
-}
-
 __global__ void legacy_desc_kernel(
     const int32_t* __restrict__ slot, const float* __restrict__ weight,
     const uint8_t* __restrict__ bank_up, const uint8_t* __restrict__ bank_down,
@@ -234,6 +316,7 @@ struct NemoChonkMoePool::State {
     float* d_legacy_weight = nullptr;
     int32_t* d_prefill_idx = nullptr;
     float* d_prefill_w = nullptr;
+    float* d_router_logits = nullptr;
     cudaStream_t last_stream = nullptr;
 
     // Path D host-side LRU and telemetry. Slots are explicit staging banks.
@@ -267,6 +350,7 @@ struct NemoChonkMoePool::State {
         if (d_legacy_weight) cudaFree(d_legacy_weight);
         if (d_prefill_idx) cudaFree(d_prefill_idx);
         if (d_prefill_w) cudaFree(d_prefill_w);
+        if (d_router_logits) cudaFree(d_router_logits);
         for (auto& r : rt) {
             if (r.d_router_weight) cudaFree(r.d_router_weight);
             if (r.d_router_bias) cudaFree(r.d_router_bias);
@@ -308,37 +392,42 @@ struct NemoChonkMoePool::State {
         }
     }
 
-    void finish_cache_one(int index, const float* latent, float* out,
-                          bool add_to_y, cudaStream_t stream) {
+    // Batched in-graph cache execution for M=1..8 (CUDA Graph capturable):
+    //   - Uses deduplicated CSR hit/miss lists populated by launch_assign(M) in begin_layer_async
+    //   - Reads each shared expert weight ONCE across all M verify tokens
+    //   - Fuses ReluClamp(16)^2 in registers on Up and saturates all SMs on Down
+    void finish_cache_batch(int index, const float* latent, float* out, int M,
+                            bool add_to_y, cudaStream_t stream) {
         auto& r = layer(index);
-        cache_desc_kernel<<<1, kMaxUnique, 0, stream>>>(
-            cache.d_hit_list(), cache.d_miss_list(), bank_up, bank_down,
-            layout.up_stride, layout.down_stride,
-            d_up_desc, d_down_desc, d_weight_desc,
-            d_up_desc + kMaxUnique, d_down_desc + kMaxUnique,
-            d_weight_desc + kMaxUnique, d_hit_count, d_miss_count);
-        check_cuda(cudaGetLastError(), "cache_desc_kernel");
         if (!add_to_y) {
-            check_cuda(cudaMemsetAsync(out, 0, static_cast<size_t>(r.H) * sizeof(float), stream),
+            check_cuda(cudaMemsetAsync(out, 0, static_cast<size_t>(M) * r.H * sizeof(float), stream),
                        "cache output clear");
         }
+        const int max_u = std::min(kMaxUnique, M * cfg.top_k);
+        const MoeCacheDispatchList* hit = cache.d_hit_list();
+        const MoeCacheDispatchList* miss = cache.d_miss_list();
 
-        // Hits consume the already resident banks immediately. Miss Up/Down are
-        // joined independently with the split fill events.
-        ggml_q::launch_ggml_moe_up_relu2_m1(
-            r.up_type, reinterpret_cast<const void* const*>(d_up_desc), latent,
-            d_inter, kMaxUnique, r.ff, r.D, stream, d_hit_count);
-        ggml_q::launch_ggml_moe_down_weighted_m1(
-            r.down_type, reinterpret_cast<const void* const*>(d_down_desc), d_inter,
-            d_weight_desc, out, kMaxUnique, r.H, r.ff, true, stream, d_hit_count);
+        // Hits consume the already-resident banks immediately while stream_fill_ copies misses.
+        ggml_q::launch_ggml_moe_up_relu2_dispatch(
+            r.up_type, bank_up, layout.up_stride,
+            &hit->num_unique, hit->slot_id, hit->row_off, hit->row_cnt, hit->tok_row,
+            latent, d_inter, max_u, r.ff, r.D, stream);
+        ggml_q::launch_ggml_moe_down_weighted_dispatch(
+            r.down_type, bank_down, layout.down_stride,
+            &hit->num_unique, hit->slot_id, hit->row_off, hit->row_cnt, hit->tok_row, hit->row_wt,
+            d_inter, out, max_u, r.H, r.ff, stream);
+
+        // Join split fill events: Up ready -> Miss Up; Down ready -> Miss Down.
         cache.wait_gu_ready(stream);
-        ggml_q::launch_ggml_moe_up_relu2_m1(
-            r.up_type, reinterpret_cast<const void* const*>(d_up_desc + kMaxUnique), latent,
-            d_inter, kMaxUnique, r.ff, r.D, stream, d_miss_count);
+        ggml_q::launch_ggml_moe_up_relu2_dispatch(
+            r.up_type, bank_up, layout.up_stride,
+            &miss->num_unique, miss->slot_id, miss->row_off, miss->row_cnt, miss->tok_row,
+            latent, d_inter, max_u, r.ff, r.D, stream);
         cache.wait_down_ready(stream);
-        ggml_q::launch_ggml_moe_down_weighted_m1(
-            r.down_type, reinterpret_cast<const void* const*>(d_down_desc + kMaxUnique), d_inter,
-            d_weight_desc + kMaxUnique, out, kMaxUnique, r.H, r.ff, true, stream, d_miss_count);
+        ggml_q::launch_ggml_moe_down_weighted_dispatch(
+            r.down_type, bank_down, layout.down_stride,
+            &miss->num_unique, miss->slot_id, miss->row_off, miss->row_cnt, miss->tok_row, miss->row_wt,
+            d_inter, out, max_u, r.H, r.ff, stream);
         cache.wait_book_ready(stream);
     }
 
@@ -457,7 +546,7 @@ struct NemoChonkMoePool::State {
                                __nv_bfloat16* bf16_scratch, float* f32_scratch,
                                cublasHandle_t cublas, bool add_to_y, cudaStream_t stream) {
         auto& r = layer(index);
-        if (M <= 0 || M > kMaxTokens || M * cfg.top_k > kMaxPairs)
+        if (M <= 0 || M > kMaxPrefillTokens)
             throw std::runtime_error("NemoChonkMoePool: resident batch exceeds dispatch bounds");
         if (!add_to_y) {
             check_cuda(cudaMemsetAsync(out, 0, static_cast<size_t>(M) * r.H * sizeof(float), stream),
@@ -523,7 +612,7 @@ struct NemoChonkMoePool::State {
                         __nv_bfloat16* bf16_scratch, float* f32_scratch,
                         cublasHandle_t cublas, bool add_to_y, cudaStream_t stream) {
         auto& r = layer(index);
-        if (M <= 0 || M > kMaxTokens || M * cfg.top_k > kMaxPairs) {
+        if (M <= 0 || M > kMaxPrefillTokens) {
             throw std::runtime_error("NemoChonkMoePool: prefill exceeds dispatch bounds");
         }
         if (!add_to_y) {
@@ -599,7 +688,21 @@ struct NemoChonkMoePool::State {
             }
         }
 
-        cache.begin_prefill_borrow(borrow, stream);
+        const bool auto_borrow = !cache.prefill_borrow_active();
+        struct BorrowGuard {
+            InGraphMoeCache* c = nullptr;
+            cudaStream_t s = nullptr;
+            ~BorrowGuard() {
+                if (c) {
+                    try { c->end_prefill_borrow(s); } catch (...) {}
+                }
+            }
+        } guard;
+        if (auto_borrow) {
+            cache.begin_prefill_borrow(borrow, stream);
+            guard.c = &cache;
+            guard.s = stream;
+        }
         PrefillWaveCallback cb;
         cb.run_wave = [&](const int32_t* expert_ids, const uint8_t* const*,
                           const uint8_t* const* up_ptrs, const uint8_t* const* down_ptrs,
@@ -618,7 +721,10 @@ struct NemoChonkMoePool::State {
             }
         };
         cache.stream_prefill_layer(index, unique.data(), static_cast<int>(unique.size()), cb, stream);
-        cache.end_prefill_borrow(stream);
+        if (auto_borrow) {
+            guard.c = nullptr;
+            cache.end_prefill_borrow(stream);
+        }
     }
 };
 
@@ -822,16 +928,16 @@ void NemoChonkMoePool::init(const NemoChonkConfig& cfg,
                 check_cuda(cudaMemcpy(r.d_exp_probs_b, spec.exp_probs_b, E * sizeof(float),
                                       cudaMemcpyHostToDevice), "router exp_b upload");
             }
-            check_cuda(cudaMalloc(&r.d_topk_ids, kMaxTokens * cfg.top_k * sizeof(int32_t)),
+            check_cuda(cudaMalloc(&r.d_topk_ids, kMaxPrefillTokens * cfg.top_k * sizeof(int32_t)),
                        "top-k ids alloc");
-            check_cuda(cudaMalloc(&r.d_topk_w, kMaxTokens * cfg.top_k * sizeof(float)),
+            check_cuda(cudaMalloc(&r.d_topk_w, kMaxPrefillTokens * cfg.top_k * sizeof(float)),
                        "top-k weights alloc");
         }
 
         check_cuda(cudaMalloc(&s.d_up_desc, 2 * kMaxUnique * sizeof(void*)), "Up descriptors alloc");
         check_cuda(cudaMalloc(&s.d_down_desc, 2 * kMaxUnique * sizeof(void*)), "Down descriptors alloc");
         check_cuda(cudaMalloc(&s.d_weight_desc, 2 * kMaxUnique * sizeof(float)), "weight descriptors alloc");
-        check_cuda(cudaMalloc(&s.d_inter, static_cast<size_t>(kMaxUnique) * s.max_ff * sizeof(float)),
+        check_cuda(cudaMalloc(&s.d_inter, static_cast<size_t>(kMaxPairs) * s.max_ff * sizeof(float)),
                    "MoE intermediate alloc");
         check_cuda(cudaMalloc(&s.d_resident_count, sizeof(int32_t)), "resident count alloc");
         check_cuda(cudaMalloc(&s.d_hit_count, sizeof(int32_t)), "hit count alloc");
@@ -840,8 +946,12 @@ void NemoChonkMoePool::init(const NemoChonkConfig& cfg,
         check_cuda(cudaMalloc(&s.d_hits, sizeof(uint64_t)), "hit stats alloc");
         check_cuda(cudaMalloc(&s.d_legacy_slot, sizeof(int32_t)), "legacy slot alloc");
         check_cuda(cudaMalloc(&s.d_legacy_weight, sizeof(float)), "legacy weight alloc");
-        check_cuda(cudaMalloc(&s.d_prefill_idx, kMaxPairs * sizeof(int32_t)), "prefill indices alloc");
-        check_cuda(cudaMalloc(&s.d_prefill_w, kMaxPairs * sizeof(float)), "prefill weights alloc");
+        check_cuda(cudaMalloc(&s.d_prefill_idx, static_cast<size_t>(kMaxPrefillTokens) * cfg.top_k * sizeof(int32_t)),
+                   "prefill indices alloc");
+        check_cuda(cudaMalloc(&s.d_prefill_w, static_cast<size_t>(kMaxPrefillTokens) * cfg.top_k * sizeof(float)),
+                   "prefill weights alloc");
+        check_cuda(cudaMalloc(&s.d_router_logits, static_cast<size_t>(kMaxPrefillTokens) * E * sizeof(float)),
+                   "router logits alloc");
         check_cuda(cudaMemset(s.d_lookups, 0, sizeof(uint64_t)), "lookup stats reset");
         check_cuda(cudaMemset(s.d_hits, 0, sizeof(uint64_t)), "hit stats reset");
     } catch (...) {
@@ -881,20 +991,32 @@ void NemoChonkMoePool::finish_decode_m1(int moe_layer, const float* d_latent,
 
 void NemoChonkMoePool::begin_layer_async(int moe_layer, const float* d_shortcut, int M,
                                          cudaStream_t compute_stream) {
-    if (!state_ || !d_shortcut || M <= 0 || M > kMaxTokens || M * state_->cfg.top_k > kMaxPairs) {
+    if (!state_ || !d_shortcut || M <= 0 || M > kMaxPrefillTokens) {
         throw std::runtime_error("NemoChonkMoePool::begin_layer_async: invalid batch");
     }
     State& s = *state_;
     auto& r = s.layer(moe_layer);
     if (!r.d_router_weight) throw std::runtime_error("NemoChonkMoePool::begin_layer_async: no router");
-    launch_nemochonk_router(r.d_router_weight, r.d_router_bias, r.d_exp_probs_b, d_shortcut,
-                            r.d_topk_ids, r.d_topk_w, M, r.shortcut, r.E, s.cfg.top_k,
-                            r.router_bias_on_logits, s.cfg.expert_weights_scale, compute_stream);
+    {
+        dim3 rgrid((r.E + 7) / 8, M);
+        nemochonk_router_gemv_kernel<<<rgrid, 128, 0, compute_stream>>>(
+            r.d_router_weight, r.d_router_bias, d_shortcut, s.d_router_logits,
+            M, r.shortcut, r.E);
+        nemochonk_router_topk_kernel<<<M, 256, 0, compute_stream>>>(
+            s.d_router_logits, r.d_exp_probs_b, r.d_topk_ids, r.d_topk_w,
+            r.E, s.cfg.top_k, r.router_bias_on_logits, s.cfg.expert_weights_scale);
+        check_cuda(cudaGetLastError(), "nemochonk parallel router");
+    }
     s.pending_ids[moe_layer] = r.d_topk_ids;
     s.pending_w[moe_layer] = r.d_topk_w;
     s.last_stream = compute_stream;
-    if (s.actual_mode == NemoChonkMoePoolMode::InGraphCache && M <= 8) {
-        s.cache.launch_assign(moe_layer, r.d_topk_ids, r.d_topk_w, 1, s.cfg.top_k, compute_stream);
+    const bool ingraph_batch =
+        (s.actual_mode == NemoChonkMoePoolMode::InGraphCache && M <= 8 &&
+         M * s.cfg.top_k <= kMaxUnique && M * s.cfg.top_k <= kMaxPairs);
+    if (ingraph_batch) {
+        // Assign & async-fill ALL M tokens' deduplicated experts together so cold
+        // misses for the whole verify batch overlap GDP3/MQA completely!
+        s.cache.launch_assign(moe_layer, r.d_topk_ids, r.d_topk_w, M, s.cfg.top_k, compute_stream);
         s.cache.launch_fill_async(compute_stream, moe_layer);
         s.cache.launch_book_async(compute_stream);
     }
@@ -905,7 +1027,7 @@ void NemoChonkMoePool::finish_layer(int moe_layer, const float* d_latent,
                                     __nv_bfloat16* d_bf16_scratch, float* d_f32_scratch,
                                     cublasHandle_t cublas, cudaStream_t compute_stream,
                                     bool add_to_y) {
-    if (!state_ || !d_latent || !d_routed_out || M <= 0) {
+    if (!state_ || !d_latent || !d_routed_out || M <= 0 || M > kMaxPrefillTokens) {
         throw std::runtime_error("NemoChonkMoePool::finish_layer: invalid arguments");
     }
     State& s = *state_;
@@ -914,32 +1036,22 @@ void NemoChonkMoePool::finish_layer(int moe_layer, const float* d_latent,
         throw std::runtime_error("NemoChonkMoePool::finish_layer: begin call required");
     }
     s.last_stream = compute_stream;
+    const bool ingraph_batch =
+        (s.actual_mode == NemoChonkMoePoolMode::InGraphCache && M <= 8 &&
+         M * s.cfg.top_k <= kMaxUnique && M * s.cfg.top_k <= kMaxPairs);
     if (M == 1) {
         if (s.actual_mode == NemoChonkMoePoolMode::InGraphCache) {
-            s.finish_cache_one(moe_layer, d_latent, d_routed_out, add_to_y, compute_stream);
+            s.finish_cache_batch(moe_layer, d_latent, d_routed_out, 1, add_to_y, compute_stream);
         } else if (s.actual_mode == NemoChonkMoePoolMode::Resident) {
             s.finish_resident_one(moe_layer, d_latent, d_routed_out, add_to_y, compute_stream);
         } else {
             s.finish_legacy_one(moe_layer, s.pending_ids[moe_layer], s.pending_w[moe_layer],
                                 d_latent, d_routed_out, add_to_y, compute_stream);
         }
-    } else if (s.actual_mode == NemoChonkMoePoolMode::InGraphCache && M <= 8) {
-        // Small verify/decode batches (e.g. MTP-2 M=3): keep the in-graph VRAM cache hot
-        // with zero CPU syncs instead of borrowing/resetting the cache directory.
-        // Token 0 was already assigned/filled in begin_layer_async (overlapping GDP3/MQA).
-        s.finish_cache_one(moe_layer, d_latent, d_routed_out, add_to_y, compute_stream);
-        const int K = s.cfg.top_k;
-        for (int m = 1; m < M; ++m) {
-            s.cache.launch_assign(moe_layer, s.pending_ids[moe_layer] + static_cast<size_t>(m) * K,
-                                  s.pending_w[moe_layer] + static_cast<size_t>(m) * K,
-                                  1, K, compute_stream);
-            s.cache.launch_fill_async(compute_stream, moe_layer);
-            s.cache.launch_book_async(compute_stream);
-            s.finish_cache_one(moe_layer,
-                               d_latent + static_cast<size_t>(m) * r.D,
-                               d_routed_out + static_cast<size_t>(m) * r.H,
-                               add_to_y, compute_stream);
-        }
+    } else if (ingraph_batch) {
+        // Batched in-graph verify/decode (e.g. MTP-2 M=3): all M tokens were already
+        // deduplicated and async-filled in begin_layer_async; zero CPU syncs, CUDA-Graph safe!
+        s.finish_cache_batch(moe_layer, d_latent, d_routed_out, M, add_to_y, compute_stream);
     } else if (s.actual_mode == NemoChonkMoePoolMode::InGraphCache) {
         if (!d_bf16_scratch || !d_f32_scratch || !cublas) {
             throw std::runtime_error("NemoChonkMoePool::finish_layer: prefill scratch required");
@@ -953,6 +1065,16 @@ void NemoChonkMoePool::finish_layer(int moe_layer, const float* d_latent,
                                 add_to_y, compute_stream);
     } else {
         s.finish_sequential(moe_layer, d_latent, d_routed_out, M, add_to_y, compute_stream);
+    }
+}
+
+void NemoChonkMoePool::begin_prefill_borrow(cudaStream_t stream) {
+    if (!state_) return;
+    State& s = *state_;
+    if (s.actual_mode == NemoChonkMoePoolMode::InGraphCache &&
+        !s.cache.prefill_borrow_active()) {
+        const int borrow = std::max(1, std::min(s.slots, s.slots / 3));
+        s.cache.begin_prefill_borrow(borrow, stream);
     }
 }
 

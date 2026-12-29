@@ -552,5 +552,26 @@ void launch_ggml_moe_expert_multi_m_relu2(
     __nv_bfloat16* d_bf16_scratch, float* d_f32_scratch,
     cublasHandle_t cublas, cudaStream_t stream);
 
+// Batched in-graph CSR dispatch for M=1..8 ReluClamp(16)^2 MoE (CUDA Graph capturable):
+// Reads each unique expert weight ONCE from VRAM across all tokens sharing that expert,
+// fuses ReluClamp(16)^2 in registers on Up, and saturates all SMs on Down via (row_tile, u).
+void launch_ggml_moe_up_relu2_dispatch(
+    uint32_t up_type,
+    const uint8_t* d_bank_up, size_t up_stride,
+    const int32_t* d_num_unique, const int32_t* d_slot_id,
+    const int32_t* d_row_off, const int32_t* d_row_cnt,
+    const int32_t* d_tok_row,
+    const float* d_x_all, float* d_inter_pairs,
+    int max_unique, int FF, int D_in, cudaStream_t stream);
+
+void launch_ggml_moe_down_weighted_dispatch(
+    uint32_t down_type,
+    const uint8_t* d_bank_down, size_t down_stride,
+    const int32_t* d_num_unique, const int32_t* d_slot_id,
+    const int32_t* d_row_off, const int32_t* d_row_cnt,
+    const int32_t* d_tok_row, const float* d_row_wt,
+    const float* d_inter_pairs, float* d_out_all,
+    int max_unique, int D_out, int FF, cudaStream_t stream);
+
 } // namespace ggml_q
 } // namespace hf

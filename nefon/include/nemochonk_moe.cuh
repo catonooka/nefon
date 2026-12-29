@@ -105,8 +105,10 @@ public:
                       cublasHandle_t cublas, cudaStream_t compute_stream,
                       bool add_to_y = true);
 
-    // Returns borrowed prefill slots to the directory after a Path B wave.
-    // finish_layer(M>1) calls this automatically; exposed for custom drivers.
+    // Borrow/return prefill slots around a multi-layer Path B prefill chunk.
+    // finish_layer(M>1) auto-borrows if not already active; calling begin/reset
+    // once per chunk avoids redundant per-layer directory invalidation.
+    void begin_prefill_borrow(cudaStream_t stream);
     void reset_directory_after_prefill(cudaStream_t stream);
 
     // Blocking health/test only. Never call from a capture/replay hot path.

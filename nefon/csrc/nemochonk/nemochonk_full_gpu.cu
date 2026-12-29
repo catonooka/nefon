@@ -228,15 +228,19 @@ struct NemoChonkFullGpuRunner::Impl {
     float* d_sh_out = nullptr;
     float* d_hidden_normed = nullptr; // [max(kMaxVerifySteps, 1), H]
     float* d_logits = nullptr;        // [V]
+    float* d_verify_logits = nullptr; // [kMaxVerifySteps, V]
     __nv_bfloat16* d_x_bf16 = nullptr;
     __nv_bfloat16* d_w_bf16 = nullptr;
     size_t w_bf16_elems = 0;
     __nv_bfloat16* d_y_bf16 = nullptr;
     float* d_moe_f32_scratch = nullptr;
 
-    // Unified M=1 CUDA Graph
+    // Unified M=1 and M=2..kMaxVerifySteps CUDA Graphs
     cudaGraph_t m1_graph = nullptr;
     cudaGraphExec_t m1_graph_exec = nullptr;
+    cudaGraph_t verify_graph[kMaxVerifySteps + 1] = {};
+    cudaGraphExec_t verify_graph_exec[kMaxVerifySteps + 1] = {};
+    bool warmed_verify[kMaxVerifySteps + 1] = {};
     uint64_t graph_captures_count = 0;
     uint64_t graph_replays_count = 0;
     bool warmed_m1 = false;
@@ -249,6 +253,11 @@ struct NemoChonkFullGpuRunner::Impl {
     void destroy_graph() {
         if (m1_graph_exec) { cudaGraphExecDestroy(m1_graph_exec); m1_graph_exec = nullptr; }
         if (m1_graph) { cudaGraphDestroy(m1_graph); m1_graph = nullptr; }
+        for (int m = 0; m <= kMaxVerifySteps; ++m) {
+            if (verify_graph_exec[m]) { cudaGraphExecDestroy(verify_graph_exec[m]); verify_graph_exec[m] = nullptr; }
+            if (verify_graph[m]) { cudaGraphDestroy(verify_graph[m]); verify_graph[m] = nullptr; }
+            warmed_verify[m] = false;
+        }
     }
 
     void release() {
@@ -350,10 +359,10 @@ struct NemoChonkFullGpuRunner::Impl {
         const int K_conv = cfg.ssm_conv_kernel;
         const int inner = cfg.ssm_inner_size;
 
-        const int max_moe_batch = std::min(kMoeCacheMaxBatchM,
-                                           kMoeCacheMaxPairs / std::max(1, cfg.top_k));
-        max_chunk = std::clamp(opts.prefill_batch > 0 ? opts.prefill_batch : max_moe_batch,
-                               kMaxVerifySteps, max_moe_batch);
+        constexpr int kMaxPrefillChunk = 1024;
+        max_chunk = std::clamp(opts.prefill_batch > 0 ? opts.prefill_batch : kMaxPrefillChunk,
+                               kMaxVerifySteps, kMaxPrefillChunk);
+        const int idx_scores_rows = std::min(max_chunk, 64);
         const int req_ctx = opts.max_seq_len > 0 ? opts.max_seq_len : std::min(cfg.context_length, 65536);
         max_seq = std::clamp(req_ctx, 2048, 262144);
 
@@ -468,15 +477,16 @@ struct NemoChonkFullGpuRunner::Impl {
             align256(static_cast<size_t>(max_chunk) * hi * di * sizeof(float)) + // iq
             align256(static_cast<size_t>(max_chunk) * hi * sizeof(float)) + // iw
             align256(static_cast<size_t>(max_chunk) * std::max(1, cfg.indexer_top_k) * sizeof(int32_t)) + // topk
-            align256(static_cast<size_t>(max_chunk) * max_seq * sizeof(float)) + // idx_scores
+            align256(static_cast<size_t>(idx_scores_rows) * max_seq * sizeof(float)) + // idx_scores (64-token sliced)
             align256(static_cast<size_t>(max_chunk) * D_lat * sizeof(float)) * 3 + // latent, routed_out, routed_normed
             align256(static_cast<size_t>(max_chunk) * max_up_dim * sizeof(float)) + // ff_up
             align256(static_cast<size_t>(max_chunk) * H * sizeof(float)) + // hidden_normed
             align256(static_cast<size_t>(V) * sizeof(float)) + // logits
+            align256(static_cast<size_t>(kMaxVerifySteps) * V * sizeof(float)) + // verify_logits
             align256(static_cast<size_t>(max_chunk) * max_k_dim * sizeof(__nv_bfloat16)) +
             align256(w_bf16_elems * sizeof(__nv_bfloat16)) +
             align256(static_cast<size_t>(max_chunk) * max_n_dim * sizeof(__nv_bfloat16)) +
-            align256(static_cast<size_t>(max_chunk) * (4096 + D_lat) * sizeof(float));
+            align256(8ULL * (4096 + D_lat) * sizeof(float));
 
         const size_t dense_arena_bytes = hf::align_up(dense_bytes + gdp_total + mqa_total + scratch_bytes + (32ULL << 20), 1ULL << 20);
         dense_arena = std::make_unique<StaticGpuArena>();
@@ -617,7 +627,7 @@ struct NemoChonkFullGpuRunner::Impl {
         d_iq = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * hi * di, "iq");
         d_iw = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * hi, "iw");
         d_topk_idx = dense_arena->alloc_typed<int32_t>(static_cast<size_t>(max_chunk) * std::max(1, cfg.indexer_top_k), "topk_idx");
-        d_idx_scores = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * max_seq, "idx_scores");
+        d_idx_scores = dense_arena->alloc_typed<float>(static_cast<size_t>(idx_scores_rows) * max_seq, "idx_scores");
         d_latent = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * D_lat, "latent");
         d_routed_out = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * D_lat, "routed_out");
         d_routed_normed = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * D_lat, "routed_normed");
@@ -626,10 +636,11 @@ struct NemoChonkFullGpuRunner::Impl {
         d_sh_out = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "sh_out");
         d_hidden_normed = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * H, "hidden_normed");
         d_logits = dense_arena->alloc_typed<float>(static_cast<size_t>(V), "logits");
+        d_verify_logits = dense_arena->alloc_typed<float>(static_cast<size_t>(kMaxVerifySteps) * V, "verify_logits");
         d_x_bf16 = dense_arena->alloc_typed<__nv_bfloat16>(static_cast<size_t>(max_chunk) * max_k_dim, "x_bf16");
         d_w_bf16 = dense_arena->alloc_typed<__nv_bfloat16>(w_bf16_elems, "w_bf16");
         d_y_bf16 = dense_arena->alloc_typed<__nv_bfloat16>(static_cast<size_t>(max_chunk) * max_n_dim, "y_bf16");
-        d_moe_f32_scratch = dense_arena->alloc_typed<float>(static_cast<size_t>(max_chunk) * (4096 + D_lat), "moe_f32_scratch");
+        d_moe_f32_scratch = dense_arena->alloc_typed<float>(8ULL * (4096 + D_lat), "moe_f32_scratch");
 
         dense_arena->freeze();
         check_cuda(cudaStreamSynchronize(stream), "dense weights upload sync");
@@ -894,6 +905,22 @@ struct NemoChonkFullGpuRunner::Impl {
             check_cuda(cudaMemcpyAsync(d_tok_ids, chunk_ids.data(), static_cast<size_t>(M) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, stream), "prefill tok H2D");
             const bool is_last = (pos + static_cast<size_t>(M) == tokens.size());
+            const bool chunk_needs_borrow =
+                (M > 8) || (M * cfg.top_k > kMoeCacheMaxUnique) || (M * cfg.top_k > kMoeCacheMaxPairs);
+            struct ChunkBorrowGuard {
+                nemochonk::NemoChonkMoePool* pool = nullptr;
+                cudaStream_t s = nullptr;
+                ~ChunkBorrowGuard() {
+                    if (pool) {
+                        try { pool->reset_directory_after_prefill(s); } catch (...) {}
+                    }
+                }
+            } borrow_guard;
+            if (chunk_needs_borrow) {
+                moe_pool.begin_prefill_borrow(stream);
+                borrow_guard.pool = &moe_pool;
+                borrow_guard.s = stream;
+            }
             if (out_all_hiddens) {
                 launch_trunk_layers(M, /*record_gdp_hist=*/false, /*compute_head_all=*/true, /*compute_last_logits=*/false);
                 flat_h.resize(static_cast<size_t>(M) * static_cast<size_t>(H));
@@ -907,6 +934,10 @@ struct NemoChonkFullGpuRunner::Impl {
                                                    cudaMemcpyDeviceToDevice, stream), "prefill last_h D2D");
                     }
                 }
+                if (chunk_needs_borrow) {
+                    borrow_guard.pool = nullptr;
+                    moe_pool.reset_directory_after_prefill(stream);
+                }
                 check_cuda(cudaStreamSynchronize(stream), "prefill chunk all_h sync");
                 for (int m = 0; m < M; ++m) {
                     out_all_hiddens->emplace_back(
@@ -915,6 +946,10 @@ struct NemoChonkFullGpuRunner::Impl {
                 }
             } else {
                 launch_trunk_layers(M, /*record_gdp_hist=*/false, /*compute_head_all=*/false, /*compute_last_logits=*/is_last);
+                if (chunk_needs_borrow) {
+                    borrow_guard.pool = nullptr;
+                    moe_pool.reset_directory_after_prefill(stream);
+                }
             }
             cur_seq_len += M;
             pos += static_cast<size_t>(M);
@@ -1011,21 +1046,51 @@ struct NemoChonkFullGpuRunner::Impl {
         }
         check_cuda(cudaMemcpyAsync(d_tok_ids, h_ids.data(), static_cast<size_t>(M) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream), "verify tok H2D");
-        launch_trunk_layers(M, /*record_gdp_hist=*/true, /*compute_head_all=*/true, /*compute_last_logits=*/false);
+
+        auto launch_verify_body = [&]() {
+            launch_trunk_layers(M, /*record_gdp_hist=*/true, /*compute_head_all=*/true, /*compute_last_logits=*/false);
+            run_linear(w_output, d_hidden_normed, d_verify_logits, M);
+        };
+        const bool can_graph =
+            (options.graph_mode == NemoChonkGraphMode::Unified &&
+             M >= 1 && M <= kMaxVerifySteps &&
+             M * cfg.top_k <= kMoeCacheMaxUnique && M * cfg.top_k <= kMoeCacheMaxPairs);
+        if (can_graph && verify_graph_exec[M]) {
+            check_cuda(cudaGraphLaunch(verify_graph_exec[M], stream), "verify graph launch");
+            ++graph_replays_count;
+        } else if (can_graph && warmed_verify[M]) {
+            check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "verify graph capture begin");
+            launch_verify_body();
+            cudaError_t end_err = cudaStreamEndCapture(stream, &verify_graph[M]);
+            if (end_err == cudaSuccess && verify_graph[M] != nullptr) {
+                cudaError_t inst_err = cudaGraphInstantiate(&verify_graph_exec[M], verify_graph[M], nullptr, nullptr, 0);
+                if (inst_err == cudaSuccess && verify_graph_exec[M] != nullptr) {
+                    ++graph_captures_count;
+                    check_cuda(cudaGraphLaunch(verify_graph_exec[M], stream), "verify graph first launch");
+                    ++graph_replays_count;
+                } else {
+                    if (verify_graph_exec[M]) { cudaGraphExecDestroy(verify_graph_exec[M]); verify_graph_exec[M] = nullptr; }
+                    if (verify_graph[M]) { cudaGraphDestroy(verify_graph[M]); verify_graph[M] = nullptr; }
+                    launch_verify_body();
+                }
+            } else {
+                (void)cudaGetLastError();
+                if (verify_graph[M]) { cudaGraphDestroy(verify_graph[M]); verify_graph[M] = nullptr; }
+                launch_verify_body();
+            }
+        } else {
+            launch_verify_body();
+            if (can_graph) warmed_verify[M] = true;
+        }
         cur_seq_len += M;
 
         out_all_logits.resize(static_cast<size_t>(M) * static_cast<size_t>(V));
         std::vector<float> flat_h(static_cast<size_t>(M) * static_cast<size_t>(H));
         check_cuda(cudaMemcpyAsync(flat_h.data(), d_hidden_normed, flat_h.size() * sizeof(float),
                                    cudaMemcpyDeviceToHost, stream), "verify hidden D2H");
-        for (int m = 0; m < M; ++m) {
-            ggml_q::launch_ggml_gemv_f32(w_output.type, w_output.ptr,
-                                         d_hidden_normed + static_cast<size_t>(m) * H,
-                                         d_logits, V, H, stream);
-            check_cuda(cudaMemcpyAsync(out_all_logits.data() + static_cast<size_t>(m) * V,
-                                       d_logits, static_cast<size_t>(V) * sizeof(float),
-                                       cudaMemcpyDeviceToHost, stream), "verify logits D2H");
-        }
+        check_cuda(cudaMemcpyAsync(out_all_logits.data(), d_verify_logits,
+                                   static_cast<size_t>(M) * static_cast<size_t>(V) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream), "verify logits D2H");
         check_cuda(cudaStreamSynchronize(stream), "verify sync");
 
         out_step_hiddens.resize(static_cast<size_t>(M));

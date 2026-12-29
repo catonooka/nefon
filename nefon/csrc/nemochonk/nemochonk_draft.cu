@@ -695,6 +695,39 @@ struct NemoChonkMtpDraft::Impl {
         }
     }
 
+    // Fast KV-only ingestion for non-final prefix tokens in a 1-layer MTP draft:
+    // K[t], V[t], and Idx_K[t] depend ONLY on (token[t], prev_trunk_h[t]), so
+    // attention, MoE, and shared FFN are completely unneeded until the last token!
+    void ingest_kv_only_gpu(int64_t token, const float* d_trunk_h) {
+        const int H = cfg.hidden_size;
+        const int dk = cfg.attention_key_length;
+        const int dv = cfg.attention_value_length;
+        const int di = cfg.indexer_key_length;
+        const float rms_eps = cfg.rms_norm_eps;
+        const float idx_eps = cfg.indexer_norm_eps;
+
+        const int32_t tok32 = static_cast<int32_t>(token);
+        HF_CUDA_CHECK(cudaMemcpyAsync(d_tok_id, &tok32, sizeof(tok32),
+                                      cudaMemcpyHostToDevice, stream));
+        ggml_q::launch_ggml_embed_lookup(w_embd.type, w_embd.ptr, d_tok_id, d_emb, 1, H, stream);
+        nemochonk::launch_rmsnorm_f32(d_emb, d_enorm, d_eh, 1, H, rms_eps, stream);
+        nemochonk::launch_rmsnorm_f32(d_trunk_h, d_hnorm, d_eh + H, 1, H, rms_eps, stream);
+        ggml_q::launch_ggml_gemv_f32(w_eh_proj.type, w_eh_proj.ptr, d_eh, d_base, H, 2 * H, stream);
+
+        nemochonk::launch_rmsnorm_f32(d_base, d_attn_norm, d_cur, 1, H, rms_eps, stream);
+        ggml_q::launch_ggml_gemv_f32(w_attn_k.type, w_attn_k.ptr, d_cur, d_k, dk, H, stream);
+        ggml_q::launch_ggml_gemv_f32(w_attn_v.type, w_attn_v.ptr, d_cur, d_v, dv, H, stream);
+        ggml_q::launch_ggml_gemv_f32(w_idx_k.type, w_idx_k.ptr, d_cur, d_ik_raw, di, H, stream);
+        nemochonk::launch_layernorm_f32(d_ik_raw, d_idx_knorm_w, d_idx_knorm_b, d_ik_norm, 1, di, idx_eps, stream);
+
+        const int pos = static_cast<int>(past_len);
+        mtp_mqa_append_fp16_kernel<<<(dk + 255) / 256, 256, 0, stream>>>(
+            d_k, d_v, d_kv_k, d_kv_v, pos, dk);
+        HF_CUDA_CHECK(cudaGetLastError());
+        nemochonk::launch_indexer_write_k(d_ik_norm, d_idx_k_cache, 1, pos, di, stream);
+        ++past_len;
+    }
+
     std::vector<float> forward_host(int64_t token, const std::vector<float>& trunk_hidden) {
         if (!loaded) throw std::runtime_error("MTP draft is not loaded");
         if (static_cast<int>(trunk_hidden.size()) != cfg.hidden_size)
@@ -806,7 +839,11 @@ void NemoChonkMtpDraft::ingest_trunk_states(
             throw std::invalid_argument("MTP trunk hidden shape mismatch");
         HF_CUDA_CHECK(cudaMemcpyAsync(impl_->d_prev_h, previous_trunk_hidden[i].data(),
                                       H * sizeof(float), cudaMemcpyHostToDevice, impl_->stream));
-        impl_->forward_one_gpu(tokens[i], impl_->d_prev_h, /*compute_logits=*/false);
+        if (i + 1 < m) {
+            impl_->ingest_kv_only_gpu(tokens[i], impl_->d_prev_h);
+        } else {
+            impl_->forward_one_gpu(tokens[i], impl_->d_prev_h, /*compute_logits=*/false);
+        }
     }
     impl_->host_hidden_normed.resize(H);
     HF_CUDA_CHECK(cudaMemcpyAsync(impl_->host_hidden_normed.data(), impl_->d_hidden_normed,
@@ -822,8 +859,12 @@ void NemoChonkMtpDraft::ingest_trunk_states_device(
     if (m == 0) return;
     const size_t H = static_cast<size_t>(impl_->cfg.hidden_size);
     for (int i = 0; i < m; ++i) {
-        impl_->forward_one_gpu(tokens[i], d_prev_trunk_hidden + static_cast<size_t>(i) * H,
-                               /*compute_logits=*/false);
+        const float* h_ptr = d_prev_trunk_hidden + static_cast<size_t>(i) * H;
+        if (i + 1 < m) {
+            impl_->ingest_kv_only_gpu(tokens[i], h_ptr);
+        } else {
+            impl_->forward_one_gpu(tokens[i], h_ptr, /*compute_logits=*/false);
+        }
     }
     HF_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
 }
@@ -886,12 +927,6 @@ void NemoChonkMtpDraft::restore(const NemoChonkMtpDraftSnapshot& state) {
                                       state.hidden_normed.size() * sizeof(float),
                                       cudaMemcpyHostToDevice, impl_->stream));
     }
-    if (state.logits.size() == static_cast<size_t>(impl_->cfg.vocab_size)) {
-        HF_CUDA_CHECK(cudaMemcpyAsync(impl_->d_logits, state.logits.data(),
-                                      state.logits.size() * sizeof(float),
-                                      cudaMemcpyHostToDevice, impl_->stream));
-    }
-    HF_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
 }
 
 }  // namespace hf
