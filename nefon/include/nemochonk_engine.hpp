@@ -9,6 +9,9 @@
 
 namespace hf {
 
+class GgufLoader;
+struct NemoChonkConfig;
+
 struct NemoChonkSpecVerifyResult {
     int n_accepted = 0;
     int n_forwarded = 0;
@@ -53,6 +56,14 @@ struct NemoChonkEngineOptions {
     int photon_threshold = 0;
     int photon_front_exact = 4;
     int photon_tail_exact = 4;
+
+    int device_id = 0;
+    int max_seq_len = 0;
+    bool moe_cache_fit = false;
+    size_t moe_cache_mib = 0;
+    int moe_fill_ctas = 0;
+    float moe_tail_skip = 0.0f;
+    std::string kv_cache_mode = "int8";
 };
 
 struct NemoChonkEngineStats {
@@ -114,6 +125,14 @@ public:
                      const std::vector<int64_t>& tokens,
                      std::vector<std::vector<float>>& out_logits,
                      std::atomic_bool& cancel);
+
+    // Extract NoPE indexer states for the PHOTON-LSA bank. Keys use the
+    // compact 4-token-block layout; queries use the per-token layout.
+    void extract_qsa_indexer_nope(const int64_t* tokens, int n_tokens,
+                                  bool extract_keys, bool extract_queries,
+                                  bool use_photon_compression,
+                                  std::vector<uint16_t>& keys_nope64_l05,
+                                  std::vector<uint16_t>& queries_nope64_l05);
     void reset_slot(int slot);
     int max_batch_slots() const;
 
@@ -136,6 +155,12 @@ public:
                                                std::vector<float>* draft_logits = nullptr);
 
     const Stats& stats() const;
+    const Options& options() const;
+    const GgufLoader& gguf() const;
+    const NemoChonkConfig& config() const;
+    bool has_draft() const;
+    int context_length() const;
+    int vocab_size() const;
     int64_t seq_len() const;
     int64_t seq_len(int slot) const;
     bool loaded() const;

@@ -7,6 +7,7 @@
 #include "arena_allocator.cuh"
 #include "ggml_quants.cuh"
 #include "gguf_loader.hpp"
+#include "lsa_rope_utils.hpp"
 #include "nemochonk_config.hpp"
 #include "prefix_ring_cache.cuh"
 #include "prefix_disk_spill.hpp"
@@ -89,6 +90,15 @@ struct NemoChonkEngine::Impl {
     bool is_loaded = false;
     std::unique_ptr<NemoChonkSmallDevice> small_device;
     bool small_ready = false;
+
+    struct QsaExtractCapture {
+        bool want_k = false;
+        bool want_q = false;
+        std::vector<int> layer_to_ord;
+        std::vector<std::vector<float>> keys;    // [num_mqa][n_tokens * di]
+        std::vector<std::vector<float>> queries; // [num_mqa][n_tokens * hi * di]
+    };
+    QsaExtractCapture* qsa_capture = nullptr;
 
     struct SpecRollback {
         bool using_gpu = false;
@@ -974,6 +984,27 @@ struct NemoChonkEngine::Impl {
         }
         state.indexer_k.resize((pos + 1) * idx_width, 0.0f);
         std::copy(ikn.begin(), ikn.end(), state.indexer_k.begin() + pos * idx_width);
+        if (qsa_capture && layer < static_cast<int>(qsa_capture->layer_to_ord.size())) {
+            const int ord = qsa_capture->layer_to_ord[static_cast<size_t>(layer)];
+            if (ord >= 0) {
+                if (qsa_capture->want_k) {
+                    auto& dst = qsa_capture->keys[static_cast<size_t>(ord)];
+                    dst.insert(dst.end(), ikn.begin(), ikn.end());
+                }
+                if (qsa_capture->want_q) {
+                    std::vector<float> qnorm_cap, qi_cap;
+                    if (pre && pre->sparse) {
+                        qi_cap = pre->qi;
+                    } else {
+                        layer_norm(x, p + "indexer.q_norm.weight", p + "indexer.q_norm.bias",
+                                   cfg.indexer_norm_eps, qnorm_cap);
+                        linear(p + "indexer.attn_q_b.weight", qnorm_cap, qi_cap);
+                    }
+                    auto& qdst = qsa_capture->queries[static_cast<size_t>(ord)];
+                    qdst.insert(qdst.end(), qi_cap.begin(), qi_cap.end());
+                }
+            }
+        }
         const int n_kv = static_cast<int>(pos) + 1;
         std::vector<std::vector<int>> selected;
         if (n_kv > cfg.indexer_top_k) {
@@ -2395,6 +2426,7 @@ struct NemoChonkEngine::Impl {
     }
 
     void load_impl(const Options& opts) {
+        if (opts.device_id >= 0) (void)cudaSetDevice(opts.device_id);
         batch_moe.reset();
         batch_moe_attempted = false;
         base_vram_bytes = 0;
@@ -2509,6 +2541,116 @@ void NemoChonkEngine::release() {
     impl_->is_loaded = false;
     impl_->fresh_state();
 }
+void NemoChonkEngine::extract_qsa_indexer_nope(const int64_t* tokens, int n_tokens,
+                                                bool extract_keys, bool extract_queries,
+                                                bool /*use_photon_compression*/,
+                                                std::vector<uint16_t>& keys,
+                                                std::vector<uint16_t>& queries) {
+    keys.clear();
+    queries.clear();
+    if (!impl_ || !impl_->is_loaded) {
+        throw std::runtime_error("NemoChonk engine is not loaded");
+    }
+    if (!tokens || n_tokens <= 0) return;
+
+    const auto& cfg = impl_->cfg;
+    const int di = std::max(1, cfg.indexer_key_length);
+    const int hi = std::max(1, cfg.indexer_heads);
+
+    Impl::QsaExtractCapture cap;
+    cap.want_k = extract_keys;
+    cap.want_q = extract_queries;
+    cap.layer_to_ord.assign(static_cast<size_t>(cfg.num_layers), -1);
+    int num_mqa = 0;
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        if (cfg.layers[l].has_mqa) {
+            cap.layer_to_ord[static_cast<size_t>(l)] = num_mqa++;
+        }
+    }
+    if (num_mqa == 0) {
+        if (extract_keys) keys.assign(static_cast<size_t>(10) * static_cast<size_t>(n_tokens / 4) * 128u, 0u);
+        if (extract_queries) queries.assign(static_cast<size_t>(10) * static_cast<size_t>(n_tokens) * 4u * 128u, 0u);
+        return;
+    }
+    cap.keys.resize(static_cast<size_t>(num_mqa));
+    cap.queries.resize(static_cast<size_t>(num_mqa));
+    for (int m = 0; m < num_mqa; ++m) {
+        if (extract_keys) cap.keys[static_cast<size_t>(m)].reserve(static_cast<size_t>(n_tokens) * static_cast<size_t>(di));
+        if (extract_queries) cap.queries[static_cast<size_t>(m)].reserve(static_cast<size_t>(n_tokens) * static_cast<size_t>(hi) * static_cast<size_t>(di));
+    }
+
+    // Preserve active engine state so LSA memory extraction never perturbs live chat KV/GDP state.
+    const Impl::Snapshot saved = impl_->capture_snapshot();
+    const bool saved_small = impl_->small_ready;
+    struct RestoreGuard {
+        Impl* impl;
+        const Impl::Snapshot& snap;
+        bool small_flag;
+        ~RestoreGuard() {
+            impl->qsa_capture = nullptr;
+            impl->small_ready = small_flag;
+            (void)impl->restore_snapshot(snap);
+        }
+    } guard{impl_.get(), saved, saved_small};
+
+    impl_->small_ready = false;
+    impl_->fresh_state();
+    impl_->qsa_capture = &cap;
+
+    for (int t = 0; t < n_tokens; ++t) {
+        int64_t tok = tokens[t];
+        if (tok < 0 || tok >= cfg.vocab_size) tok = 0;
+        impl_->forward_token(tok, false);
+    }
+
+    constexpr int kOutLayers = 10;
+    constexpr int kRetLayers = 6;
+    constexpr int kFullDim = 128;
+    constexpr int kNopeOff = 64;
+    constexpr int kNopeDim = 64;
+    constexpr int kOutHeads = 4;
+
+    if (extract_keys) {
+        const int n_blks = n_tokens / 4;
+        keys.assign(static_cast<size_t>(kOutLayers) * static_cast<size_t>(n_blks) * kFullDim, 0u);
+        for (int rl = 0; rl < kRetLayers; ++rl) {
+            const auto& src = cap.keys[static_cast<size_t>(rl % num_mqa)];
+            for (int b = 0; b < n_blks; ++b) {
+                uint16_t* dst = keys.data() + (static_cast<size_t>(rl) * static_cast<size_t>(n_blks) + static_cast<size_t>(b)) * kFullDim + kNopeOff;
+                for (int d = 0; d < kNopeDim; ++d) {
+                    const int sd = d % di;
+                    float sum = 0.0f;
+                    for (int off = 0; off < 4; ++off) {
+                        const size_t idx = static_cast<size_t>(b * 4 + off) * static_cast<size_t>(di) + static_cast<size_t>(sd);
+                        if (idx < src.size()) sum += src[idx];
+                    }
+                    dst[d] = lsa_f32_to_f16(sum * 0.25f);
+                }
+            }
+        }
+    }
+
+    if (extract_queries) {
+        queries.assign(static_cast<size_t>(kOutLayers) * static_cast<size_t>(n_tokens) * kOutHeads * kFullDim, 0u);
+        for (int rl = 0; rl < kRetLayers; ++rl) {
+            const auto& src = cap.queries[static_cast<size_t>(rl % num_mqa)];
+            const size_t layer_base = static_cast<size_t>(rl) * static_cast<size_t>(n_tokens) * kOutHeads * kFullDim;
+            for (int t = 0; t < n_tokens; ++t) {
+                for (int h = 0; h < kOutHeads; ++h) {
+                    const int sh = h % hi;
+                    uint16_t* dst = queries.data() + layer_base + (static_cast<size_t>(t) * kOutHeads + static_cast<size_t>(h)) * kFullDim + kNopeOff;
+                    for (int d = 0; d < kNopeDim; ++d) {
+                        const int sd = d % di;
+                        const size_t idx = (static_cast<size_t>(t) * static_cast<size_t>(hi) + static_cast<size_t>(sh)) * static_cast<size_t>(di) + static_cast<size_t>(sd);
+                        const float v = (idx < src.size()) ? src[idx] : 0.0f;
+                        dst[d] = lsa_f32_to_f16(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
 int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool& cancel) {
     if (!impl_->is_loaded) return -1;
     ++impl_->stats.prefill_calls;
@@ -2613,6 +2755,16 @@ NemoChonkSpecVerifyResult NemoChonkEngine::verify_draft_tokens(
                                             draft_logits);
 }
 const NemoChonkEngine::Stats& NemoChonkEngine::stats() const { return impl_->stats; }
+const NemoChonkEngine::Options& NemoChonkEngine::options() const { return impl_->options; }
+const GgufLoader& NemoChonkEngine::gguf() const { return impl_->loader; }
+const NemoChonkConfig& NemoChonkEngine::config() const { return impl_->cfg; }
+bool NemoChonkEngine::has_draft() const { return impl_ && static_cast<bool>(impl_->draft); }
+int NemoChonkEngine::context_length() const {
+    if (!impl_) return 0;
+    if (impl_->options.max_seq_len > 0) return impl_->options.max_seq_len;
+    return impl_->cfg.context_length > 0 ? impl_->cfg.context_length : 131072;
+}
+int NemoChonkEngine::vocab_size() const { return impl_ ? impl_->cfg.vocab_size : 0; }
 int64_t NemoChonkEngine::seq_len() const { return impl_->sequence; }
 bool NemoChonkEngine::loaded() const { return impl_->is_loaded; }
 void NemoChonkEngine::set_tenant_salt(uint64_t salt, uint64_t salt_hi) {

@@ -116,6 +116,108 @@ void put_i32_array(Model& m, const std::string& key,
     ++m.kv_count;
 }
 
+void put_string_array(Model& m, const std::string& key,
+                      const std::vector<std::string>& values) {
+    string_bytes(m.kv, key);
+    pod<uint32_t>(m.kv, 9);
+    pod<uint32_t>(m.kv, 8);  // GGUF string
+    pod<uint64_t>(m.kv, values.size());
+    for (const auto& s : values) string_bytes(m.kv, s);
+    ++m.kv_count;
+}
+
+inline std::string encode_gpt2_byte_unicode_synth(unsigned char byte) {
+    static const auto fwd = []() {
+        std::vector<std::string> table(256);
+        bool direct[256] = {};
+        auto add_range = [&](int lo, int hi) {
+            for (int b = lo; b <= hi; ++b) direct[b] = true;
+        };
+        add_range(33, 126);
+        add_range(161, 172);
+        add_range(174, 255);
+        uint32_t n = 0;
+        auto cp_to_utf8 = [](uint32_t cp) -> std::string {
+            std::string s;
+            if (cp < 0x80) {
+                s.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800) {
+                s.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            } else {
+                s.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                s.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            }
+            return s;
+        };
+        for (int b = 0; b < 256; ++b) {
+            const uint32_t cp = direct[b] ? static_cast<uint32_t>(b) : (256u + n++);
+            table[static_cast<size_t>(b)] = cp_to_utf8(cp);
+        }
+        return table;
+    }();
+    return fwd[byte];
+}
+
+inline void add_synthetic_tokenizer(Model& m) {
+    std::vector<std::string> tokens(kVocab);
+    std::vector<int32_t> ttypes(kVocab, 3);
+    for (int i = 0; i < 38; ++i) {
+        tokens[static_cast<size_t>(i)] = "<SPECIAL_" + std::to_string(i) + ">";
+    }
+    tokens[0]  = "<unk>";
+    tokens[1]  = "<s>";
+    tokens[2]  = "</s>";
+    tokens[3]  = "[INST]";
+    tokens[4]  = "[/INST]";
+    tokens[5]  = "[AVAILABLE_TOOLS]";
+    tokens[6]  = "[/AVAILABLE_TOOLS]";
+    tokens[7]  = "[TOOL_RESULTS]";
+    tokens[8]  = "[/TOOL_RESULTS]";
+    tokens[9]  = "[TOOL_CALLS]";
+    tokens[10] = "[IMG]";
+    tokens[11] = "<pad>";
+    tokens[12] = "[IMG_BREAK]";
+    tokens[13] = "[IMG_END]";
+    tokens[14] = "[PREFIX]";
+    tokens[15] = "[MIDDLE]";
+    tokens[16] = "[SUFFIX]";
+    tokens[17] = "[SYSTEM_PROMPT]";
+    tokens[18] = "[/SYSTEM_PROMPT]";
+    tokens[19] = "[TOOL_CONTENT]";
+    tokens[24] = "[AUDIO]";
+    tokens[25] = "[BEGIN_AUDIO]";
+    tokens[32] = "[ARGS]";
+    tokens[33] = "[CALL_ID]";
+    tokens[34] = "[THINK]";
+    tokens[35] = "[/THINK]";
+    tokens[36] = "[MODEL_SETTINGS]";
+    tokens[37] = "[/MODEL_SETTINGS]";
+
+    int id = 38;
+    auto push_byte = [&](unsigned char b) {
+        if (id >= kVocab) return;
+        tokens[static_cast<size_t>(id)] = encode_gpt2_byte_unicode_synth(b);
+        ttypes[static_cast<size_t>(id)] = 1;
+        ++id;
+    };
+    push_byte('\t');
+    push_byte('\n');
+    push_byte('\r');
+    for (int b = 0x20; b <= 0x7E; ++b) push_byte(static_cast<unsigned char>(b));
+    for (int b = 0x80; b <= 0xF7 && id < kVocab; ++b) push_byte(static_cast<unsigned char>(b));
+
+    put_string(m, "tokenizer.ggml.model", "gpt2");
+    put_string(m, "tokenizer.ggml.pre", "tekken-num3");
+    put_u32(m, "tokenizer.ggml.bos_token_id", 1);
+    put_u32(m, "tokenizer.ggml.eos_token_id", 2);
+    put_u32(m, "tokenizer.ggml.unknown_token_id", 0);
+    put_u32(m, "tokenizer.ggml.padding_token_id", 11);
+    put_string_array(m, "tokenizer.ggml.tokens", tokens);
+    put_i32_array(m, "tokenizer.ggml.token_type", ttypes);
+}
+
 uint32_t seed_of(const std::string& name) {
     uint32_t h = 2166136261u;
     for (unsigned char c : name) h = (h ^ c) * 16777619u;
@@ -298,7 +400,7 @@ void add_moe(Model& m, int l) {
     add_tensor(m, p + "ffn_down_shexp.weight", {kExpertFF, kHidden}, kTypeQ8_0);
 }
 
-Model make_model(bool draft = false) {
+Model make_model(bool draft = false, bool include_tokenizer = false) {
     Model m;
     put_string(m, "general.architecture", "nemochonk");
     put_u32(m, "general.alignment", 32);
@@ -340,6 +442,7 @@ Model make_model(bool draft = false) {
     put_string(m, "nemochonk.router_bias_space", "logit");
     put_float(m, "relu_clamp", 16.0f);
     put_u32(m, "ssm_householder_count", kHouseholder);
+    if (include_tokenizer) add_synthetic_tokenizer(m);
 
     add_tensor(m, "token_embd.weight", {kHidden, kVocab}, kTypeQ8_0);
     add_tensor(m, "output.weight", {kHidden, kVocab}, kTypeQ8_0);
@@ -404,8 +507,8 @@ void write_gguf(const std::filesystem::path& path, const Model& m) {
     if (!out) throw std::runtime_error("cannot write synthetic GGUF: " + path.string());
 }
 
-inline void write_model(const std::filesystem::path& path, bool draft = false) {
-    const Model m = make_model(draft);
+inline void write_model(const std::filesystem::path& path, bool draft = false, bool include_tokenizer = false) {
+    const Model m = make_model(draft, include_tokenizer);
     write_gguf(path, m);
 }
 

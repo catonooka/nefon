@@ -46,6 +46,9 @@ struct ServeCliOptions {
     std::string draft_model_path;       // Optional compact GGUF draft model for speculative decoding
     std::string mmproj_path;            // Optional GGUF multimodal vision projector (mmproj-*.gguf)
     int photon_compress = 0;            // 0 = default (4); 2, 4, or 8 for Qwen4Exp Post-L2 PHOTON
+    int prefix_cache_slots = 0;         // NemoChonk L2 prefix cache slot count (0 = auto)
+    std::string cli_prompt;             // Optional --prompt <text> single-shot CLI generation mode
+    int cli_max_tokens = 0;             // Optional --max-tokens <N> for --prompt single-shot mode
 };
 
 inline void apply_serve_cli_env(const ServeCliOptions& opt) {
@@ -153,10 +156,15 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
             opt.ecfg.prefix_kv_pct = pct;
         }
         else if (a == "--prefix-spill-dir") opt.ecfg.prefix_spill_dir = next();
-        else if (a == "--prefix-spill-gib") {
+        else if (a == "--prefix-spill-gib" || a == "--prefix-spill-gb") {
             size_t gib = static_cast<size_t>(std::stoull(next()));
             if (gib < 1) throw std::invalid_argument("--prefix-spill-gib must be >= 1");
             opt.ecfg.prefix_spill_gib = gib;
+        }
+        else if (a == "--prefix-cache-slots") {
+            int slots = std::stoi(next());
+            if (slots < 0) throw std::invalid_argument("--prefix-cache-slots must be >= 0");
+            opt.prefix_cache_slots = slots;
         }
         // --ssd-kv-dir / --ssd-kv-gib are the 3-tier research names of the L3 spillover (same mechanism).
         else if (a == "--ssd-kv-dir") opt.ecfg.prefix_spill_dir = next();
@@ -290,7 +298,22 @@ inline ServeCliOptions parse_serve_cli(int argc, const char* const* argv) {
         }
         else if (a == "--draft-model") opt.draft_model_path = next();
         else if (a == "--mmproj") opt.mmproj_path = next();
-        else if (a == "--max-context") opt.scfg.max_context_override = std::stoi(next());
+        else if (a == "--max-context" || a == "--ctx-size") opt.scfg.max_context_override = std::stoi(next());
+        else if (a == "--preserve-thinking") opt.scfg.preserve_thinking = true;
+        else if (a == "--no-preserve-thinking") opt.scfg.preserve_thinking = false;
+        else if (a == "--reasoning-effort") {
+            std::string eff = next();
+            if (eff != "off" && eff != "low" && eff != "medium" && eff != "high" && eff != "xhigh" && eff != "max") {
+                throw std::invalid_argument("--reasoning-effort must be one of: off, low, medium, high, xhigh, max");
+            }
+            opt.scfg.default_reasoning_effort = std::move(eff);
+        }
+        else if (a == "--prompt") opt.cli_prompt = next();
+        else if (a == "--max-tokens") {
+            int mt = std::stoi(next());
+            if (mt < 1) throw std::invalid_argument("--max-tokens must be >= 1");
+            opt.cli_max_tokens = mt;
+        }
         else if (a == "--default-max-tokens") {
             int dmt = std::stoi(next());
             if (dmt < 1) throw std::invalid_argument("--default-max-tokens must be >= 1");
@@ -400,11 +423,15 @@ inline void print_serve_usage() {
                 "[--photon-dsa|--no-photon-dsa] [--photon-dsa-min-tail <tok>] [--photon-dsa-budget <tiles>] "
                 "[--photon-dsa-turn-budget <tiles>] [--photon-dsa-max-coh <N>] [--photon-comp-bias <float>] "
                 "[--photon-v4-mask|--no-photon-v4-mask] [--photon-dsa-debug] "
-                "[--vram-kv-cap <tok>] [--max-context <tok>] [--default-max-tokens 4096] "
+                "[--vram-kv-cap <tok>] [--max-context <tok> | --ctx-size <tok>] [--default-max-tokens 4096] "
                 "[--kv-cache <int8|kvarn-k4v2|kvarn-k4v4>] [--max-batch <1..8>] [--moe-ram-gib <GiB>] "
                 "[--moe-cache-fit] [--moe-cache-mib <MiB>] [--kv-min-tokens <N>] [--moe-fill-ctas <N>] "
                 "[--hc-quant <q8|q4|bf16>] [--moe-tail-skip <float>] [--draft-model <path.gguf>] "
-                "[--think-budget <tok>] [--think-budget-from-effort] [--session-resume]\n"
+                "[--photon-c <2|4|8>] [--prefix-cache-slots <N>] [--prefix-spill-gb <GiB>] "
+                "[--think-budget <tok>] [--think-budget-from-effort] [--preserve-thinking | --no-preserve-thinking] "
+                "[--reasoning-effort <off|low|medium|high|xhigh|max>] [--session-resume] "
+                "[--prompt <text>] [--max-tokens <N>]\n"
+                "       PHOTON-LSA Memory Bank: [--memory-dir <dir>] [--memory-acl <path.json>] [--memory-acl-strict-chat]\n"
                 "       Web UI tools (off by default): [--web-tools | --no-web-tools] [--web-search | --no-web-search]\n"
                 "       Multimodal (image/video requests; inline base64 data URIs only by default):\n"
                 "       [--no-vision] [--vision-max-attachments 16] [--vision-max-pixels 589824] [--vision-min-pixels 65536]\n"

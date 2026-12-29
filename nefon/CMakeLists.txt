@@ -107,6 +107,7 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
     csrc/nemochonk/nemochonk_chat.cpp
+    csrc/nemochonk/nemochonk_http_server.cpp
 )
 
 set(NEFON_CORE_SOURCES ${NEFON_GPU_SOURCES} ${NEFON_HOST_SOURCES})
@@ -204,6 +205,7 @@ if(BUILD_TESTING)
             tests/test_qwen4exp_moe_cache_parity.cu
             tests/test_nemochonk_config_and_cache.cu
             tests/test_nemochonk_engine_synthetic.cu
+            tests/test_nemochonk_http_contract.cu
             tests/test_nemochonk_mtp_spec.cu
             tests/test_nemochonk_batch_decode.cu
             tests/test_nemochonk_prefix_photon.cu
@@ -310,6 +312,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_nemochonk_engine_synthetic PRIVATE nefon_core)
     add_test(NAME nemochonk_engine_synthetic COMMAND test_nemochonk_engine_synthetic)
     set_tests_properties(nemochonk_engine_synthetic PROPERTIES LABELS "gpu")
+    # NemoChonk OpenAI/Anthropic HTTP, health/stats/metrics and LSA memory contract.
+    add_executable(test_nemochonk_http_contract tests/test_nemochonk_http_contract.cu)
+    target_link_libraries(test_nemochonk_http_contract PRIVATE nefon_core)
+    add_test(NAME nemochonk_http_contract COMMAND test_nemochonk_http_contract)
+    set_tests_properties(nemochonk_http_contract PROPERTIES LABELS "gpu" TIMEOUT 300)
     # NemoChonk native MTP/N-gram speculative decoding and lossless rollback.
     add_executable(test_nemochonk_mtp_spec tests/test_nemochonk_mtp_spec.cu)
     target_link_libraries(test_nemochonk_mtp_spec PRIVATE nefon_core)
