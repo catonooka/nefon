@@ -133,7 +133,11 @@ __global__ void mtp_mqa_attend_fp16_kernel(
                 dot = fmaf(s_q[d], __half2float(kr[d]), dot);
             }
             for (int off = 16; off > 0; off >>= 1) {
+#if !defined(__HIP_PLATFORM_AMD__)
                 dot += __shfl_down_sync(0xffffffffu, dot, off);
+#else
+                dot += __shfl_down(dot, off, 32);
+#endif
             }
         }
         if (lane == 0) s_scores[j] = valid ? dot * scale : kNegInf;

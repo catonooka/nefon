@@ -45,7 +45,11 @@ __global__ void nemochonk_router_kernel(
             acc = fmaf(w[h], x[h], acc);
         }
         for (int off = 16; off > 0; off >>= 1) {
+#if !defined(__HIP_PLATFORM_AMD__)
             acc += __shfl_down_sync(0xffffffffu, acc, off);
+#else
+            acc += __shfl_down(acc, off, 32);
+#endif
         }
         if (lane == 0) {
             logits[e] = acc + (bias ? bias[e] : 0.0f);

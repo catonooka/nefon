@@ -210,8 +210,10 @@ if(BUILD_TESTING)
             tests/test_nemochonk_batch_decode.cu
             tests/test_nemochonk_prefix_photon.cu
             tests/test_nemochonk_moe_pool.cu
+            tests/test_nemochonk_mqa_indexer.cu
             tests/test_nemochonk_hc_ffn.cu
             tests/test_nemochonk_gdp3.cu
+            tests/test_mxfp4_quants.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
