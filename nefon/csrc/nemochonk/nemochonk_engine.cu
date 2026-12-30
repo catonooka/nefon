@@ -583,7 +583,7 @@ struct NemoChonkEngine::Impl {
         auto next = std::make_unique<NemoChonkMtpDraft>();
         NemoChonkMtpDraftOptions dopts;
         dopts.device_id = options.device_id;
-        if (options.max_seq_len > 0) dopts.max_seq_len = std::min(options.max_seq_len, 65536);
+        if (options.max_seq_len > 0) dopts.max_seq_len = std::min(options.max_seq_len, 262144);
         if (small_ready && small_device && small_device->token_embd_device() != nullptr) {
             NemoChonkMtpSharedEmbedding shared;
             shared.d_ptr = small_device->token_embd_device();
@@ -2651,6 +2651,10 @@ std::vector<int64_t> NemoChonkEngine::propose_draft_tokens(int64_t pending_token
     }
     if (!impl_->draft)
         throw std::runtime_error("no NemoChonk MTP or prompt-lookup drafter matched");
+    if (impl_->draft->max_seq_len() > 0 &&
+        static_cast<int64_t>(impl_->tokens.size()) + count > impl_->draft->max_seq_len()) {
+        return {};
+    }
     static const bool prof_draft = []() {
         const char* p = std::getenv("NEFON_NEMOCHONK_PROFILE");
         return p != nullptr && p[0] != '\0' && p[0] != '0';

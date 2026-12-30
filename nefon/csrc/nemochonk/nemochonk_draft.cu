@@ -734,6 +734,11 @@ struct NemoChonkMtpDraft::Impl {
     // K[t], V[t], and Idx_K[t] depend ONLY on (token[t], prev_trunk_h[t]), so
     // attention, MoE, and shared FFN are completely unneeded until the last token!
     void ingest_kv_only_gpu(int64_t token, const float* d_trunk_h) {
+        if (!loaded) throw std::runtime_error("MTP draft is not loaded");
+        if (token < 0 || token >= cfg.vocab_size)
+            throw std::out_of_range("MTP draft token outside vocabulary");
+        if (past_len >= max_seq)
+            throw std::runtime_error("MTP draft KV cache capacity exceeded");
         const int H = cfg.hidden_size;
         const int dk = cfg.attention_key_length;
         const int dv = cfg.attention_value_length;
@@ -1097,6 +1102,8 @@ const std::vector<float>& NemoChonkMtpDraft::last_hidden_normed() const {
 }
 
 int64_t NemoChonkMtpDraft::sequence_length() const { return impl_->past_len; }
+
+int64_t NemoChonkMtpDraft::max_seq_len() const { return impl_->max_seq; }
 
 size_t NemoChonkMtpDraft::vram_bytes() const { return impl_->arena.used(); }
 

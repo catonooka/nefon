@@ -98,6 +98,7 @@ public:
 
     const std::vector<float>& last_hidden_normed() const;
     int64_t sequence_length() const;
+    int64_t max_seq_len() const;
     size_t vram_bytes() const;
     bool uses_shared_embedding() const;
 

@@ -843,8 +843,26 @@ struct NemoChonkHttpServer::Impl {
                                     return sink.is_writable();
                                 },
                                 [&]() -> bool { return !sink.is_writable(); });
+                        } catch (const std::exception& e) {
+                            ++errors_;
+                            std::fprintf(stderr, "[NemoChonkServer] stream error (rid=%llu): %s\n",
+                                         static_cast<unsigned long long>(rid), e.what());
+                            std::fflush(stderr);
+                            const std::string msg = e.what();
+                            sink.done();
+                            if (msg.find("illegal memory access") != std::string::npos ||
+                                msg.find("unspecified launch failure") != std::string::npos ||
+                                msg.find("an illegal instruction") != std::string::npos) {
+                                std::fprintf(stderr, "[NemoChonkServer] FATAL sticky CUDA error — exiting for systemd auto-restart\n");
+                                std::fflush(stderr);
+                                std::_Exit(1);
+                            }
+                            return true;
                         } catch (...) {
                             ++errors_;
+                            std::fprintf(stderr, "[NemoChonkServer] stream unknown exception (rid=%llu)\n",
+                                         static_cast<unsigned long long>(rid));
+                            std::fflush(stderr);
                             sink.done();
                             return true;
                         }
@@ -1111,8 +1129,26 @@ struct NemoChonkHttpServer::Impl {
                                     return sink.is_writable();
                                 },
                                 [&]() -> bool { return !sink.is_writable(); });
+                        } catch (const std::exception& e) {
+                            ++errors_;
+                            std::fprintf(stderr, "[NemoChonkServer] stream error (rid=%llu): %s\n",
+                                         static_cast<unsigned long long>(rid), e.what());
+                            std::fflush(stderr);
+                            const std::string msg = e.what();
+                            sink.done();
+                            if (msg.find("illegal memory access") != std::string::npos ||
+                                msg.find("unspecified launch failure") != std::string::npos ||
+                                msg.find("an illegal instruction") != std::string::npos) {
+                                std::fprintf(stderr, "[NemoChonkServer] FATAL sticky CUDA error — exiting for systemd auto-restart\n");
+                                std::fflush(stderr);
+                                std::_Exit(1);
+                            }
+                            return true;
                         } catch (...) {
                             ++errors_;
+                            std::fprintf(stderr, "[NemoChonkServer] stream unknown exception (rid=%llu)\n",
+                                         static_cast<unsigned long long>(rid));
+                            std::fflush(stderr);
                             sink.done();
                             return true;
                         }
