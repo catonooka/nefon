@@ -1,12 +1,29 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <random>
+#include <unordered_set>
+#include <vector>
 
 #include "http_server.hpp"
 #include "nemochonk_engine.hpp"
 #include "tokenizer.hpp"
 
 namespace hf {
+
+struct NemoChonkSampleParams {
+    float temperature = 0.7f;
+    float top_p = 1.0f;
+    int top_k = 40;
+    float min_p = 0.0f;
+    float presence_penalty = 0.0f;
+};
+
+int64_t nemochonk_sample_token(const std::vector<float>& logits,
+                               const NemoChonkSampleParams& params,
+                               std::mt19937_64& rng,
+                               const std::unordered_set<int64_t>* seen_tokens = nullptr);
 
 // HTTP front end for the NemoChonk engine: OpenAI /v1/chat/completions,
 // Anthropic /v1/messages & /v1/messages/count_tokens, /v1/models, /health,

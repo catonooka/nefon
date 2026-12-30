@@ -1951,55 +1951,146 @@ struct NemoChonkEngine::Impl {
         rb.hidden.clear();
     }
 
-    std::vector<float> spec_probabilities(const float* logits, int n,
-                                           float temperature, float top_p) const {
-        std::vector<double> p(n);
+    std::vector<float> spec_probabilities(
+        const float* logits, int n, float temperature, float top_p,
+        int top_k = 0, float min_p = 0.0f, float presence_penalty = 0.0f,
+        const std::unordered_set<int64_t>* seen_tokens = nullptr) const {
+        const double inv_temp = 1.0 / static_cast<double>(temperature);
+        const bool apply_pp = (presence_penalty != 0.0f && seen_tokens && !seen_tokens->empty());
+        auto eff_scaled = [&](int i) -> double {
+            const float raw = logits[i];
+            if (!std::isfinite(raw)) return -std::numeric_limits<double>::infinity();
+            double v = static_cast<double>(raw);
+            if (apply_pp && seen_tokens->count(static_cast<int64_t>(i))) {
+                v -= static_cast<double>(presence_penalty);
+            }
+            return v * inv_temp;
+        };
+
         double mx = -std::numeric_limits<double>::infinity();
-        for (int i = 0; i < n; ++i) mx = std::max(mx, static_cast<double>(logits[i]) / temperature);
-        double sum = 0.0;
+        int best_idx = 0;
         for (int i = 0; i < n; ++i) {
-            p[i] = std::exp(static_cast<double>(logits[i]) / temperature - mx);
-            sum += p[i];
-        }
-        for (double& v : p) v /= sum;
-        if (top_p < 1.0f) {
-            std::vector<int> order(n);
-            std::iota(order.begin(), order.end(), 0);
-            std::sort(order.begin(), order.end(), [&](int a, int b) {
-                return p[a] != p[b] ? p[a] > p[b] : a < b;
-            });
-            std::vector<bool> keep(n, false);
-            double cumulative = 0.0;
-            for (int idx : order) {
-                keep[idx] = true;
-                cumulative += p[idx];
-                if (cumulative >= top_p) break;
+            const double v = eff_scaled(i);
+            if (v > mx) {
+                mx = v;
+                best_idx = i;
             }
-            sum = 0.0;
+        }
+        std::vector<float> out(static_cast<size_t>(n), 0.0f);
+        if (!std::isfinite(mx)) {
+            if (n > 0) out[0] = 1.0f;
+            return out;
+        }
+
+        const double min_p_thresh = (min_p > 0.0f) ? static_cast<double>(min_p) : 0.0;
+        const bool need_topk = (top_k > 0 && top_k < n);
+        const bool need_topp = (top_p < 1.0f);
+
+        if (!need_topk && !need_topp) {
+            double sum = 0.0;
+            std::vector<std::pair<int, double>> kept;
+            kept.reserve(min_p_thresh > 0.0 ? 256u : static_cast<size_t>(n));
             for (int i = 0; i < n; ++i) {
-                if (!keep[i]) p[i] = 0.0;
-                sum += p[i];
+                const double v = eff_scaled(i);
+                if (!std::isfinite(v)) continue;
+                const double w = std::exp(v - mx);
+                if (i != best_idx && min_p_thresh > 0.0 && w < min_p_thresh) continue;
+                kept.emplace_back(i, w);
+                sum += w;
             }
-            for (double& v : p) v /= sum;
+            if (!(sum > 0.0)) {
+                out[static_cast<size_t>(best_idx)] = 1.0f;
+                return out;
+            }
+            for (const auto& kv : kept) {
+                out[static_cast<size_t>(kv.first)] = static_cast<float>(kv.second / sum);
+            }
+            return out;
         }
-        return std::vector<float>(p.begin(), p.end());
+
+        std::vector<std::pair<int, double>> cands;
+        cands.reserve(min_p_thresh > 0.0 ? 256u : static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            const double v = eff_scaled(i);
+            if (!std::isfinite(v)) continue;
+            const double w = std::exp(v - mx);
+            if (i != best_idx && min_p_thresh > 0.0 && w < min_p_thresh) continue;
+            cands.emplace_back(i, w);
+        }
+        if (cands.empty()) {
+            out[static_cast<size_t>(best_idx)] = 1.0f;
+            return out;
+        }
+        auto cmp = [](const std::pair<int, double>& a, const std::pair<int, double>& b) {
+            return a.second != b.second ? a.second > b.second : a.first < b.first;
+        };
+        if (need_topk && static_cast<int>(cands.size()) > top_k) {
+            std::partial_sort(cands.begin(), cands.begin() + top_k, cands.end(), cmp);
+            cands.resize(static_cast<size_t>(top_k));
+        } else if (need_topp) {
+            std::sort(cands.begin(), cands.end(), cmp);
+        }
+        double sum = 0.0;
+        for (const auto& kv : cands) sum += kv.second;
+        if (!(sum > 0.0)) {
+            out[static_cast<size_t>(best_idx)] = 1.0f;
+            return out;
+        }
+        if (need_topp) {
+            double cum = 0.0;
+            size_t cut = 0;
+            for (; cut < cands.size(); ++cut) {
+                cum += cands[cut].second / sum;
+                if (cum >= static_cast<double>(top_p)) {
+                    ++cut;
+                    break;
+                }
+            }
+            if (cut == 0) cut = 1;
+            cands.resize(cut);
+            sum = 0.0;
+            for (const auto& kv : cands) sum += kv.second;
+        }
+        for (const auto& kv : cands) {
+            out[static_cast<size_t>(kv.first)] = static_cast<float>(kv.second / sum);
+        }
+        return out;
     }
 
     int spec_sample(const std::vector<float>& p) {
+        double total = 0.0;
+        int best_idx = 0;
+        float best_p = -1.0f;
+        for (size_t i = 0; i < p.size(); ++i) {
+            const float v = p[i];
+            if (v > 0.0f && std::isfinite(v)) {
+                total += static_cast<double>(v);
+                if (v > best_p) {
+                    best_p = v;
+                    best_idx = static_cast<int>(i);
+                }
+            }
+        }
+        if (!(total > 0.0)) return best_idx;
         std::uniform_real_distribution<double> uniform(0.0, 1.0);
-        const double r = uniform(spec_rng);
+        const double r = uniform(spec_rng) * total;
         double cumulative = 0.0;
         for (size_t i = 0; i < p.size(); ++i) {
-            cumulative += p[i];
-            if (r <= cumulative) return static_cast<int>(i);
+            const float v = p[i];
+            if (v > 0.0f && std::isfinite(v)) {
+                cumulative += static_cast<double>(v);
+                if (r <= cumulative) return static_cast<int>(i);
+            }
         }
-        return static_cast<int>(p.size() - 1);
+        return best_idx;
     }
 
     NemoChonkSpecVerifyResult verify_draft_tokens_impl(
         int64_t pending_token, const std::vector<int64_t>& draft_tokens,
         bool greedy, float temperature, float top_p,
-        const std::vector<float>* draft_logits) {
+        const std::vector<float>* draft_logits,
+        int top_k = 0, float min_p = 0.0f, float presence_penalty = 0.0f,
+        const std::unordered_set<int64_t>* seen_tokens = nullptr) {
         if (!(temperature > 0.0f) || top_p <= 0.0f || top_p > 1.0f)
             throw std::invalid_argument("invalid speculative sampling parameters");
         const int k = static_cast<int>(draft_tokens.size());
@@ -2009,7 +2100,8 @@ struct NemoChonkEngine::Impl {
 
         // Fast GPU greedy path: compute argmax on device (copying only M*4 bytes
         // instead of M*V*4 = ~3.15 MiB logits D2H + host copies + CPU argmax).
-        if (greedy && full_gpu_ready && full_gpu && !small_ready &&
+        if (greedy && !(presence_penalty != 0.0f && seen_tokens && !seen_tokens->empty()) &&
+            full_gpu_ready && full_gpu && !small_ready &&
             !photon_requested() && !spec_rollback.active && draft_tokens.size() <= 7) {
             std::vector<int64_t> inputs;
             inputs.reserve(static_cast<size_t>(k + 1));
@@ -2089,11 +2181,27 @@ struct NemoChonkEngine::Impl {
             return result;
         };
         if (greedy) {
+            const bool apply_pp = (presence_penalty != 0.0f && seen_tokens && !seen_tokens->empty());
+            auto greedy_pick = [&](const float* row) -> int {
+                if (!apply_pp) return spec_argmax(row, vocab);
+                int best = 0;
+                double best_v = -std::numeric_limits<double>::infinity();
+                for (int i = 0; i < vocab; ++i) {
+                    if (!std::isfinite(row[i])) continue;
+                    double v = static_cast<double>(row[i]);
+                    if (seen_tokens->count(static_cast<int64_t>(i))) v -= static_cast<double>(presence_penalty);
+                    if (v > best_v) {
+                        best_v = v;
+                        best = i;
+                    }
+                }
+                return best;
+            };
             for (; accepted < k; ++accepted) {
-                const int target = spec_argmax(all.data() + accepted * vocab, vocab);
+                const int target = greedy_pick(all.data() + accepted * vocab);
                 if (target != draft_tokens[accepted]) break;
             }
-            next = spec_argmax(all.data() + accepted * vocab, vocab);
+            next = greedy_pick(all.data() + accepted * vocab);
             return finish(accepted, next);
         }
 
@@ -2101,9 +2209,11 @@ struct NemoChonkEngine::Impl {
         // rejection sample the correction from normalized max(0, p-q).
         for (; accepted < k; ++accepted) {
             const auto p = spec_probabilities(all.data() + accepted * vocab, vocab,
-                                               temperature, top_p);
+                                               temperature, top_p, top_k, min_p,
+                                               presence_penalty, seen_tokens);
             const auto q = spec_probabilities(draft_logits->data() + accepted * vocab, vocab,
-                                               temperature, top_p);
+                                               temperature, top_p, top_k, min_p,
+                                               presence_penalty, seen_tokens);
             const int d = static_cast<int>(draft_tokens[accepted]);
             const double acceptance = q[d] > 0.0f ? std::min(1.0, double(p[d]) / q[d]) : 0.0;
             std::uniform_real_distribution<double> uniform(0.0, 1.0);
@@ -2114,12 +2224,13 @@ struct NemoChonkEngine::Impl {
                 adjusted[i] = std::max(0.0f, p[i] - q[i]);
                 sum += adjusted[i];
             }
-            if (sum <= 0.0) adjusted = p;
+            if (!(sum > 0.0)) adjusted = p;
             else for (float& v : adjusted) v = static_cast<float>(v / sum);
             return finish(accepted, spec_sample(adjusted));
         }
         const auto bonus = spec_probabilities(all.data() + accepted * vocab, vocab,
-                                               temperature, top_p);
+                                               temperature, top_p, top_k, min_p,
+                                               presence_penalty, seen_tokens);
         return finish(accepted, spec_sample(bonus));
     }
 
@@ -2652,9 +2763,10 @@ std::vector<int64_t> NemoChonkEngine::propose_draft_tokens(int64_t pending_token
     const int count = max_draft > 0 ? max_draft : impl_->options.draft_k;
     if (count <= 0) return {};
 
-    // Prompt lookup is the cheap, exact prior: use it whenever the pending
-    // suffix has a match, and fall through to native MTP otherwise.
-    if (impl_->options.ngram_draft) {
+    // Prompt lookup is the cheap, exact prior: use it in greedy mode whenever
+    // the pending suffix has a match, and fall through to native MTP otherwise
+    // (stochastic verification needs per-step draft_logits from MTP).
+    if (impl_->options.ngram_draft && draft_logits == nullptr) {
         auto ngram = impl_->lookup_ngram_draft_impl(pending_token, count,
                                                      std::max(1, impl_->options.ngram_n));
         if (!ngram.empty()) return ngram;
@@ -2900,6 +3012,7 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
                     draft_ok = impl_->draft->import_kv_state(best_it->draft_blob, static_cast<int64_t>(best_len));
                 }
                 if (draft_ok) {
+                    impl_->full_gpu->set_last_hidden_normed(best_it->hidden);
                     impl_->tokens = best_it->tokens;
                     impl_->logits = best_it->logits;
                     impl_->hidden = best_it->hidden;
@@ -3119,9 +3232,11 @@ void NemoChonkEngine::commit_verify_accept(int n_accepted, int draft_k) {
 NemoChonkSpecVerifyResult NemoChonkEngine::verify_draft_tokens(
     int64_t pending_token, const std::vector<int64_t>& draft_tokens,
     bool greedy, float temperature, float top_p,
-    const std::vector<float>* draft_logits) {
+    const std::vector<float>* draft_logits,
+    int top_k, float min_p, float presence_penalty,
+    const std::unordered_set<int64_t>* seen_tokens) {
     return impl_->verify_draft_tokens_impl(pending_token, draft_tokens, greedy, temperature, top_p,
-                                            draft_logits);
+                                            draft_logits, top_k, min_p, presence_penalty, seen_tokens);
 }
 const NemoChonkEngine::Stats& NemoChonkEngine::stats() const { return impl_->stats; }
 const NemoChonkEngine::Options& NemoChonkEngine::options() const { return impl_->options; }

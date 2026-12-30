@@ -575,6 +575,47 @@ bool test_mtp_draft_kv_export_import_gpu(const std::string& draft_path) {
     return true;
 }
 
+bool test_stochastic_propose_skips_ngram_and_honors_min_p(const std::string& trunk_path,
+                                                          const std::string& draft_path) {
+    hf::NemoChonkEngine::Options o;
+    o.model_path = trunk_path;
+    o.draft_model_path = draft_path;
+    o.draft_k = 2;
+    o.ngram_draft = true;
+    o.ngram_n = 2;
+    hf::NemoChonkEngine engine(o);
+    std::atomic_bool cancel{false};
+    // Prompt ends with {1, 2}, which already appeared earlier followed by {3, 4} -> ngram would match!
+    const std::vector<int64_t> prompt = {1, 2, 3, 4, 5, 1, 2};
+    if (engine.prefill(prompt, cancel) != 0) {
+        std::cerr << "FAIL: stochastic propose prefill failed\n";
+        return false;
+    }
+    // Greedy path (draft_logits == nullptr) still uses ngram match.
+    const auto greedy_drafts = engine.propose_draft_tokens(2, 2, nullptr);
+    if (greedy_drafts.empty()) {
+        std::cerr << "FAIL: greedy propose_draft_tokens returned empty\n";
+        return false;
+    }
+    // Stochastic path (draft_logits != nullptr) must NOT return ngram with empty draft_logits!
+    std::vector<float> draft_logits;
+    const auto stoch_drafts = engine.propose_draft_tokens(2, 2, &draft_logits);
+    const size_t expected_elems = stoch_drafts.size() * static_cast<size_t>(engine.vocab_size());
+    if (stoch_drafts.size() != 2 || draft_logits.size() != expected_elems) {
+        std::cerr << "FAIL: stochastic propose_draft_tokens failed to populate draft_logits (drafts="
+                  << stoch_drafts.size() << " logits=" << draft_logits.size() << ")\n";
+        return false;
+    }
+    const auto vr = engine.verify_draft_tokens(2, stoch_drafts, /*greedy=*/false,
+                                               1.0f, 1.0f, &draft_logits,
+                                               /*top_k=*/0, /*min_p=*/0.05f);
+    if (vr.tokens.empty() || vr.tokens.back() < 0 || vr.tokens.back() >= engine.vocab_size()) {
+        std::cerr << "FAIL: stochastic verify_draft_tokens with min_p returned invalid token\n";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -591,6 +632,7 @@ int main() {
         if (!test_lossless_spec_verify_equivalence(path.string(), draft_path.string())) return 1;
         if (!test_engine_draft_api_gpu(path.string(), draft_path.string())) return 1;
         if (!test_mtp_draft_kv_export_import_gpu(draft_path.string())) return 1;
+        if (!test_stochastic_propose_skips_ngram_and_honors_min_p(path.string(), draft_path.string())) return 1;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace hf {
@@ -150,12 +151,17 @@ public:
     std::vector<float> forward_verify_logits(int64_t pending_token,
                                               const std::vector<int64_t>& draft_tokens);
     void commit_verify_accept(int n_accepted, int draft_k);
-    NemoChonkSpecVerifyResult verify_draft_tokens(int64_t pending_token,
-                                                   const std::vector<int64_t>& draft_tokens,
-                                                   bool greedy = true,
-                                                   float temperature = 1.0f,
-                                                   float top_p = 1.0f,
-                                                   const std::vector<float>* draft_logits = nullptr);
+    NemoChonkSpecVerifyResult verify_draft_tokens(
+        int64_t pending_token,
+        const std::vector<int64_t>& draft_tokens,
+        bool greedy = true,
+        float temperature = 1.0f,
+        float top_p = 1.0f,
+        const std::vector<float>* draft_logits = nullptr,
+        int top_k = 0,
+        float min_p = 0.0f,
+        float presence_penalty = 0.0f,
+        const std::unordered_set<int64_t>* seen_tokens = nullptr);
 
     void load_draft(const std::string& model_path);
     std::vector<int64_t> propose_draft_tokens(int64_t pending_token, int max_draft,

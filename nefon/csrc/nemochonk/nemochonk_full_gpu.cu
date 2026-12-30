@@ -1632,6 +1632,14 @@ void NemoChonkFullGpuRunner::extract_qsa_indexer_nope(const int64_t* tokens, int
 const void* NemoChonkFullGpuRunner::token_embd_device() const { return impl_->w_embd.ptr; }
 uint32_t NemoChonkFullGpuRunner::token_embd_type() const { return impl_->w_embd.type; }
 const float* NemoChonkFullGpuRunner::last_hidden_normed_device() const { return impl_->d_hidden_normed; }
+void NemoChonkFullGpuRunner::set_last_hidden_normed(const std::vector<float>& hidden) {
+    if (!impl_ || !impl_->loaded || !impl_->d_hidden_normed) return;
+    const size_t H = static_cast<size_t>(impl_->cfg.hidden_size);
+    if (hidden.size() != H) return;
+    check_cuda(cudaMemcpyAsync(impl_->d_hidden_normed, hidden.data(), H * sizeof(float),
+                               cudaMemcpyHostToDevice, impl_->stream), "restore hidden_normed H2D");
+    check_cuda(cudaStreamSynchronize(impl_->stream), "restore hidden_normed sync");
+}
 size_t NemoChonkFullGpuRunner::vram_bytes() const { return impl_->total_vram; }
 int64_t NemoChonkFullGpuRunner::seq_len() const { return impl_->cur_seq_len; }
 nemochonk::NemoChonkMoeCacheStats NemoChonkFullGpuRunner::moe_stats() const {

@@ -88,6 +88,8 @@ struct GenerateOptions {
     float temperature = 0.7f;
     float top_p = 1.0f;
     int top_k = 40;
+    float min_p = 0.0f;
+    float presence_penalty = 0.0f;
     int max_tokens = 256;
     uint64_t seed = 0;
     int think_budget = 0; // 0 = unlimited
@@ -112,59 +114,131 @@ struct GenerateResult {
 };
 
 int64_t sample_token(const std::vector<float>& logits, const GenerateOptions& opts,
-                     std::mt19937_64& rng) {
-    if (logits.empty()) throw std::runtime_error("empty NemoChonk logits");
-    if (opts.temperature <= 1e-5f) {
-        return static_cast<int64_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
-    }
-    std::vector<int> order(logits.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(i);
-    const int keep = opts.top_k > 0 ? std::min<int>(opts.top_k, static_cast<int>(order.size()))
-                                    : static_cast<int>(order.size());
-    std::partial_sort(order.begin(), order.begin() + keep, order.end(),
-                      [&](int a, int b) { return logits[a] > logits[b]; });
-    std::vector<float> probs(logits.size(), 0.0f);
-    float max_logit = -std::numeric_limits<float>::infinity();
-    for (int i = 0; i < keep; ++i) max_logit = std::max(max_logit, logits[order[i]]);
-    double sum = 0.0;
-    for (int i = 0; i < keep; ++i) {
-        const float p = std::exp((logits[order[i]] - max_logit) / opts.temperature);
-        probs[order[i]] = p;
-        sum += p;
-    }
-    if (!(sum > 0.0)) return order.front();
-    if (opts.top_p < 1.0f) {
-        std::sort(order.begin(), order.begin() + keep,
-                  [&](int a, int b) { return probs[a] > probs[b]; });
-        double cumulative = 0.0;
-        std::vector<float> filtered(logits.size(), 0.0f);
-        for (int i = 0; i < keep; ++i) {
-            const int id = order[i];
-            filtered[id] = probs[id] / static_cast<float>(sum);
-            cumulative += filtered[id];
-            if (cumulative >= opts.top_p) break;
-        }
-        probs = std::move(filtered);
-        sum = 0.0;
-        for (float p : probs) sum += p;
-        if (!(sum > 0.0)) return order.front();
-    } else {
-        for (float& p : probs) p = static_cast<float>(p / sum);
-    }
-    std::uniform_real_distribution<double> uniform(0.0, 1.0);
-    const double r = uniform(rng) * sum;
-    double cumulative = 0.0;
-    for (size_t i = 0; i < probs.size(); ++i) {
-        cumulative += probs[i];
-        if (cumulative >= r && probs[i] > 0.0f) return static_cast<int64_t>(i);
-    }
-    for (auto it = probs.rbegin(); it != probs.rend(); ++it) {
-        if (*it > 0.0f) return static_cast<int64_t>(std::distance(probs.begin(), it.base()) - 1);
-    }
-    return order.front();
+                     std::mt19937_64& rng,
+                     const std::unordered_set<int64_t>* seen_tokens = nullptr) {
+    NemoChonkSampleParams p;
+    p.temperature = opts.temperature;
+    p.top_p = opts.top_p;
+    p.top_k = opts.top_k;
+    p.min_p = opts.min_p;
+    p.presence_penalty = opts.presence_penalty;
+    return nemochonk_sample_token(logits, p, rng, seen_tokens);
 }
 
 } // namespace
+
+int64_t nemochonk_sample_token(const std::vector<float>& logits,
+                               const NemoChonkSampleParams& params,
+                               std::mt19937_64& rng,
+                               const std::unordered_set<int64_t>* seen_tokens) {
+    if (logits.empty()) throw std::runtime_error("empty NemoChonk logits");
+    const size_t n = logits.size();
+    const bool apply_pp = (params.presence_penalty != 0.0f && seen_tokens && !seen_tokens->empty());
+    auto eff_logit = [&](size_t i) -> double {
+        const float raw = logits[i];
+        if (!std::isfinite(raw)) return -std::numeric_limits<double>::infinity();
+        double v = static_cast<double>(raw);
+        if (apply_pp && seen_tokens->count(static_cast<int64_t>(i))) {
+            v -= static_cast<double>(params.presence_penalty);
+        }
+        return v;
+    };
+
+    double max_logit = -std::numeric_limits<double>::infinity();
+    size_t best_idx = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double v = eff_logit(i);
+        if (v > max_logit) {
+            max_logit = v;
+            best_idx = i;
+        }
+    }
+    if (!std::isfinite(max_logit)) return 0;
+    if (params.temperature <= 1e-5f) {
+        return static_cast<int64_t>(best_idx);
+    }
+
+    const double inv_temp = 1.0 / static_cast<double>(params.temperature);
+    const double min_p_thresh = (params.min_p > 0.0f) ? static_cast<double>(params.min_p) : 0.0;
+    const bool need_topk = (params.top_k > 0 && static_cast<size_t>(params.top_k) < n);
+    const bool need_topp = (params.top_p > 0.0f && params.top_p < 1.0f);
+
+    if (!need_topk && !need_topp) {
+        std::vector<std::pair<int64_t, double>> kept;
+        kept.reserve(min_p_thresh > 0.0 ? 256u : n);
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double v = eff_logit(i);
+            if (!std::isfinite(v)) continue;
+            const double w = std::exp((v - max_logit) * inv_temp);
+            if (i != best_idx && min_p_thresh > 0.0 && w < min_p_thresh) continue;
+            if (w > 0.0) {
+                kept.emplace_back(static_cast<int64_t>(i), w);
+                sum += w;
+            }
+        }
+        if (!(sum > 0.0) || kept.empty()) return static_cast<int64_t>(best_idx);
+        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+        const double r = uniform(rng) * sum;
+        double cumulative = 0.0;
+        for (const auto& kv : kept) {
+            cumulative += kv.second;
+            if (cumulative >= r) return kv.first;
+        }
+        return static_cast<int64_t>(best_idx);
+    }
+
+    std::vector<std::pair<int64_t, double>> cands;
+    cands.reserve(min_p_thresh > 0.0 ? 256u : n);
+    for (size_t i = 0; i < n; ++i) {
+        const double v = eff_logit(i);
+        if (!std::isfinite(v)) continue;
+        const double w = std::exp((v - max_logit) * inv_temp);
+        if (i != best_idx && min_p_thresh > 0.0 && w < min_p_thresh) continue;
+        if (w > 0.0) cands.emplace_back(static_cast<int64_t>(i), w);
+    }
+    if (cands.empty()) return static_cast<int64_t>(best_idx);
+
+    auto cmp = [](const std::pair<int64_t, double>& a, const std::pair<int64_t, double>& b) {
+        return a.second != b.second ? a.second > b.second : a.first < b.first;
+    };
+    if (need_topk && cands.size() > static_cast<size_t>(params.top_k)) {
+        std::partial_sort(cands.begin(), cands.begin() + params.top_k, cands.end(), cmp);
+        cands.resize(static_cast<size_t>(params.top_k));
+    } else if (need_topp) {
+        std::sort(cands.begin(), cands.end(), cmp);
+    }
+
+    double sum = 0.0;
+    for (const auto& kv : cands) sum += kv.second;
+    if (!(sum > 0.0)) return static_cast<int64_t>(best_idx);
+
+    if (need_topp) {
+        double cum = 0.0;
+        size_t cut = 0;
+        for (; cut < cands.size(); ++cut) {
+            cum += cands[cut].second / sum;
+            if (cum >= static_cast<double>(params.top_p)) {
+                ++cut;
+                break;
+            }
+        }
+        if (cut == 0) cut = 1;
+        cands.resize(cut);
+        sum = 0.0;
+        for (const auto& kv : cands) sum += kv.second;
+        if (!(sum > 0.0)) return static_cast<int64_t>(best_idx);
+    }
+
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    const double r = uniform(rng) * sum;
+    double cumulative = 0.0;
+    for (const auto& kv : cands) {
+        cumulative += kv.second;
+        if (cumulative >= r) return kv.first;
+    }
+    return static_cast<int64_t>(best_idx);
+}
 
 struct NemoChonkHttpServer::Impl {
     NemoChonkEngine& engine_;
@@ -307,6 +381,7 @@ struct NemoChonkHttpServer::Impl {
         bool forced_think_close = false;
         int generated = 0;
         std::string raw;
+        std::unordered_set<int64_t> seen_output_tokens;
 
         auto emit_token = [&](int64_t token) -> bool {
             if (tok_.is_stop_token(token)) {
@@ -314,6 +389,9 @@ struct NemoChonkHttpServer::Impl {
                 return false;
             }
             result.output_ids.push_back(token);
+            if (opts.presence_penalty != 0.0f) {
+                seen_output_tokens.insert(token);
+            }
             const std::string piece = tok_.decode_one(token, /*skip_special_tokens=*/false);
             raw += piece;
             ++generated;
@@ -343,7 +421,8 @@ struct NemoChonkHttpServer::Impl {
             return true;
         };
 
-        int64_t next_tok = sample_token(engine_.logits_cpu(), opts, rng);
+        int64_t next_tok = sample_token(engine_.logits_cpu(), opts, rng,
+                                        opts.presence_penalty != 0.0f ? &seen_output_tokens : nullptr);
 
         while (generated < max_out) {
             if (cancel.load() || (is_cancelled && is_cancelled())) {
@@ -391,7 +470,9 @@ struct NemoChonkHttpServer::Impl {
                         auto vr = engine_.verify_draft_tokens(
                             next_tok, drafts, greedy,
                             std::max(opts.temperature, 1e-5f), opts.top_p,
-                            greedy ? nullptr : &draft_logits);
+                            greedy ? nullptr : &draft_logits,
+                            opts.top_k, opts.min_p, opts.presence_penalty,
+                            opts.presence_penalty != 0.0f ? &seen_output_tokens : nullptr);
                         used_spec = true;
                         ++result.spec_steps;
                         result.spec_accepted += vr.n_accepted;
@@ -419,7 +500,8 @@ struct NemoChonkHttpServer::Impl {
                     }
                     throw std::runtime_error("NemoChonk decode failed");
                 }
-                next_tok = sample_token(engine_.logits_cpu(), opts, rng);
+                next_tok = sample_token(engine_.logits_cpu(), opts, rng,
+                                        opts.presence_penalty != 0.0f ? &seen_output_tokens : nullptr);
             }
         }
 
@@ -707,8 +789,10 @@ struct NemoChonkHttpServer::Impl {
 
                 GenerateOptions opts;
                 opts.temperature = body.value("temperature", 0.7f);
-                opts.top_p = body.value("top_p", 1.0f);
+                opts.top_p = std::clamp(body.value("top_p", 1.0f), 1e-5f, 1.0f);
                 opts.top_k = body.value("top_k", 40);
+                opts.min_p = std::clamp(body.value("min_p", 0.0f), 0.0f, 1.0f);
+                opts.presence_penalty = body.value("presence_penalty", 0.0f);
                 int req_max = cfg_.default_max_tokens;
                 if (body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer()) {
                     req_max = body["max_completion_tokens"].get<int>();
@@ -961,8 +1045,10 @@ struct NemoChonkHttpServer::Impl {
 
                 GenerateOptions opts;
                 opts.temperature = body.value("temperature", 1.0f);
-                opts.top_p = body.value("top_p", 1.0f);
+                opts.top_p = std::clamp(body.value("top_p", 1.0f), 1e-5f, 1.0f);
                 opts.top_k = body.value("top_k", 40);
+                opts.min_p = std::clamp(body.value("min_p", 0.0f), 0.0f, 1.0f);
+                opts.presence_penalty = body.value("presence_penalty", 0.0f);
                 opts.max_tokens = std::clamp(body.value("max_tokens", cfg_.default_max_tokens), 1, cfg_.cap_max_tokens);
                 opts.seed = body.value("seed", uint64_t(0));
                 opts.stop = parse_stops(body, "stop_sequences");

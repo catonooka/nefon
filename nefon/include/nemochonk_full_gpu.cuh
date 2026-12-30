@@ -62,6 +62,7 @@ public:
     const void* token_embd_device() const;
     uint32_t token_embd_type() const;
     const float* last_hidden_normed_device() const;
+    void set_last_hidden_normed(const std::vector<float>& hidden);
 
     size_t vram_bytes() const;
     int64_t seq_len() const;

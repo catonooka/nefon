@@ -1,12 +1,16 @@
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
 
 #include "gguf_loader.hpp"
 #include "httplib.h"
@@ -208,6 +212,16 @@ int main() {
             require(sresp->body.find("\"usage\"") != std::string::npos, "SSE missing include_usage chunk");
             require(sresp->body.find("data: [DONE]") != std::string::npos, "SSE missing data: [DONE]");
 
+            // Stochastic Hermes-like sampling params (top_p=1.0, top_k=0, min_p=0.005, presence_penalty=0.2)
+            json stoch_req = chat_req;
+            stoch_req["temperature"] = 1.0;
+            stoch_req["top_p"] = 1.0;
+            stoch_req["top_k"] = 0;
+            stoch_req["min_p"] = 0.005;
+            stoch_req["presence_penalty"] = 0.2;
+            auto st_resp = client.Post("/v1/chat/completions", alice_hdr, stoch_req.dump(), "application/json");
+            require(st_resp && st_resp->status == 200, "OpenAI stochastic top_p=1 top_k=0 min_p request failed");
+
             // Check /metrics after chat generation
             auto metrics = client.Get("/metrics");
             require(metrics && metrics->status == 200, "GET /metrics failed");
@@ -371,6 +385,66 @@ int main() {
             auto h2 = c2.Get("/health");
             require(h2 && h2->status == 200 && json::parse(h2->body).at("lsa_memory").at("enabled") == false,
                     "disabled LSA health must report lsa_memory.enabled=false");
+        }
+
+        // Test 12.6: sampling regression (top_p=1.0 + top_k=0 must never overshoot to vocab-1;
+        // min_p, presence_penalty, and non-finite guards must hold)
+        {
+            std::vector<float> logits(4096, -30.0f);
+            logits[10] = 0.0f;
+            logits[11] = 0.0f;
+            logits[12] = 0.0f;
+            logits[13] = 0.0f;
+            hf::NemoChonkSampleParams p;
+            p.temperature = 1.0f;
+            p.top_p = 1.0f;
+            p.top_k = 0;
+            std::mt19937_64 rng(42);
+            for (int i = 0; i < 500; ++i) {
+                const int64_t tok = hf::nemochonk_sample_token(logits, p, rng);
+                require(tok >= 10 && tok <= 13,
+                        "top_p=1.0 top_k=0 overshot CDF / selected tail token " + std::to_string(tok));
+            }
+
+            // min_p must prune low-probability tail tokens even when top_p=1.0, top_k=0
+            std::vector<float> logits_minp(512, -4.0f);
+            logits_minp[5] = 0.0f;
+            hf::NemoChonkSampleParams pm;
+            pm.temperature = 1.0f;
+            pm.top_p = 1.0f;
+            pm.top_k = 0;
+            pm.min_p = 0.1f; // exp(-4) ~= 0.0183 < 0.1 -> only token 5 survives
+            for (int i = 0; i < 200; ++i) {
+                require(hf::nemochonk_sample_token(logits_minp, pm, rng) == 5,
+                        "min_p failed to prune sub-threshold tokens");
+            }
+
+            // presence_penalty must penalize previously generated tokens
+            std::vector<float> logits_pp(64, -20.0f);
+            logits_pp[5] = 0.0f;
+            logits_pp[7] = -1.0f;
+            std::unordered_set<int64_t> seen{5};
+            hf::NemoChonkSampleParams pp;
+            pp.temperature = 1.0f;
+            pp.top_p = 1.0f;
+            pp.top_k = 0;
+            pp.min_p = 0.05f;
+            pp.presence_penalty = 10.0f;
+            for (int i = 0; i < 100; ++i) {
+                require(hf::nemochonk_sample_token(logits_pp, pp, rng, &seen) == 7,
+                        "presence_penalty failed to penalize seen token");
+            }
+
+            // Non-finite logits must never fall through to vocab_size - 1
+            std::vector<float> logits_nan(256, -10.0f);
+            logits_nan[17] = 5.0f;
+            logits_nan[18] = std::numeric_limits<float>::quiet_NaN();
+            logits_nan[19] = std::numeric_limits<float>::infinity();
+            for (int i = 0; i < 50; ++i) {
+                const int64_t tok = hf::nemochonk_sample_token(logits_nan, p, rng);
+                require(tok == 17, "non-finite logit guard failed, got " + std::to_string(tok));
+            }
+            std::cout << "[12.6] sampling_top_p_1_and_min_p_presence: PASS\n";
         }
 
         std::filesystem::remove_all(root);
