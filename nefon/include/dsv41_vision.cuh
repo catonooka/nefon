@@ -62,6 +62,18 @@ public:
     // Check if model_dir contains vision tensors (without mapping/loading).
     static bool has_vision_weights(const std::string& model_dir);
 
+    // Fast zero-subprocess header dimension parser for PNG, JPEG, WebP, BMP.
+    // Returns true and sets out_w/out_h on success; returns false for unknown/exotic formats (caller falls back to ffprobe).
+    static bool probe_image_dims_fast(const uint8_t* data, size_t size, int& out_w, int& out_h);
+    static bool probe_image_file_dims_fast(const std::string& input_path, int& out_w, int& out_h);
+
+    // Normalize OpenAI image_url.detail ("low"|"medium"|"high"|"auto") into an effective vision config & OCR-upscale flag.
+    static Dsv41VisionConfig effective_config_for_detail(
+        const Dsv41VisionConfig& base_cfg,
+        const std::string& detail,
+        bool* out_allow_smart_ocr = nullptr
+    );
+
     // Pure geometry planner matching deepseek_v41_image_processing.py _plan_image_resize().
     static Dsv41ImagePlan plan_resize(int orig_w, int orig_h, const Dsv41VisionConfig& cfg);
 
@@ -70,7 +82,8 @@ public:
         const std::string& input_path,
         const Dsv41VisionConfig& cfg,
         int timeout_ms = 30000,
-        std::string* out_scale_flags = nullptr
+        std::string* out_scale_flags = nullptr,
+        const std::string& detail = "auto"
     );
 
     // Lazy mmap-only open of the shard(s) containing vision/aligner/image_* tensors (0 VRAM allocated).
@@ -84,11 +97,13 @@ public:
 
     // Decode via ffmpeg (posix_spawn, reusing video_ingest policy) and encode into [num_tokens, 5120] BF16.
     // `candidate_gpus`: GPUs to inspect for maximum free VRAM (empty = all visible CUDA devices).
+    // `detail`: OpenAI-standard "low" (<=384 tok) | "medium" (<=768 tok) | "high" (max + OCR) | "auto" (default).
     Dsv41EncodedImage encode_image(
         const std::string& source,
         const VisualSourcePolicy& policy,
         const std::vector<int>& candidate_gpus = {},
-        int timeout_ms = 60000
+        int timeout_ms = 60000,
+        const std::string& detail = "auto"
     ) const;
 
     // Encode an already-resized & (127,127,127)-padded RGB24 buffer [best_h * best_w * 3].
@@ -104,6 +119,12 @@ private:
     Dsv41VisionConfig cfg_;
     bool loaded_ = false;
 };
+
+// Launch bidirectional ViT Flash Attention (HD=64, H=16): WMMA BF16 Tensor Core on sm_80+ (or scalar fallback).
+void launch_dsv41_vit_flash_attn_hd64(
+    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
+    __nv_bfloat16* O, int N, cudaStream_t stream, bool force_scalar = false
+);
 
 } // namespace dsv41
 } // namespace hf

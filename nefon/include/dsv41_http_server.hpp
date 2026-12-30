@@ -73,9 +73,10 @@ private:
                                   const Dsv41GenResult& r, const std::string& finish_reason, bool stream);
     struct VisionCacheKey {
         uint64_t hash = 0;
+        std::string detail;
         std::string src;
         bool operator==(const VisionCacheKey& o) const noexcept {
-            return hash == o.hash && src == o.src;
+            return hash == o.hash && detail == o.detail && src == o.src;
         }
     };
     struct VisionCacheKeyHash {
@@ -90,6 +91,7 @@ private:
     };
     std::mutex vision_init_mtx_;
     std::mutex vision_gpu_mtx_[4];
+    std::atomic<uint64_t> vision_rr_{0};
     std::mutex vision_cache_mtx_;
     std::list<VisionCacheEntry> vision_lru_;
     std::unordered_map<VisionCacheKey, std::list<VisionCacheEntry>::iterator, VisionCacheKeyHash> vision_index_;
@@ -105,6 +107,7 @@ private:
         double visual_ms = 0.0;
         int cache_hits = 0;
         int cache_misses = 0;
+        size_t total_image_tokens = 0;
     };
     // Safe to call without holding gen_mtx_; acquires gen_mtx_ only when an image cache miss requires GPU encoding.
     PreparedVisuals prepare_visuals(const Dsv41EncodedPrompt& ep);
