@@ -98,11 +98,19 @@ struct NemoChonkEngine::Impl {
         Hash128 key{};
         std::vector<int64_t> tokens;
         std::vector<uint8_t> blob;
+        std::vector<uint8_t> draft_blob;
         std::vector<float> logits;
         std::vector<float> hidden;
-        std::vector<std::vector<float>> all_hiddens;
     };
     std::list<FullGpuPrefixEntry> full_gpu_prefix_lru;
+    size_t full_gpu_prefix_lru_bytes = 0;
+
+    static size_t full_gpu_entry_bytes(const FullGpuPrefixEntry& e) {
+        return e.blob.size() + e.draft_blob.size() +
+               e.tokens.size() * sizeof(int64_t) +
+               e.logits.size() * sizeof(float) +
+               e.hidden.size() * sizeof(float);
+    }
 
     void refresh_full_gpu_stats() {
         if (!full_gpu_ready || !full_gpu) return;
@@ -556,7 +564,7 @@ struct NemoChonkEngine::Impl {
                                            static_cast<int>(need));
             }
             draft_synced_len = total;
-            draft_pending_prev_hidden.clear();
+            std::vector<std::vector<float>>().swap(draft_pending_prev_hidden);
             return;
         }
         const size_t required = total * width;
@@ -575,7 +583,7 @@ struct NemoChonkEngine::Impl {
         }
         draft->ingest_trunk_states(slice_tokens, previous, static_cast<int>(need));
         draft_synced_len = total;
-        draft_pending_prev_hidden.clear();
+        std::vector<std::vector<float>>().swap(draft_pending_prev_hidden);
         hidden_history.clear();
     }
 
@@ -2347,6 +2355,7 @@ struct NemoChonkEngine::Impl {
             }
             l2_lru.pop_back();
         }
+        stats.prefix_cache_bytes = l2_bytes;
     }
 
     bool restore_prefix(const std::vector<int64_t>& input, size_t& begin, size_t min_len = 0) {
@@ -2577,6 +2586,7 @@ struct NemoChonkEngine::Impl {
         full_gpu.reset();
         full_gpu_ready = false;
         full_gpu_prefix_lru.clear();
+        full_gpu_prefix_lru_bytes = 0;
         loader.close();
         loader.open(options.model_path);
         if (loader.get_string("general.architecture") != "nemochonk")
@@ -2722,6 +2732,8 @@ void NemoChonkEngine::release() {
     impl_->full_gpu.reset();
     impl_->full_gpu_ready = false;
     impl_->full_gpu_prefix_lru.clear();
+    impl_->full_gpu_prefix_lru_bytes = 0;
+    impl_->stats.prefix_cache_bytes = 0;
     impl_->loader.close();
     impl_->is_loaded = false;
     impl_->fresh_state();
@@ -2847,12 +2859,16 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
     if (input.empty()) return 0;
     impl_->stats.reused_tokens = 0;
 
-    // Fast Full-Scale GPU path (40L 95B-A7B with InGraphMoeCache + Prefix LRU + MTP hidden sync)
+    // Fast Full-Scale GPU path (40L 95B-A7B with InGraphMoeCache + Prefix LRU + MTP KV sync)
     if (impl_->full_gpu_ready && impl_->full_gpu) {
         size_t begin = 0;
         const size_t width = static_cast<size_t>(impl_->cfg.hidden_size);
-        const size_t max_lru = static_cast<size_t>(std::max(8, impl_->options.prefix_cache_slots));
-        std::vector<std::vector<float>> acc_hiddens;
+        const size_t max_lru = impl_->options.prefix_cache_slots > 0
+            ? static_cast<size_t>(impl_->options.prefix_cache_slots)
+            : (impl_->options.prefix_cache_mib > 0 ? std::numeric_limits<size_t>::max() : size_t(8));
+        const size_t budget_bytes = impl_->options.prefix_cache_mib > 0
+            ? (impl_->options.prefix_cache_mib << 20)
+            : std::numeric_limits<size_t>::max();
 
         // 1. Check live state first (pure append extension), then prefix LRU.
         bool restored = false;
@@ -2870,6 +2886,7 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
             for (auto it = impl_->full_gpu_prefix_lru.begin(); it != impl_->full_gpu_prefix_lru.end(); ++it) {
                 const size_t elen = it->tokens.size();
                 if (elen == 0 || elen > input.size() || elen <= best_len) continue;
+                if (impl_->draft && it->draft_blob.empty()) continue;
                 if (impl_->prefix_hash(input, elen) == it->key &&
                     std::equal(it->tokens.begin(), it->tokens.end(), input.begin())) {
                     best_it = it;
@@ -2878,32 +2895,29 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
             }
             if (best_it != impl_->full_gpu_prefix_lru.end() &&
                 impl_->full_gpu->import_prefix_state(best_it->blob, static_cast<int64_t>(best_len))) {
-                impl_->tokens = best_it->tokens;
-                impl_->logits = best_it->logits;
-                impl_->hidden = best_it->hidden;
-                impl_->sequence = static_cast<int64_t>(best_len);
-                impl_->state_kv_len = impl_->sequence;
-                impl_->stats.mqa_kv_len = best_len;
-                impl_->stats.reused_tokens = best_len;
-                ++impl_->stats.prefix_hits;
-                ++impl_->stats.prefix_cache_hits;
+                bool draft_ok = true;
                 if (impl_->draft) {
-                    impl_->draft->reset();
-                    impl_->draft_synced_len = 0;
-                    impl_->draft_pending_prev_hidden.clear();
-                    acc_hiddens = best_it->all_hiddens;
-                    if (acc_hiddens.size() == best_len) {
-                        impl_->draft_pending_prev_hidden.reserve(best_len);
-                        for (size_t i = 0; i < best_len; ++i) {
-                            if (i == 0) impl_->draft_pending_prev_hidden.emplace_back(width, 0.0f);
-                            else impl_->draft_pending_prev_hidden.push_back(acc_hiddens[i - 1]);
-                        }
-                    }
+                    draft_ok = impl_->draft->import_kv_state(best_it->draft_blob, static_cast<int64_t>(best_len));
                 }
-                begin = best_len;
-                impl_->full_gpu_prefix_lru.splice(impl_->full_gpu_prefix_lru.begin(),
-                                                  impl_->full_gpu_prefix_lru, best_it);
-                restored = true;
+                if (draft_ok) {
+                    impl_->tokens = best_it->tokens;
+                    impl_->logits = best_it->logits;
+                    impl_->hidden = best_it->hidden;
+                    impl_->sequence = static_cast<int64_t>(best_len);
+                    impl_->state_kv_len = impl_->sequence;
+                    impl_->stats.mqa_kv_len = best_len;
+                    impl_->stats.reused_tokens = best_len;
+                    ++impl_->stats.prefix_hits;
+                    ++impl_->stats.prefix_cache_hits;
+                    if (impl_->draft) {
+                        impl_->draft_synced_len = best_len;
+                        std::vector<std::vector<float>>().swap(impl_->draft_pending_prev_hidden);
+                    }
+                    begin = best_len;
+                    impl_->full_gpu_prefix_lru.splice(impl_->full_gpu_prefix_lru.begin(),
+                                                      impl_->full_gpu_prefix_lru, best_it);
+                    restored = true;
+                }
             }
         }
         if (!restored) {
@@ -2913,52 +2927,81 @@ int NemoChonkEngine::prefill(const std::vector<int64_t>& input, std::atomic_bool
         }
 
         auto save_lru = [&](size_t len) {
-            if (!impl_->options.prefill_cache || len < 32) return;
+            if (!impl_->options.prefill_cache || len < 32 || max_lru == 0 || budget_bytes == 0) return;
+            if (impl_->draft) {
+                impl_->sync_draft_from_trunk();
+            }
             std::vector<uint8_t> blob;
             if (!impl_->full_gpu->export_prefix_state(blob)) return;
-            const Hash128 key = impl_->prefix_hash(impl_->tokens, len);
+            std::vector<uint8_t> draft_blob;
+            if (impl_->draft && !impl_->draft->export_kv_state(draft_blob)) return;
+
+            Impl::FullGpuPrefixEntry entry;
+            entry.key = impl_->prefix_hash(impl_->tokens, len);
+            entry.tokens.assign(impl_->tokens.begin(), impl_->tokens.begin() + static_cast<ptrdiff_t>(len));
+            entry.blob = std::move(blob);
+            entry.draft_blob = std::move(draft_blob);
+            entry.logits = impl_->logits;
+            entry.hidden = impl_->hidden;
+
+            const size_t ebytes = Impl::full_gpu_entry_bytes(entry);
+            if (ebytes > budget_bytes) return;
+
             for (auto it = impl_->full_gpu_prefix_lru.begin(); it != impl_->full_gpu_prefix_lru.end(); ++it) {
-                if (it->key == key && it->tokens.size() == len) {
+                if (it->key == entry.key && it->tokens.size() == len) {
+                    const size_t old_bytes = Impl::full_gpu_entry_bytes(*it);
+                    impl_->full_gpu_prefix_lru_bytes =
+                        impl_->full_gpu_prefix_lru_bytes >= old_bytes ? impl_->full_gpu_prefix_lru_bytes - old_bytes : 0;
                     impl_->full_gpu_prefix_lru.erase(it);
                     break;
                 }
             }
-            Impl::FullGpuPrefixEntry entry;
-            entry.key = key;
-            entry.tokens.assign(impl_->tokens.begin(), impl_->tokens.begin() + static_cast<ptrdiff_t>(len));
-            entry.blob = std::move(blob);
-            entry.logits = impl_->logits;
-            entry.hidden = impl_->hidden;
-            if (impl_->draft && acc_hiddens.size() == len) entry.all_hiddens = acc_hiddens;
             impl_->full_gpu_prefix_lru.push_front(std::move(entry));
-            while (impl_->full_gpu_prefix_lru.size() > max_lru) impl_->full_gpu_prefix_lru.pop_back();
+            impl_->full_gpu_prefix_lru_bytes += ebytes;
+            while (!impl_->full_gpu_prefix_lru.empty() &&
+                   (impl_->full_gpu_prefix_lru.size() > max_lru ||
+                    impl_->full_gpu_prefix_lru_bytes > budget_bytes)) {
+                const size_t victim_bytes = Impl::full_gpu_entry_bytes(impl_->full_gpu_prefix_lru.back());
+                impl_->full_gpu_prefix_lru_bytes =
+                    impl_->full_gpu_prefix_lru_bytes >= victim_bytes ? impl_->full_gpu_prefix_lru_bytes - victim_bytes : 0;
+                impl_->full_gpu_prefix_lru.pop_back();
+            }
+            impl_->stats.prefix_cache_bytes = impl_->full_gpu_prefix_lru_bytes;
         };
 
         auto run_span = [&](size_t from, size_t to) -> int {
-            if (from >= to) return 0;
-            std::vector<int64_t> slice(input.begin() + static_cast<ptrdiff_t>(from),
-                                       input.begin() + static_cast<ptrdiff_t>(to));
-            std::vector<std::vector<float>> span_h;
-            const bool want_h = static_cast<bool>(impl_->draft);
-            const std::vector<float> prev_before = (!impl_->tokens.empty() && impl_->hidden.size() == width)
-                ? impl_->hidden : std::vector<float>(width, 0.0f);
-            const int rc = impl_->full_gpu->prefill(slice, cancel, impl_->logits, impl_->hidden,
-                                                    want_h ? &span_h : nullptr);
-            if (rc != 0) {
-                if (rc == -2) ++impl_->stats.cancelled;
-                return rc;
-            }
-            impl_->tokens.insert(impl_->tokens.end(), slice.begin(), slice.end());
-            impl_->sequence = impl_->full_gpu->seq_len();
-            impl_->state_kv_len = impl_->sequence;
-            impl_->stats.mqa_kv_len = static_cast<size_t>(std::max<int64_t>(impl_->sequence, 0));
-            impl_->stats.tokens_processed += slice.size();
-            if (want_h && span_h.size() == slice.size()) {
-                for (size_t i = 0; i < slice.size(); ++i) {
-                    if (i == 0) impl_->draft_pending_prev_hidden.push_back(prev_before);
-                    else impl_->draft_pending_prev_hidden.push_back(span_h[i - 1]);
-                    acc_hiddens.push_back(span_h[i]);
+            const size_t span_chunk = static_cast<size_t>(std::max(1, impl_->options.prefill_batch));
+            size_t cur = from;
+            while (cur < to) {
+                const size_t next = std::min(to, cur + span_chunk);
+                std::vector<int64_t> slice(input.begin() + static_cast<ptrdiff_t>(cur),
+                                           input.begin() + static_cast<ptrdiff_t>(next));
+                std::vector<std::vector<float>> span_h;
+                const bool want_h = static_cast<bool>(impl_->draft);
+                const std::vector<float> prev_before = (!impl_->tokens.empty() && impl_->hidden.size() == width)
+                    ? impl_->hidden : std::vector<float>(width, 0.0f);
+                const int rc = impl_->full_gpu->prefill(slice, cancel, impl_->logits, impl_->hidden,
+                                                        want_h ? &span_h : nullptr);
+                if (rc != 0) {
+                    if (rc == -2) ++impl_->stats.cancelled;
+                    return rc;
                 }
+                impl_->tokens.insert(impl_->tokens.end(), slice.begin(), slice.end());
+                impl_->sequence = impl_->full_gpu->seq_len();
+                impl_->state_kv_len = impl_->sequence;
+                impl_->stats.mqa_kv_len = static_cast<size_t>(std::max<int64_t>(impl_->sequence, 0));
+                impl_->stats.tokens_processed += slice.size();
+                if (want_h && span_h.size() == slice.size()) {
+                    impl_->draft_pending_prev_hidden.reserve(
+                        impl_->draft_pending_prev_hidden.size() + slice.size());
+                    for (size_t i = 0; i < slice.size(); ++i) {
+                        if (i == 0) impl_->draft_pending_prev_hidden.push_back(prev_before);
+                        else impl_->draft_pending_prev_hidden.push_back(std::move(span_h[i - 1]));
+                    }
+                    std::vector<std::vector<float>>().swap(span_h);
+                    impl_->sync_draft_from_trunk();
+                }
+                cur = next;
             }
             return 0;
         };

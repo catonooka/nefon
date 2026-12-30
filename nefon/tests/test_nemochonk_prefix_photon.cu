@@ -127,6 +127,9 @@ void prefix_cache_mib_enforces_total_l2_budget(const Fixture& f) {
 
     // Each synthetic snapshot is below 1 MiB, but together they exceed the
     // configured L2 budget.  The oldest entry must therefore be in L3.
+    require(engine.stats().prefix_cache_bytes > 0 &&
+                engine.stats().prefix_cache_bytes <= (o.prefix_cache_mib << 20),
+            "prefix_cache_bytes exceeded configured L2 budget");
     engine.reset();
     auto extended = prefixes.front();
     extended.push_back(99);

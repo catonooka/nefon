@@ -506,6 +506,75 @@ bool test_engine_draft_api_gpu(const std::string& trunk_path, const std::string&
     return true;
 }
 
+bool test_mtp_draft_kv_export_import_gpu(const std::string& draft_path) {
+    hf::NemoChonkMtpDraft draft;
+    draft.load(draft_path);
+    draft.reset();
+
+    const std::vector<int64_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    std::vector<std::vector<float>> prev_h(prompt.size(),
+                                           std::vector<float>(nemochonk_synthetic::kHidden, 0.0f));
+    for (size_t i = 1; i < prompt.size(); ++i) {
+        for (int j = 0; j < nemochonk_synthetic::kHidden; ++j) {
+            prev_h[i][j] = 0.05f * std::sin(static_cast<float>(i * 13 + j * 3));
+        }
+    }
+    draft.ingest_trunk_kv_only(prompt, prev_h, static_cast<int>(prompt.size()));
+    if (draft.sequence_length() != static_cast<int64_t>(prompt.size())) {
+        std::cerr << "FAIL: draft sequence_length mismatch before export\n";
+        return false;
+    }
+
+    std::vector<uint8_t> blob;
+    if (!draft.export_kv_state(blob) || blob.empty()) {
+        std::cerr << "FAIL: export_kv_state failed\n";
+        return false;
+    }
+
+    std::vector<float> last_h(nemochonk_synthetic::kHidden, 0.0f);
+    for (int j = 0; j < nemochonk_synthetic::kHidden; ++j) {
+        last_h[j] = 0.07f * std::cos(static_cast<float>(j * 5 + 1));
+    }
+    std::vector<float> expected_logits;
+    const auto expected = draft.propose_tokens(11, last_h, 3, &expected_logits);
+
+    hf::NemoChonkMtpDraft restored;
+    restored.load(draft_path);
+    restored.reset();
+    if (!restored.import_kv_state(blob, static_cast<int64_t>(prompt.size()))) {
+        std::cerr << "FAIL: import_kv_state failed\n";
+        return false;
+    }
+    if (restored.sequence_length() != static_cast<int64_t>(prompt.size())) {
+        std::cerr << "FAIL: restored sequence_length mismatch\n";
+        return false;
+    }
+
+    std::vector<float> got_logits;
+    const auto got = restored.propose_tokens(11, last_h, 3, &got_logits);
+    if (got != expected || !close_vector("draft kv import logits", got_logits, expected_logits, 1e-5)) {
+        std::cerr << "FAIL: imported draft KV produced different proposals/logits\n";
+        return false;
+    }
+
+    // Corrupt / mismatched imports must fail without clobbering live state.
+    const int64_t seq_before_bad = restored.sequence_length();
+    if (restored.import_kv_state(blob, static_cast<int64_t>(prompt.size()) + 1)) {
+        std::cerr << "FAIL: import_kv_state accepted mismatched expected_seq\n";
+        return false;
+    }
+    std::vector<uint8_t> truncated(blob.begin(), blob.begin() + static_cast<ptrdiff_t>(blob.size() / 2));
+    if (restored.import_kv_state(truncated, static_cast<int64_t>(prompt.size()))) {
+        std::cerr << "FAIL: import_kv_state accepted truncated blob\n";
+        return false;
+    }
+    if (restored.sequence_length() != seq_before_bad) {
+        std::cerr << "FAIL: failed import_kv_state clobbered live sequence_length\n";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -521,6 +590,7 @@ int main() {
         if (!test_mtp_forward_gpu(draft_path.string())) return 1;
         if (!test_lossless_spec_verify_equivalence(path.string(), draft_path.string())) return 1;
         if (!test_engine_draft_api_gpu(path.string(), draft_path.string())) return 1;
+        if (!test_mtp_draft_kv_export_import_gpu(draft_path.string())) return 1;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

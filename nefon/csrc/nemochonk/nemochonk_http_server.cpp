@@ -493,6 +493,8 @@ struct NemoChonkHttpServer::Impl {
                 {"hits", s.prefix_cache_hits + s.prefix_hits},
                 {"misses", s.prefix_cache_misses + s.prefix_misses},
                 {"l2_slots", eo.prefix_cache_slots},
+                {"l2_budget_mib", eo.prefix_cache_mib},
+                {"l2_used_mib", std::round((s.prefix_cache_bytes / (1024.0 * 1024.0)) * 10.0) / 10.0},
                 {"l3_spill", s.prefix_l3_spills}
             }},
             {"lsa_memory", {

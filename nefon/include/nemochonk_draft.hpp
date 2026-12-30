@@ -105,6 +105,11 @@ public:
     NemoChonkMtpDraftSnapshot snapshot() const;
     void restore(const NemoChonkMtpDraftSnapshot& state);
 
+    // Compact GPU KV + Indexer K prefix state export/import for L2 prefix cache
+    // (~1.25 KiB/token FP16 instead of 16+ KiB/token FP32 hidden history).
+    bool export_kv_state(std::vector<uint8_t>& blob) const;
+    bool import_kv_state(const std::vector<uint8_t>& blob, int64_t expected_seq);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

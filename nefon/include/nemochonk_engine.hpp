@@ -97,6 +97,7 @@ struct NemoChonkEngineStats {
     int moe_cache_slots = 0;
     double moe_cache_vram_mib = 0.0;
     uint64_t moe_cache_bytes_fetched = 0;
+    size_t prefix_cache_bytes = 0;
     bool draft_shared_embed = false;
 };
 

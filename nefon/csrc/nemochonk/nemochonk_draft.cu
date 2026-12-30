@@ -1132,4 +1132,53 @@ void NemoChonkMtpDraft::restore(const NemoChonkMtpDraftSnapshot& state) {
     }
 }
 
+bool NemoChonkMtpDraft::export_kv_state(std::vector<uint8_t>& blob) const {
+    if (!impl_ || !impl_->loaded) return false;
+    const size_t seq = static_cast<size_t>(std::max<int64_t>(impl_->past_len, 0));
+    const size_t kv_bytes = seq * static_cast<size_t>(impl_->cfg.attention_key_length) * sizeof(__half);
+    const size_t idx_bytes = seq * static_cast<size_t>(impl_->cfg.indexer_key_length) * sizeof(__half);
+    const size_t total = sizeof(uint64_t) * 2 + 2 * kv_bytes + idx_bytes;
+    blob.resize(total);
+    uint8_t* ptr = blob.data();
+    const uint64_t hdr[2] = {0x4E434D54504B5631ULL, static_cast<uint64_t>(seq)};
+    std::memcpy(ptr, hdr, sizeof(hdr));
+    ptr += sizeof(hdr);
+    if (seq > 0) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(ptr, impl_->d_kv_k, kv_bytes, cudaMemcpyDeviceToHost, impl_->stream));
+        ptr += kv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(ptr, impl_->d_kv_v, kv_bytes, cudaMemcpyDeviceToHost, impl_->stream));
+        ptr += kv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(ptr, impl_->d_idx_k_cache, idx_bytes, cudaMemcpyDeviceToHost, impl_->stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
+    }
+    return true;
+}
+
+bool NemoChonkMtpDraft::import_kv_state(const std::vector<uint8_t>& blob, int64_t expected_seq) {
+    if (!impl_ || !impl_->loaded) return false;
+    if (expected_seq < 0 || expected_seq > impl_->max_seq) return false;
+    if (blob.size() < sizeof(uint64_t) * 2) return false;
+    uint64_t hdr[2];
+    std::memcpy(hdr, blob.data(), sizeof(hdr));
+    if (hdr[0] != 0x4E434D54504B5631ULL || static_cast<int64_t>(hdr[1]) != expected_seq) return false;
+    const size_t seq = static_cast<size_t>(expected_seq);
+    const size_t kv_bytes = seq * static_cast<size_t>(impl_->cfg.attention_key_length) * sizeof(__half);
+    const size_t idx_bytes = seq * static_cast<size_t>(impl_->cfg.indexer_key_length) * sizeof(__half);
+    const size_t total = sizeof(uint64_t) * 2 + 2 * kv_bytes + idx_bytes;
+    if (blob.size() != total) return false;
+    const uint8_t* ptr = blob.data() + sizeof(hdr);
+    if (seq > 0) {
+        HF_CUDA_CHECK(cudaMemcpyAsync(impl_->d_kv_k, ptr, kv_bytes, cudaMemcpyHostToDevice, impl_->stream));
+        ptr += kv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(impl_->d_kv_v, ptr, kv_bytes, cudaMemcpyHostToDevice, impl_->stream));
+        ptr += kv_bytes;
+        HF_CUDA_CHECK(cudaMemcpyAsync(impl_->d_idx_k_cache, ptr, idx_bytes, cudaMemcpyHostToDevice, impl_->stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
+    }
+    impl_->past_len = expected_seq;
+    impl_->host_hidden_normed.clear();
+    impl_->host_logits.clear();
+    return true;
+}
+
 }  // namespace hf

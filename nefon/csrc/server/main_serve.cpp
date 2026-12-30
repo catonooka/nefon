@@ -365,6 +365,9 @@ int main(int argc, char** argv) {
             } else if (opt.ecfg.alloc_prefix_ring) {
                 nopt.prefix_cache_slots = 8;
             }
+            if (opt.ecfg.alloc_prefix_ring && opt.ecfg.prefix_ring_gib > 0) {
+                nopt.prefix_cache_mib = opt.ecfg.prefix_ring_gib * 1024ULL;
+            }
             if (!opt.ecfg.prefix_spill_dir.empty()) {
                 nopt.prefix_spill_dir = opt.ecfg.prefix_spill_dir;
                 nopt.prefix_spill_gb = opt.ecfg.prefix_spill_gib;
