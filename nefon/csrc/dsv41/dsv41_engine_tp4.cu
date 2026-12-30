@@ -6960,7 +6960,9 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 if (lw.compressor.present) {
                     pred_new = (ratio == 1) ? cur_len[0] : ((cur_len[0] + (cb0.has_half ? 1 : 0)) / 2);
                 }
-                will_shard_idx0 = (cb0.clen + pred_new >= 256);
+                // Stride invariant: indexer writes rows at stride cur_topk_cnt = min(index_topk, clen), while
+                // shard_idx AllGather + sparse_attn slice by cfg.index_topk -> require clen >= cfg.index_topk!
+                will_shard_idx0 = (cb0.clen + pred_new >= cfg.index_topk);
             }
             const bool shard_apre = allow_shard_apre && (M_cur >= 1024) &&
                 ((!lw.indexer.present || ratio == 0) || (K == 1 && will_shard_idx0));
@@ -7128,7 +7130,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 const half* d_qbmax  = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_bmax : nullptr;
                 const half* d_qb2min = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_b256_min : nullptr;
                 const half* d_qb2max = (active_kv_src >= 0 && ratio > 0) ? kv.comp[active_kv_src].ik_b256_max : nullptr;
-                const bool shard_idx = lw.indexer.present && ratio > 0 && cur_topk_cnt[k] > 0 && (len >= 64) && (cur_clen >= 256) && !no_shard_idx;
+                // Require cur_clen >= cfg.index_topk so cur_topk_cnt[k] == cfg.index_topk (exact topk_idx row stride!)
+                const bool shard_idx = lw.indexer.present && ratio > 0 && cur_topk_cnt[k] == cfg.index_topk && (len >= 64) && (cur_clen >= cfg.index_topk) && !no_shard_idx;
                 if (shard_idx) {
                     int my_t0 = 0, my_t1 = 0;
                     split_weighted(len, r, my_t0, my_t1);
