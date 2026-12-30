@@ -25,6 +25,7 @@ struct Dsv41ContentBlock {
     std::string type; // "text" | "image" | "image_url" | "tool_result"
     std::string text;
     std::string image_source;
+    std::string image_detail; // "", "auto", "low", "medium", "high"
     std::string tool_use_id;
     std::vector<Dsv41ContentBlock> nested; // for tool_result with structured content
 };
@@ -59,6 +60,7 @@ struct Dsv41EncodedPrompt {
     std::vector<std::pair<size_t, size_t>> special_spans; // byte ranges [start, end)
     std::vector<int32_t> token_ids;
     std::vector<std::string> image_sources;
+    std::vector<std::string> image_details; // parallel to image_sources ("auto"|"low"|"medium"|"high")
     int system_prefix_tokens = 0; // exact token count immediately before the first real <|User|> token
 };
 

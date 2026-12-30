@@ -552,6 +552,15 @@ if(BUILD_TESTING)
         target_link_libraries(test_dsv41_engram_io PRIVATE nefon_core)
         add_test(NAME dsv41_engram_io COMMAND test_dsv41_engram_io)
 
+        add_executable(test_dsv41_vision_fastpath tests/test_dsv41_vision_fastpath.cpp)
+        target_link_libraries(test_dsv41_vision_fastpath PRIVATE nefon_core)
+        add_test(NAME dsv41_vision_fastpath COMMAND test_dsv41_vision_fastpath)
+
+        add_executable(test_dsv41_vit_attn tests/test_dsv41_vit_attn.cu)
+        target_link_libraries(test_dsv41_vit_attn PRIVATE nefon_core)
+        add_test(NAME dsv41_vit_attn COMMAND test_dsv41_vit_attn)
+        set_tests_properties(dsv41_vit_attn PROPERTIES LABELS "gpu")
+
         add_executable(test_dsv41_fp4_kv_parity tests/test_dsv41_fp4_kv_parity.cu)
         target_link_libraries(test_dsv41_fp4_kv_parity PRIVATE nefon_core)
         add_test(NAME dsv41_fp4_kv_parity COMMAND test_dsv41_fp4_kv_parity)

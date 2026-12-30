@@ -770,8 +770,17 @@ static Dsv41ContentBlock parse_block_ojson(const ojson& b) {
         cb.text = b.value("text", "");
     } else if (cb.type == "image_url") {
         if (b.contains("image_url")) {
-            if (b["image_url"].is_string()) cb.image_source = b["image_url"].get<std::string>();
-            else if (b["image_url"].is_object()) cb.image_source = b["image_url"].value("url", "");
+            if (b["image_url"].is_string()) {
+                cb.image_source = b["image_url"].get<std::string>();
+            } else if (b["image_url"].is_object()) {
+                cb.image_source = b["image_url"].value("url", "");
+                if (b["image_url"].contains("detail") && b["image_url"]["detail"].is_string()) {
+                    cb.image_detail = b["image_url"]["detail"].get<std::string>();
+                }
+            }
+        }
+        if (cb.image_detail.empty() && b.contains("detail") && b["detail"].is_string()) {
+            cb.image_detail = b["detail"].get<std::string>();
         }
     } else if (cb.type == "image") {
         if (b.contains("url") && b["url"].is_string()) cb.image_source = b["url"].get<std::string>();
@@ -782,8 +791,12 @@ static Dsv41ContentBlock parse_block_ojson(const ojson& b) {
             } else {
                 cb.image_source = src.value("url", "");
             }
+            if (src.contains("detail") && src["detail"].is_string()) cb.image_detail = src["detail"].get<std::string>();
         } else if (b.contains("data") && b["data"].is_string()) {
             cb.image_source = b["data"].get<std::string>();
+        }
+        if (cb.image_detail.empty() && b.contains("detail") && b["detail"].is_string()) {
+            cb.image_detail = b["detail"].get<std::string>();
         }
     } else if (cb.type == "tool_result") {
         cb.tool_use_id = b.value("tool_use_id", "");
@@ -968,6 +981,7 @@ Dsv41EncodedPrompt Dsv41Tokenizer::encode_chat(
             if (b.type == "image" || b.type == "image_url") {
                 if (b.image_source.empty()) throw std::invalid_argument("Image block does not contain a valid source");
                 res.image_sources.push_back(b.image_source);
+                res.image_details.push_back(b.image_detail.empty() ? std::string("auto") : b.image_detail);
             } else if (b.type == "tool_result" && !b.nested.empty()) {
                 collect_imgs(b.nested);
             }
