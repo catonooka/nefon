@@ -541,6 +541,7 @@ void Dsv41Engine::init_tp4() {
             cpu_exl3_pool_.init(cpu_th, /*avoid_tp4_rank_cores=*/true);
             HF_CUDA_CHECK(cudaSetDevice(gpus[0]));
             HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_x_ready_, cudaEventDisableTiming));
+            HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_x_done_,  cudaEventDisableTiming));
             if (opts_.verbose) {
                 std::printf("[Dsv41Engine TP=4] Hybrid CPU+GPU Cold-Expert Pool initialized: %d physical cores (PCIe MiB/ms=[%.1f,%.1f,%.1f,%.1f])\n",
                             cpu_exl3_pool_.num_threads(),
@@ -1815,6 +1816,7 @@ void Dsv41Engine::release_tp4() {
     if (h_y_pf_f32_)        { cudaFreeHost(h_y_pf_f32_);  h_y_pf_f32_  = nullptr; }
     h_pf_cpu_cap_t_ = 0;
     if (ev_pf_x_ready_)     { cudaEventDestroy(ev_pf_x_ready_); ev_pf_x_ready_ = nullptr; }
+    if (ev_pf_x_done_)      { cudaEventDestroy(ev_pf_x_done_);  ev_pf_x_done_  = nullptr; }
     for (int ei = 0; ei < 2; ++ei) {
         if (h_eg_codes_pin_[ei])  { cudaFreeHost(h_eg_codes_pin_[ei]);  h_eg_codes_pin_[ei] = nullptr; }
         if (h_eg_scales_pin_[ei]) { cudaFreeHost(h_eg_scales_pin_[ei]); h_eg_scales_pin_[ei] = nullptr; }
@@ -6550,7 +6552,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
     }
     const bool use_pf_cpu_cold = force_host_moe && !(pf_cc_env && pf_cc_env[0] == '0') &&
                                  (pf_cpu_max_t > 32) && (pf_cpu_ratio > 0.01) && cpu_exl3_pool_.active() &&
-                                 (weights_.host_expert_count() > 0) && ev_pf_x_ready_ != nullptr;
+                                 (weights_.host_expert_count() > 0) && ev_pf_x_ready_ != nullptr && ev_pf_x_done_ != nullptr;
     if (use_pf_cpu_cold) {
         const int need_cap = std::min(M_tot, pf_cpu_max_t);
         if (h_pf_cpu_cap_t_ < need_cap) {
@@ -6694,6 +6696,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                     bar.total_cpu_exp += static_cast<uint64_t>(best_nt);
                     for (int rr = 0; rr < 4; ++rr) bar.total_gpu_exp += static_cast<uint64_t>(bar.n_cold[rr]);
                     bar.total_gpu_exp -= static_cast<uint64_t>(best_nt);
+                    // Ensure rank-0 async D2H of gb.x_f16 -> h_x_pf_f16_ on copy_stream has completed before CPU reads!
+                    HF_CUDA_CHECK(cudaEventSynchronize(eng.ev_pf_x_done_));
                     eng.cpu_exl3_pool_.dispatch_tp4_cold_shards(
                         tasks, best_nt, eng.h_x_pf_f16_, M_cur, c->H, c->swiglu_limit, eng.h_y_pf_f32_, /*accumulate=*/false);
                 }
@@ -7094,6 +7098,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 HF_CUDA_CHECK(cudaMemcpyAsync(h_x_pf_f16_, gb.x_f16,
                                               static_cast<size_t>(M_cur) * H * sizeof(half),
                                               cudaMemcpyDeviceToHost, ws_[0].copy_stream));
+                HF_CUDA_CHECK(cudaEventRecord(ev_pf_x_done_, ws_[0].copy_stream));
             }
             const float* eff_gb_p = (core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias)
                 ? core_sidecar_.layer_dev(r, li)->gate_bias : lw.gate_bias;

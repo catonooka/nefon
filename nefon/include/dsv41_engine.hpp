@@ -666,6 +666,7 @@ private:
     float*           h_y_pf_f32_ = nullptr;   // lazily allocated pinned [h_pf_cpu_cap_t_, H] for NEF-06 hybrid prefill
     int              h_pf_cpu_cap_t_ = 0;
     cudaEvent_t      ev_pf_x_ready_ = nullptr;
+    cudaEvent_t      ev_pf_x_done_  = nullptr;
     Dsv41CpuExl3Pool cpu_exl3_pool_;
     double           tp4_pcie_mib_per_ms_[4] = {19.0, 19.0, 19.0, 19.0};
     uint8_t* h_eg_codes_pin_[2] = {};
