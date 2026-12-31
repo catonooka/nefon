@@ -321,6 +321,49 @@ static bool parse_single_cab_cmd(const std::string& raw, CabParseResult& out) {
         });
         return true;
     }
+    if (op == "WP" || op == "WAIT_POS") {
+        // v1.2 Spatial AAPT Reactive Guard: WP <target> <x|y> <ge|le|gt|lt|>=|<=|>|<|==> <px> <sub_cmd...>
+        // Example: WP green x >= 420 K down  |  WP T1 y <= 150 K left
+        if (args.size() < 6) return false;
+        std::string target = args[1];
+        std::string axis = args[2];
+        for (auto& c : axis) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (axis != "x" && axis != "y") return false;
+        std::string cmp = args[3];
+        for (auto& c : cmp) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (cmp == "ge" || cmp == ">=") cmp = ">=";
+        else if (cmp == "le" || cmp == "<=") cmp = "<=";
+        else if (cmp == "gt" || cmp == ">") cmp = ">";
+        else if (cmp == "lt" || cmp == "<") cmp = "<";
+        else if (cmp == "eq" || cmp == "==" || cmp == "=") cmp = "==";
+        else return false;
+        int px_val = 0;
+        if (!parse_int_strict(args[4], px_val)) return false;
+        std::string sub_cmd;
+        for (size_t k = 5; k < args.size(); ++k) {
+            if (k > 5) sub_cmd.push_back(' ');
+            // Re-quote arguments containing whitespace so parse_cab_line preserves them
+            if (args[k].find(' ') != std::string::npos) {
+                sub_cmd.push_back('"');
+                sub_cmd += args[k];
+                sub_cmd.push_back('"');
+            } else {
+                sub_cmd += args[k];
+            }
+        }
+        CabParseResult sub = parse_cab_line(sub_cmd);
+        if (sub.actions.empty()) return false;
+        out.actions.push_back({
+            {"type", "wait_pos"},
+            {"target", target},
+            {"axis", axis},
+            {"cmp", cmp},
+            {"value", px_val},
+            {"timeout_ms", 2500},
+            {"then", sub.actions[0]}
+        });
+        return true;
+    }
     if (op == "H" || op == "HL") {
         int id = 0;
         if (args.size() < 2 || !parse_int_strict(args[1], id)) return false;

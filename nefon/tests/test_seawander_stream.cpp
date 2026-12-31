@@ -178,6 +178,13 @@ int main() {
               p7.actions[1]["type"] == "wait_ax" && p7.actions[1]["match"] == "Confirm Now" &&
               p7.actions[2]["type"] == "wait_done_ax" && p7.actions[2]["match"] == "Result",
               "SH-4 AAPT server-compiled WA/WD reactive policy rules parsed cleanly");
+        auto wp = parse_cab_line("WP green x >= 420 K down");
+        check(wp.status == "continue" && wp.actions.size() == 1 &&
+              wp.actions[0]["type"] == "wait_pos" && wp.actions[0]["target"] == "green" &&
+              wp.actions[0]["axis"] == "x" && wp.actions[0]["cmp"] == ">=" &&
+              wp.actions[0]["value"] == 420 && wp.actions[0]["then"]["type"] == "hotkey" &&
+              wp.actions[0]["then"]["keys"][0] == "down",
+              "v1.2 Spatial AAPT WP positional trigger parsed cleanly");
 
         auto p8 = parse_cab_line("C 2 ; C 3");
         check(p8.status == "continue" && p8.actions.size() == 2 && p8.actions[1]["id"] == 3,

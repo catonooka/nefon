@@ -1039,6 +1039,12 @@ struct Dsv41VisionEncoder::Impl {
     mutable __nv_bfloat16* h_relay_pinned = nullptr; // [9216 * 1024] BF16 pinned (~18 MiB)
     mutable __nv_bfloat16* h_al_pinned = nullptr;    // [1536 * 5120] BF16 pinned (~15 MiB)
     mutable DeltaSessionState delta_sess;
+    struct SvbCachedEntry {
+        Dsv41EncodedImage img;
+        Dsv41SpatialVelocitySnapshot svb;
+        std::chrono::steady_clock::time_point updated;
+    };
+    mutable std::unordered_map<std::string, SvbCachedEntry> svb_multi_cache; // LRU cap 4 (Host RAM, 0 MiB VRAM)
 
     void release_resident_locked() const {
         int prev_dev = 0;
@@ -1499,8 +1505,12 @@ bool Dsv41VisionEncoder::delta_cache_active() const {
 void Dsv41VisionEncoder::reset_stream_session(const std::string& session_id) const {
     if (!impl_) return;
     std::lock_guard<std::mutex> rlk(impl_->resident_mtx);
-    if (session_id.empty() || impl_->delta_sess.session_id == session_id) {
+    if (session_id.empty()) {
         impl_->delta_sess = Impl::DeltaSessionState{};
+        impl_->svb_multi_cache.clear();
+    } else {
+        if (impl_->delta_sess.session_id == session_id) impl_->delta_sess = Impl::DeltaSessionState{};
+        impl_->svb_multi_cache.erase(session_id);
     }
 }
 
@@ -1511,6 +1521,14 @@ bool Dsv41VisionEncoder::get_live_spatial_bank_embeds(
 ) const {
     if (!loaded_ || !impl_) return false;
     std::lock_guard<std::mutex> rlk(impl_->resident_mtx);
+    if (!session_id.empty()) {
+        auto it = impl_->svb_multi_cache.find(session_id);
+        if (it != impl_->svb_multi_cache.end() && !it->second.img.embeds.empty()) {
+            out_img = it->second.img;
+            if (out_svb) *out_svb = it->second.svb;
+            return true;
+        }
+    }
     const auto& sess = impl_->delta_sess;
     if (!sess.valid || (!session_id.empty() && sess.session_id != session_id)) return false;
     const int H_llm = cfg_.llm_hidden_size;
@@ -1543,6 +1561,13 @@ bool Dsv41VisionEncoder::get_spatial_velocity_snapshot(
 ) const {
     if (!loaded_ || !impl_) return false;
     std::lock_guard<std::mutex> rlk(impl_->resident_mtx);
+    if (!session_id.empty()) {
+        auto it = impl_->svb_multi_cache.find(session_id);
+        if (it != impl_->svb_multi_cache.end() && it->second.svb.valid) {
+            out_svb = it->second.svb;
+            return true;
+        }
+    }
     const auto& sess = impl_->delta_sess;
     if (!sess.valid || (!session_id.empty() && sess.session_id != session_id)) return false;
     out_svb = sess.last_svb;
@@ -3199,6 +3224,22 @@ Dsv41DeltaFrameResult Dsv41VisionEncoder::encode_stream_frame(
         snap.compact_telemetry = std::string(hbuf) + (trk_str.empty() ? "static_scene" : trk_str);
         snap.svb_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_svb0).count();
         ss.last_svb = snap;
+        // Persist latest full-screen Spatial Bank snapshot in 4-slot multi-session LRU Host RAM cache!
+        if (!ss.session_id.empty()) {
+            Impl::SvbCachedEntry entry;
+            entry.img.plan = ss.plan;
+            entry.img.embeds = wrap_full_embeds(ss.key_al_rows.data());
+            entry.svb = snap;
+            entry.updated = now_tp;
+            impl_->svb_multi_cache[ss.session_id] = std::move(entry);
+            while (impl_->svb_multi_cache.size() > 4) {
+                auto oldest = impl_->svb_multi_cache.begin();
+                for (auto it = impl_->svb_multi_cache.begin(); it != impl_->svb_multi_cache.end(); ++it) {
+                    if (it->second.updated < oldest->second.updated) oldest = it;
+                }
+                impl_->svb_multi_cache.erase(oldest);
+            }
+        }
         return snap;
     };
 

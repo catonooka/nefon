@@ -2449,6 +2449,334 @@ std::string Dsv41HttpServer::handle_seawander_video_query(const nlohmann::json& 
     });
 }
 
+namespace {
+
+static std::string nb_normalize_text(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool prev_sp = true;
+    for (unsigned char c : raw) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!prev_sp) { out.push_back(' '); prev_sp = true; }
+        } else if (c >= 32 || c >= 128) {
+            out.push_back(static_cast<char>(c));
+            prev_sp = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+static uint64_t nb_fnv1a64(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+template <typename VecT>
+static int nb_ingest_blocks(
+    VecT& nb,
+    const std::vector<std::string>& blocks,
+    const std::string& src_url,
+    int step_idx,
+    int max_items = 30
+) {
+    int added = 0;
+    for (const auto& raw : blocks) {
+        std::string clean = nb_normalize_text(raw);
+        if (clean.size() < 24) continue; // skip short UI buttons/labels
+        if (clean.size() > 1400) clean.resize(1400);
+        const uint64_t h = nb_fnv1a64(clean);
+        const std::string pfx = clean.substr(0, std::min<size_t>(48, clean.size()));
+        bool dup = false;
+        for (auto& ex : nb) {
+            if (ex.hash == h || ex.text.find(pfx) != std::string::npos ||
+                clean.find(ex.text.substr(0, std::min<size_t>(48, ex.text.size()))) != std::string::npos) {
+                // If expanded ("Show more"), keep the longer version in place!
+                if (clean.size() > ex.text.size() + 12) {
+                    ex.text = clean;
+                    ex.hash = h;
+                }
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            if (static_cast<int>(nb.size()) >= max_items) break;
+            nb.push_back({h, std::move(clean), src_url, step_idx});
+            ++added;
+        }
+    }
+    return added;
+}
+
+} // namespace
+
+std::string Dsv41HttpServer::handle_seawander_notebook_ingest(const nlohmann::json& body) {
+    const std::string sid = body.value("session_id", std::string("default"));
+    const std::string src_url = body.value("url", std::string(""));
+    const int step_idx = body.value("step", 0);
+    const int max_items = std::clamp(body.value("max_items", 30), 5, 60);
+    std::vector<std::string> blocks;
+    if (body.contains("blocks") && body["blocks"].is_array()) {
+        for (const auto& it : body["blocks"]) {
+            if (it.is_string()) blocks.push_back(it.get<std::string>());
+        }
+    }
+    int added = 0, total = 0, streak = 0;
+    {
+        std::lock_guard<std::mutex> slk(live_sess_mtx_);
+        auto& sess = live_sessions_[sid];
+        sess.session_id = sid;
+        sess.last_used = std::chrono::steady_clock::now();
+        added = nb_ingest_blocks(sess.notebook, blocks, src_url, step_idx, max_items);
+        if (added > 0) sess.notebook_no_new_streak = 0;
+        else sess.notebook_no_new_streak += 1;
+        total = static_cast<int>(sess.notebook.size());
+        streak = sess.notebook_no_new_streak;
+    }
+    return safe_dump({
+        {"ok", true},
+        {"session_id", sid},
+        {"added", added},
+        {"count", total},
+        {"no_new_streak", streak}
+    });
+}
+
+std::string Dsv41HttpServer::handle_seawander_notebook_state(const std::string& session_id) {
+    nlohmann::json items = nlohmann::json::array();
+    int streak = 0;
+    {
+        std::lock_guard<std::mutex> slk(live_sess_mtx_);
+        auto it = live_sessions_.find(session_id);
+        if (it != live_sessions_.end()) {
+            streak = it->second.notebook_no_new_streak;
+            for (size_t i = 0; i < it->second.notebook.size(); ++i) {
+                items.push_back({
+                    {"index", i + 1},
+                    {"step", it->second.notebook[i].step_idx},
+                    {"url", it->second.notebook[i].source_url},
+                    {"text", it->second.notebook[i].text}
+                });
+            }
+        }
+    }
+    return safe_dump({
+        {"ok", true},
+        {"session_id", session_id},
+        {"count", items.size()},
+        {"no_new_streak", streak},
+        {"items", std::move(items)}
+    });
+}
+
+std::string Dsv41HttpServer::handle_seawander_notebook_synthesize(const nlohmann::json& body) {
+    const auto t_all0 = std::chrono::steady_clock::now();
+    const std::string sid = body.value("session_id", std::string("default"));
+    const std::string question = body.value("question", body.value("goal",
+        std::string("Hãy phân tích chuyên sâu toàn bộ các bài viết đã thu thập: chủ đề chính, phong cách viết, điểm mạnh, bài nổi bật và đề xuất cải thiện cụ thể.")));
+    const int max_tokens = std::clamp(body.value("max_tokens", 1600), 64, 4096);
+    const bool enable_think = body.value("thinking", true);
+    const bool include_live_vision = body.value("include_live_vision", true);
+
+    std::vector<LiveTubeSession::NotebookItem> items;
+    {
+        std::lock_guard<std::mutex> slk(live_sess_mtx_);
+        auto it = live_sessions_.find(sid);
+        if (it != live_sessions_.end()) items = it->second.notebook;
+    }
+    if (items.empty()) {
+        return safe_dump({{"ok", false}, {"error", "notebook is empty for session_id"}});
+    }
+
+    Dsv41EncodedImage live_img;
+    Dsv41SpatialVelocitySnapshot svb;
+    const bool has_live_vis = include_live_vision && vision_ && vision_->loaded() &&
+                              vision_->get_live_spatial_bank_embeds(sid, live_img, &svb);
+
+    std::ostringstream nb_oss;
+    nb_oss << "=== EPISODIC READING NOTEBOOK (" << items.size() << " deduplicated posts/blocks collected during continuous browsing) ===\n";
+    for (size_t i = 0; i < items.size(); ++i) {
+        nb_oss << "\n[ITEM #" << (i + 1) << "]";
+        if (!items[i].source_url.empty()) nb_oss << " (" << items[i].source_url << ")";
+        nb_oss << "\n" << items[i].text << "\n";
+    }
+    if (has_live_vis && svb.valid && !svb.compact_telemetry.empty()) {
+        nb_oss << "\n=== LIVE VISUAL CONTEXT ===\n" << svb.compact_telemetry << "\n";
+    }
+    nb_oss << "\n=== USER ANALYSIS REQUEST ===\n" << question;
+
+    Dsv41ChatMessage sys_m;
+    sys_m.role = "system";
+    sys_m.content =
+        "You are DeepSeek-V4.1-Flash (Full 552B System-2 Analyst) synthesizing real content collected continuously from the user's screen. "
+        "Cite exact quotes/themes from the collected items ([ITEM #1], [ITEM #2]...). Be concrete, insightful, structured, and respond in the same language as the user's request.";
+
+    Dsv41ChatMessage usr_m;
+    usr_m.role = "user";
+    if (has_live_vis) {
+        usr_m.has_content_blocks = true;
+        usr_m.content_blocks.push_back({"image", "", "__live_svb__", "low", "", {}});
+        usr_m.content_blocks.push_back({"text", nb_oss.str(), "", "", "", {}});
+    } else {
+        usr_m.content = nb_oss.str();
+    }
+
+    Dsv41ChatOptions copts;
+    copts.add_generation_prompt = true;
+    copts.thinking_mode = enable_think;
+    auto ep = tok_.encode_chat({sys_m, usr_m}, copts);
+
+    const int32_t img_tid = tok_.image_token_id();
+    const int32_t eos_tid = tok_.eos_token_id();
+    const int32_t th_end  = tok_.think_end_id();
+    std::vector<int32_t> prompt_ids;
+    std::vector<int> ov_pos;
+    std::vector<__nv_bfloat16> ov_rows;
+    if (has_live_vis) {
+        const size_t H_llm = static_cast<size_t>(vision_->config().llm_hidden_size);
+        const int ntok = live_img.plan.num_tokens();
+        prompt_ids.reserve(ep.token_ids.size() + static_cast<size_t>(ntok) + 8);
+        ov_pos.reserve(static_cast<size_t>(ntok));
+        ov_rows.reserve(static_cast<size_t>(ntok) * H_llm);
+        bool placed = false;
+        for (int32_t tid : ep.token_ids) {
+            if (tid == img_tid && !placed) {
+                placed = true;
+                const int st_p = static_cast<int>(prompt_ids.size());
+                for (int k = 0; k < ntok; ++k) { prompt_ids.push_back(img_tid); ov_pos.push_back(st_p + k); }
+                ov_rows.insert(ov_rows.end(), live_img.embeds.begin(), live_img.embeds.end());
+            } else {
+                prompt_ids.push_back(tid);
+            }
+        }
+    } else {
+        prompt_ids = std::move(ep.token_ids);
+    }
+    if (!enable_think && th_end >= 0 && (prompt_ids.empty() || prompt_ids.back() != th_end)) {
+        prompt_ids.push_back(th_end);
+    }
+
+    double prefill_ms = 0.0, decode_ms = 0.0;
+    int cached_toks = 0, out_toks = 0;
+    std::string reasoning_txt, answer_txt;
+
+    {
+        acquire_exclusive();
+        struct ExclGuard { Dsv41HttpServer* s; ~ExclGuard() { s->release_exclusive(); } } eg{this};
+        std::lock_guard<std::mutex> glk(gen_mtx_);
+        busy_.store(true, std::memory_order_relaxed);
+        struct BusyGuard { std::atomic<bool>& b; ~BusyGuard() { b.store(false, std::memory_order_relaxed); } } bg{busy_};
+
+        // ALWAYS Full Lossless 552B System-2 (vram_only=0, tail_skip=0.0) for deep synthesis!
+        struct FullGuard {
+            Dsv41Engine& eng;
+            float orig_ts; int orig_mk; int orig_vo;
+            FullGuard(Dsv41Engine& e)
+                : eng(e), orig_ts(e.moe_tail_skip_frac()), orig_mk(e.moe_tail_min_keep()), orig_vo(e.moe_vram_only()) {
+                if (orig_vo != 0) eng.set_moe_vram_only(0);
+                if (orig_ts != 0.0f) eng.set_moe_tail_skip(0.0f, 8);
+            }
+            ~FullGuard() {
+                if (orig_vo != 0) eng.set_moe_vram_only(orig_vo);
+                if (orig_ts != 0.0f) eng.set_moe_tail_skip(orig_ts, orig_mk);
+            }
+        } fg(engine_);
+
+        const auto t_pf0 = std::chrono::steady_clock::now();
+        std::vector<float> logits;
+        bool used_photon = false;
+        {
+            struct OvClr { Dsv41Engine& e; ~OvClr() { e.clear_embed_overrides(); } } oc{engine_};
+            engine_.set_slot_unbound_alpha(0, 0.0f);
+            engine_.set_slot_has_vision(0, !ov_pos.empty());
+            if (!ov_pos.empty()) engine_.set_embed_overrides(ov_pos, ov_rows);
+            engine_.prefill_for_batch_slot(0, prompt_ids, ep.system_prefix_tokens, logits, cached_toks, used_photon, false);
+        }
+        prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+
+        const auto t_d0 = std::chrono::steady_clock::now();
+        const int vocab = tok_.vocab_size();
+        uint64_t rng = 0x5EA2026ULL ^ static_cast<uint64_t>(items.size());
+        int32_t cur = Dsv41Engine::sample_logits(logits.data(), vocab, 0.2f, 0.92f, 0, rng, 0.0f);
+        bool in_think = enable_think;
+        std::vector<int32_t> r_ids, a_ids;
+        const int slot0 = 0;
+        if (cur != eos_tid) {
+            ++out_toks;
+            if (in_think && cur == th_end) in_think = false;
+            else if (in_think) r_ids.push_back(cur);
+            else a_ids.push_back(cur);
+        }
+        while (cur != eos_tid && out_toks < max_tokens) {
+            if (engine_.dspark_enabled()) {
+                Dsv41Engine::RaggedSpecSlotIn sin{};
+                sin.slot = 0; sin.cur_tok = cur; sin.temperature = 0.2f; sin.top_p = 0.92f; sin.rng = &rng;
+                const int rem = max_tokens - out_toks;
+                if (rem > 1) {
+                    std::vector<int32_t> ds_t[1];
+                    std::vector<float> ds_c[1];
+                    engine_.dspark_draft_batch_tp4(&slot0, &cur, 1, ds_t, ds_c);
+                    if (!ds_t[0].empty()) {
+                        const int take = std::min<int>({7, rem - 1, static_cast<int>(ds_t[0].size())});
+                        sin.drafts.assign(ds_t[0].begin(), ds_t[0].begin() + take);
+                        sin.confs.assign(ds_c[0].begin(), ds_c[0].begin() + take);
+                    }
+                }
+                Dsv41Engine::RaggedSpecSlotOut sout{};
+                engine_.decode_ragged_spec_tp4(&sin, 1, &sout);
+                bool stop = false;
+                for (int32_t nt : sout.emitted) {
+                    cur = nt;
+                    ++out_toks;
+                    if (nt == eos_tid) { stop = true; break; }
+                    if (in_think && nt == th_end) { in_think = false; continue; }
+                    if (in_think) r_ids.push_back(nt);
+                    else a_ids.push_back(nt);
+                    if (out_toks >= max_tokens) { stop = true; break; }
+                }
+                if (stop) break;
+            } else {
+                int32_t nxt = eos_tid;
+                engine_.decode_batch_tp4(&slot0, &cur, 1, true, &nxt, nullptr);
+                cur = nxt;
+                if (cur == eos_tid) break;
+                ++out_toks;
+                if (in_think && cur == th_end) { in_think = false; continue; }
+                if (in_think) r_ids.push_back(cur);
+                else a_ids.push_back(cur);
+            }
+        }
+        decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
+        for (int32_t id : r_ids) reasoning_txt += tok_.decode_token(id);
+        for (int32_t id : a_ids) answer_txt += tok_.decode_token(id);
+    }
+
+    const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
+    return safe_dump({
+        {"ok", true},
+        {"session_id", sid},
+        {"items_analyzed", items.size()},
+        {"has_live_vision", has_live_vis},
+        {"prompt_tokens", static_cast<int>(prompt_ids.size())},
+        {"cached_tokens", cached_toks},
+        {"output_tokens", out_toks},
+        {"reasoning", reasoning_txt},
+        {"analysis", answer_txt},
+        {"timings", {
+            {"vit_ms", 0.0},
+            {"prefill_ms", std::round(prefill_ms * 100.0) / 100.0},
+            {"decode_ms", std::round(decode_ms * 100.0) / 100.0},
+            {"total_ms", std::round(tot_ms * 100.0) / 100.0}
+        }}
+    });
+}
+
+
 
 std::string Dsv41HttpServer::handle_seawander_stream_frame(
     const std::string& conn_id,
@@ -2502,6 +2830,7 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
     const int reflex_ghost_cold  = std::clamp(hdr.value("reflex_ghost_cold", 0), 0, 1);
     const int reflex_vram_only   = std::clamp(hdr.value("reflex_vram_only", 0), 0, 2);
     const bool enable_svb        = hdr.value("enable_svb", false);
+    const bool use_live_svb      = hdr.value("use_live_svb", false);
 
     if (cancel_flag.load(std::memory_order_acquire)) {
         return safe_dump({{"status", "cancelled"}, {"seq", frame_seq}});
@@ -2521,7 +2850,25 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             used_pre_encode = true;
         }
     }
-    if (!used_pre_encode) {
+    bool used_live_svb = false;
+    if (!used_pre_encode && (use_live_svb || !img_bytes || img_len == 0)) {
+        Dsv41EncodedImage live_img;
+        Dsv41SpatialVelocitySnapshot live_svb;
+        if (vision_->get_live_spatial_bank_embeds(session_id, live_img, &live_svb)) {
+            dfr.plan = live_img.plan;
+            dfr.is_keyframe = true;
+            dfr.total_vit_patches = live_img.plan.n_vit_h * live_img.plan.n_vit_w;
+            dfr.active_vit_patches = dfr.total_vit_patches;
+            dfr.dirty_llm_tokens = live_img.plan.n_llm_h * live_img.plan.n_llm_w;
+            dfr.changed_ratio = 1.0f;
+            dfr.decode_ms = 0.0;
+            dfr.vit_ms = 0.0;
+            dfr.full_embeds = std::move(live_img.embeds);
+            dfr.svb = std::move(live_svb);
+            used_live_svb = true;
+        }
+    }
+    if (!used_pre_encode && !used_live_svb) {
         if (!img_bytes || img_len == 0) {
             return safe_dump({{"status", "error"}, {"error", "empty_frame_image"}, {"seq", frame_seq}});
         }
@@ -2601,6 +2948,13 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             sess.stuck_streak = 0;
         }
         cur_stuck_streak = sess.stuck_streak;
+        if (hdr.contains("read_blocks") && hdr["read_blocks"].is_array()) {
+            std::vector<std::string> rbs;
+            for (const auto& rb : hdr["read_blocks"]) if (rb.is_string()) rbs.push_back(rb.get<std::string>());
+            const int n_add = nb_ingest_blocks(sess.notebook, rbs, hdr.value("page_url", std::string("")), frame_seq, 30);
+            if (n_add > 0) sess.notebook_no_new_streak = 0;
+            else sess.notebook_no_new_streak += 1;
+        }
 
         if (need_rebuild) {
             folded = !sess.token_ids.empty();
@@ -2615,10 +2969,18 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             Dsv41DeltaFrameResult kf_holder;
             const Dsv41DeltaFrameResult* kf_use = &dfr;
             if (!dfr.is_keyframe || dfr.full_embeds.empty()) {
-                kf_holder = vision_->encode_stream_frame(
-                    session_id, img_bytes, img_len, raw_w, raw_h,
-                    engine_.options().gpus, detail, /*force_keyframe=*/true, halo_r, diff_th, true, 3);
-                kf_use = &kf_holder;
+                Dsv41EncodedImage fast_live;
+                if (vision_->get_live_spatial_bank_embeds(session_id, fast_live, nullptr)) {
+                    kf_holder.plan = fast_live.plan;
+                    kf_holder.is_keyframe = true;
+                    kf_holder.full_embeds = std::move(fast_live.embeds);
+                    kf_use = &kf_holder;
+                } else {
+                    kf_holder = vision_->encode_stream_frame(
+                        session_id, img_bytes, img_len, raw_w, raw_h,
+                        engine_.options().gpus, detail, /*force_keyframe=*/true, halo_r, diff_th, true, 3);
+                    kf_use = &kf_holder;
+                }
             }
 
             std::string user_txt = "GOAL: " + goal + "\n";
@@ -2633,6 +2995,9 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             }
             user_txt += "[KEYFRAME " + std::to_string(kf_use->plan.orig_w) + "x" + std::to_string(kf_use->plan.orig_h) +
                         " " + motion_str + "]\n";
+            if (enable_svb && dfr.svb.valid && !dfr.svb.compact_telemetry.empty()) {
+                user_txt += dfr.svb.compact_telemetry + "\n";
+            }
 
             Dsv41ChatMessage sys_m;
             sys_m.role = "system";
@@ -3299,6 +3664,8 @@ void Dsv41HttpServer::run() {
             feats.push_back("seawander_rtc_pre_encode");
             feats.push_back("seawander_direct_control");
             feats.push_back("seawander_svb_24fps");
+            feats.push_back("seawander_wp_aapt");
+            feats.push_back("seawander_episodic_notebook");
             feats.push_back("delta_vit_kv");
         }
         feats.push_back("jev_decide");
@@ -4688,6 +5055,28 @@ void Dsv41HttpServer::run() {
     svr_->Get("/v1/seawander/video/state", [&](const httplib::Request& req, httplib::Response& res) {
         const std::string sid = req.has_param("session_id") ? req.get_param_value("session_id") : "";
         res.set_content(handle_seawander_video_state(sid), "application/json");
+    });
+
+    // v1.2 Episodic Reading Notebook (O(1) deduplicated browsing memory + Full 552B System-2 Deep Synthesis)
+    svr_->Post("/v1/seawander/notebook/ingest", [&](const httplib::Request& req, httplib::Response& res) {
+        try {
+            res.set_content(handle_seawander_notebook_ingest(json::parse(req.body)), "application/json");
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(safe_dump({{"error", e.what()}}), "application/json");
+        }
+    });
+    svr_->Get("/v1/seawander/notebook/state", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string sid = req.has_param("session_id") ? req.get_param_value("session_id") : "default";
+        res.set_content(handle_seawander_notebook_state(sid), "application/json");
+    });
+    svr_->Post("/v1/seawander/notebook/synthesize", [&](const httplib::Request& req, httplib::Response& res) {
+        try {
+            res.set_content(handle_seawander_notebook_synthesize(json::parse(req.body)), "application/json");
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(safe_dump({{"error", e.what()}}), "application/json");
+        }
     });
 
     // SH-5 Built-in Direct Server Control Plane (ZERO dsh/middleware blocking!)

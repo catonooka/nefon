@@ -156,6 +156,15 @@ private:
         int stuck_streak = 0;
         bool last_had_action = false;
         std::vector<std::string> recent_actions;
+        // v1.2 O(1) Episodic Reading Notebook (deduplicated posts/articles harvested during continuous browsing)
+        struct NotebookItem {
+            uint64_t hash = 0;
+            std::string text;
+            std::string source_url;
+            int step_idx = 0;
+        };
+        std::vector<NotebookItem> notebook; // capped at 30 unique items
+        int notebook_no_new_streak = 0;
         std::chrono::steady_clock::time_point last_used;
     };
     std::mutex live_sess_mtx_;
@@ -213,6 +222,9 @@ private:
     );
     std::string handle_seawander_video_query(const nlohmann::json& body);
     std::string handle_seawander_video_state(const std::string& session_id);
+    std::string handle_seawander_notebook_ingest(const nlohmann::json& body);
+    std::string handle_seawander_notebook_state(const std::string& session_id);
+    std::string handle_seawander_notebook_synthesize(const nlohmann::json& body);
     std::string handle_seawander_stream_frame(
         const std::string& conn_id,
         const nlohmann::json& hdr,
