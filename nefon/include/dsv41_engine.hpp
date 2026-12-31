@@ -261,7 +261,8 @@ public:
     );
     size_t prefix_match_len(const std::vector<int32_t>& prompt_tokens) const;
     void prefill_for_batch_slot(int slot, const std::vector<int32_t>& prompt_tokens, int harness_prefix_tokens,
-                                std::vector<float>& out_logits, int& out_cached, bool& out_photon);
+                                std::vector<float>& out_logits, int& out_cached, bool& out_photon,
+                                bool save_snapshot = true);
     void save_slot_prefix_cache(int slot);
     void decode_batch_tp4(const int* slots, const int32_t* tokens, int B, bool all_greedy,
                           int32_t* out_argmax, std::vector<float>* out_logits);

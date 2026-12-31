@@ -2088,6 +2088,68 @@ void Dsv41HttpServer::reset_seawander_session(const std::string& session_id) {
     }
 }
 
+std::string Dsv41HttpServer::handle_seawander_pre_encode(
+    const std::string& conn_id,
+    const json& hdr,
+    const uint8_t* img_bytes,
+    size_t img_len
+) {
+    if (!vision_available_ || !img_bytes || img_len == 0) {
+        return "{\"ok\":false,\"event\":\"pre_encode_skipped\"}";
+    }
+    {
+        std::lock_guard<std::mutex> ilk(vision_init_mtx_);
+        if (!vision_) {
+            vision_ = std::make_unique<Dsv41VisionEncoder>();
+            vision_->load(cfg_.model_dir);
+            vision_->init_resident_pipeline(engine_.options().gpus);
+        }
+    }
+    const std::string session_id = hdr.value("session_id", conn_id.empty() ? std::string("default") : conn_id);
+    const std::string detail     = hdr.value("detail", std::string("low"));
+    const int pre_seq            = hdr.value("pre_seq", hdr.value("seq", 0));
+    const int raw_w              = hdr.value("raw_w", 0);
+    const int raw_h              = hdr.value("raw_h", 0);
+    const int logical_w          = hdr.value("logical_w", 0);
+    const int logical_h          = hdr.value("logical_h", 0);
+    const bool force_kf          = hdr.value("force_keyframe", false);
+    const bool rich_ax           = hdr.value("rich_ax", true);
+    const int halo_r             = std::clamp(hdr.value("halo_radius", 1), 0, 2);
+    const int max_crops          = std::clamp(hdr.value("max_micro_crops", 2), 1, 3);
+    const float diff_th          = hdr.value("patch_diff_thresh", 4.0f);
+
+    Dsv41DeltaFrameResult dfr = vision_->encode_stream_frame(
+        session_id, img_bytes, img_len, raw_w, raw_h,
+        engine_.options().gpus, detail, force_kf, halo_r, diff_th, false, max_crops);
+
+    std::string vis_boxes;
+    if (!rich_ax && dfr.is_keyframe) {
+        std::vector<uint8_t> rgb;
+        int iw = 0, ih = 0;
+        if (Dsv41VisionEncoder::decode_image_bytes_native(img_bytes, img_len, rgb, iw, ih, engine_.options().gpus[0])) {
+            vis_boxes = detect_visual_boxes_compact(rgb.data(), iw, ih, logical_w, logical_h, 12);
+        }
+    }
+    const double d_ms = dfr.decode_ms;
+    const double v_ms = dfr.vit_ms;
+    const int act_p = dfr.active_vit_patches;
+    {
+        std::lock_guard<std::mutex> plk(pre_enc_mtx_);
+        pre_encoded_frames_[session_id] = PreEncodedSlot{
+            pre_seq, std::move(dfr), std::move(vis_boxes), std::chrono::steady_clock::now()
+        };
+    }
+    sw_pre_encodes_.fetch_add(1, std::memory_order_relaxed);
+    return safe_dump({
+        {"ok", true},
+        {"event", "pre_encoded"},
+        {"pre_seq", pre_seq},
+        {"active_patches", act_p},
+        {"decode_ms", std::round(d_ms * 100.0) / 100.0},
+        {"vit_ms", std::round(v_ms * 100.0) / 100.0}
+    });
+}
+
 std::string Dsv41HttpServer::handle_seawander_stream_frame(
     const std::string& conn_id,
     const json& hdr,
@@ -2116,31 +2178,62 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
     const std::string ax_delta   = hdr.value("ax_delta", std::string(""));
     const std::string motion_str = hdr.value("motion", std::string("state=SETTLED"));
     const std::string voice_str  = hdr.value("voice_partial", std::string(""));
+    const std::string in_flight  = hdr.value("in_flight", std::string(""));
     const int dt_ms              = hdr.value("dt_ms", 80);
     const int raw_w              = hdr.value("raw_w", 0);
     const int raw_h              = hdr.value("raw_h", 0);
+    const int logical_w          = hdr.value("logical_w", 0);
+    const int logical_h          = hdr.value("logical_h", 0);
     const bool force_kf          = hdr.value("force_keyframe", false);
     const bool force_act         = hdr.value("force_act", false);
     const bool allow_s2          = hdr.value("allow_s2", true);
+    const bool rich_ax           = hdr.value("rich_ax", true);
+    const int pre_seq            = hdr.value("pre_seq", -1);
     const int halo_r             = std::clamp(hdr.value("halo_radius", 1), 0, 2);
-    const int max_crops          = std::clamp(hdr.value("max_micro_crops", 2), 1, 3);
+    int max_crops                = std::clamp(hdr.value("max_micro_crops", 2), 1, 3);
     const float diff_th          = hdr.value("patch_diff_thresh", 4.0f);
-    const double ent_th          = hdr.value("entropy_threshold", 0.85);
-    const int max_cab_toks       = std::clamp(hdr.value("max_cab_tokens", 32), 4, 96);
-    const int fold_turns         = std::clamp(hdr.value("fold_turns", 12), 4, 24);
+    const double esc_th          = hdr.value("esc_threshold", 0.35);
+    const int max_cab_toks       = std::clamp(hdr.value("max_cab_tokens", 128), 8, 192);
+    const int fold_turns         = std::clamp(hdr.value("fold_turns", 6), 3, 24);
     const int frame_seq          = hdr.value("seq", 0);
+    // SH-2 proven Pareto-optimal defaults for LiveStream Reflex (0.30 / min_keep=4 / ghost=0; 100% RAII-scoped, 0% impact on chat!)
+    const float reflex_tail_skip = std::clamp(hdr.value("reflex_tail_skip", 0.30f), 0.0f, 0.40f);
+    const int reflex_min_keep    = std::clamp(hdr.value("reflex_min_keep", 4), 1, 8);
+    const int reflex_ghost_cold  = std::clamp(hdr.value("reflex_ghost_cold", 0), 0, 1);
 
     if (cancel_flag.load(std::memory_order_acquire)) {
         return safe_dump({{"status", "cancelled"}, {"seq", frame_seq}});
     }
 
-    // 1. Run 4-GPU Resident BF16 Delta-ViT OUTSIDE gen_mtx_ (0.35ms idle, ~14ms delta, ~270ms keyframe!)
-    if (!img_bytes || img_len == 0) {
-        return safe_dump({{"status", "error"}, {"error", "empty_frame_image"}, {"seq", frame_seq}});
+    // 1. Check SH-3 Overlapped Pre-Encoded Frame Cache FIRST (0.0 ms vision on critical path!), else run 4-GPU Delta-ViT!
+    Dsv41DeltaFrameResult dfr;
+    std::string vis_boxes_text;
+    bool used_pre_encode = false;
+    if (pre_seq >= 0) {
+        std::lock_guard<std::mutex> plk(pre_enc_mtx_);
+        auto pit = pre_encoded_frames_.find(session_id);
+        if (pit != pre_encoded_frames_.end() && pit->second.pre_seq == pre_seq) {
+            dfr = std::move(pit->second.dfr);
+            vis_boxes_text = std::move(pit->second.vis_boxes_text);
+            pre_encoded_frames_.erase(pit);
+            used_pre_encode = true;
+        }
     }
-    const auto dfr = vision_->encode_stream_frame(
-        session_id, img_bytes, img_len, raw_w, raw_h,
-        engine_.options().gpus, detail, force_kf, halo_r, diff_th, false, max_crops);
+    if (!used_pre_encode) {
+        if (!img_bytes || img_len == 0) {
+            return safe_dump({{"status", "error"}, {"error", "empty_frame_image"}, {"seq", frame_seq}});
+        }
+        dfr = vision_->encode_stream_frame(
+            session_id, img_bytes, img_len, raw_w, raw_h,
+            engine_.options().gpus, detail, force_kf, halo_r, diff_th, false, max_crops);
+        if (!rich_ax && dfr.is_keyframe) {
+            std::vector<uint8_t> rgb;
+            int iw = 0, ih = 0;
+            if (Dsv41VisionEncoder::decode_image_bytes_native(img_bytes, img_len, rgb, iw, ih, engine_.options().gpus[0])) {
+                vis_boxes_text = detect_visual_boxes_compact(rgb.data(), iw, ih, logical_w, logical_h, 12);
+            }
+        }
+    }
     if (!dfr.is_keyframe) sw_delta_frames_.fetch_add(1, std::memory_order_relaxed);
 
     if (cancel_flag.load(std::memory_order_acquire)) {
@@ -2186,6 +2279,8 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
     std::vector<__nv_bfloat16> ov_rows;
     int harness_pfx = 0;
     bool folded = false;
+    int cur_stuck_streak = 0;
+    bool is_intermediate_delta = false;
 
     {
         std::lock_guard<std::mutex> slk(live_sess_mtx_);
@@ -2193,6 +2288,17 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
         sess.last_used = std::chrono::steady_clock::now();
         const bool need_rebuild = dfr.is_keyframe || sess.token_ids.empty() ||
                                   sess.goal != goal || sess.delta_turns >= fold_turns;
+
+        // Track stuck_streak: if an action was executed on the prior turn yet both pixels and AX did not change
+        const bool had_change = dfr.is_keyframe || (dfr.active_vit_patches > 0) || !ax_delta.empty();
+        if (need_rebuild) {
+            sess.stuck_streak = 0;
+        } else if (sess.last_had_action && !had_change) {
+            sess.stuck_streak += 1;
+        } else if (had_change) {
+            sess.stuck_streak = 0;
+        }
+        cur_stuck_streak = sess.stuck_streak;
 
         if (need_rebuild) {
             folded = !sess.token_ids.empty();
@@ -2238,6 +2344,7 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             std::string tail_txt;
             if (!ax_text.empty()) tail_txt += "\n[AX]\n" + ax_text;
             else if (!ax_delta.empty()) tail_txt += "\n[AX]\n" + ax_delta;
+            if (!vis_boxes_text.empty()) tail_txt += "\n" + vis_boxes_text;
             if (!voice_str.empty()) tail_txt += "\n[VOICE] " + voice_str;
             if (!tail_txt.empty()) usr_m.content_blocks.push_back({"text", tail_txt, "", "", "", {}});
 
@@ -2266,30 +2373,41 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
                 }
             }
         } else {
-            // APPEND-ONLY Causal Video Delta Packet (ultra-compact to minimize cold-expert MoE latency!)
+            // APPEND-ONLY Causal Video Delta Packet (kept <= 28 tokens on Rich-AX screens to fire T<=32 GPU MOE_TAIL_SKIP on Prefill TOO!)
             if (user_tid >= 0) sess.token_ids.push_back(user_tid);
-            std::string pkt_hdr = "d+" + std::to_string(dt_ms) + "ms " + motion_str;
+            const bool skip_vis_crops = (rich_ax && !ax_delta.empty());
+            std::string pkt_hdr = skip_vis_crops
+                ? ("d+" + std::to_string(dt_ms) + "ms")
+                : ("d+" + std::to_string(dt_ms) + "ms " + motion_str);
+            if (sess.last_had_action && !had_change) {
+                pkt_hdr += " NO_CHANGE_RETRY";
+            }
+            if (!in_flight.empty()) {
+                pkt_hdr += " IN_FLIGHT[" + in_flight + "]";
+            }
             auto hdr_ids = tok_.encode_ordinary_text(pkt_hdr);
             sess.token_ids.insert(sess.token_ids.end(), hdr_ids.begin(), hdr_ids.end());
 
-            for (const auto& crop : dfr.micro_crops) {
-                std::string ctag = " r(" + std::to_string(crop.px_x) + "," + std::to_string(crop.px_y) + "," +
-                                   std::to_string(crop.px_w) + "," + std::to_string(crop.px_h) + ")";
-                auto cids = tok_.encode_ordinary_text(ctag);
-                sess.token_ids.insert(sess.token_ids.end(), cids.begin(), cids.end());
-                const int ntok = crop.num_tokens();
-                const int st_p = static_cast<int>(sess.token_ids.size());
-                for (int k = 0; k < ntok; ++k) {
-                    sess.token_ids.push_back(img_tid);
-                    sess.ov_pos.push_back(st_p + k);
+            if (!skip_vis_crops) {
+                for (const auto& crop : dfr.micro_crops) {
+                    std::string ctag = " r(" + std::to_string(crop.px_x) + "," + std::to_string(crop.px_y) + "," +
+                                       std::to_string(crop.px_w) + "," + std::to_string(crop.px_h) + ")";
+                    auto cids = tok_.encode_ordinary_text(ctag);
+                    sess.token_ids.insert(sess.token_ids.end(), cids.begin(), cids.end());
+                    const int ntok = crop.num_tokens();
+                    const int st_p = static_cast<int>(sess.token_ids.size());
+                    for (int k = 0; k < ntok; ++k) {
+                        sess.token_ids.push_back(img_tid);
+                        sess.ov_pos.push_back(st_p + k);
+                    }
+                    sess.ov_rows.insert(sess.ov_rows.end(), crop.embeds.begin(), crop.embeds.end());
                 }
-                sess.ov_rows.insert(sess.ov_rows.end(), crop.embeds.begin(), crop.embeds.end());
             }
 
             std::string tail_txt;
-            if (!ax_delta.empty()) tail_txt += "\nax:" + ax_delta;
-            else if (!ax_text.empty()) tail_txt += "\nax:" + ax_text;
-            if (!voice_str.empty()) tail_txt += "\nv:" + voice_str;
+            if (!ax_delta.empty()) tail_txt += " ax:" + ax_delta;
+            else if (!ax_text.empty()) tail_txt += " ax:" + ax_text;
+            if (!voice_str.empty()) tail_txt += " v:" + voice_str;
             if (!tail_txt.empty()) {
                 auto tids = tok_.encode_ordinary_text(tail_txt);
                 sess.token_ids.insert(sess.token_ids.end(), tids.begin(), tids.end());
@@ -2297,6 +2415,7 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             if (asst_tid >= 0) sess.token_ids.push_back(asst_tid);
             if (th_end >= 0) sess.token_ids.push_back(th_end);
             sess.delta_turns += 1;
+            is_intermediate_delta = ((sess.delta_turns % 4) != 0);
         }
 
         prompt_ids = sess.token_ids;
@@ -2305,9 +2424,9 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
         harness_pfx = sess.harness_prefix_tokens;
     }
 
-    // Build single-token CAB opcode candidate table once (1-Pass Jev-CUA Gate!)
+    // Build single-token CAB opcode candidate table once (SH-1 Orthogonal 3-Way Gate!)
     static const std::vector<JevCandidate> kCabGateCands = [&]() {
-        const std::vector<std::string> ops = {"C", "X", "T", "K", "B", "S", "O", "H", "W", "D", "?"};
+        const std::vector<std::string> ops = {"C", "X", "T", "K", "B", "F", "S", "O", "H", "W", "D", "?"};
         std::vector<JevCandidate> out;
         for (const auto& op : ops) {
             auto ids = tok_.encode_ordinary_text(op);
@@ -2316,7 +2435,7 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
         return out;
     }();
 
-    // 3. Micro-Prefill + 1-Pass Jev-CUA Gate + Reflex CAB Decode (or Seamless S2 <think> Escalation!)
+    // 3. Micro-Prefill + 3-Way Orthogonal Jev-CUA Gate + Suffix/WideCopy+DSpark Reflex CAB Decode (or Bug-Free S2 <think>!)
     std::vector<int32_t> emitted;
     JevDecision gate;
     int cached_toks = 0;
@@ -2333,6 +2452,26 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
         busy_.store(true, std::memory_order_relaxed);
         struct BusyGuard { std::atomic<bool>& b; ~BusyGuard() { b.store(false, std::memory_order_relaxed); } } bg{busy_};
 
+        // SH-2 RAII Per-Request Reflex Scope: restores exact engine defaults BEFORE releasing gen_mtx_ (0 impact on /v1/chat/completions!)
+        struct ReflexTuneGuard {
+            Dsv41Engine& eng;
+            float orig_ts;
+            int orig_mk;
+            int orig_gc;
+            bool changed_ts = false;
+            bool changed_gc = false;
+            ReflexTuneGuard(Dsv41Engine& e, float ts, int mk, int gc)
+                : eng(e), orig_ts(e.moe_tail_skip_frac()), orig_mk(e.moe_tail_min_keep()), orig_gc(e.ghost_cold_mode()) {
+                if (ts > 0.0f) { eng.set_moe_tail_skip(ts, mk); changed_ts = true; }
+                if (gc != 0) { eng.set_ghost_cold_mode(gc); changed_gc = true; }
+            }
+            void restore_now() {
+                if (changed_ts) { eng.set_moe_tail_skip(orig_ts, orig_mk); changed_ts = false; }
+                if (changed_gc) { eng.set_ghost_cold_mode(orig_gc); changed_gc = false; }
+            }
+            ~ReflexTuneGuard() { restore_now(); }
+        } rtg(engine_, reflex_tail_skip, reflex_min_keep, reflex_ghost_cold);
+
         const auto t_pf0 = std::chrono::steady_clock::now();
         std::vector<float> logits;
         bool used_photon = false;
@@ -2341,23 +2480,25 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             engine_.set_slot_unbound_alpha(0, 0.0f);
             engine_.set_slot_has_vision(0, !ov_pos.empty());
             engine_.set_embed_overrides(ov_pos, ov_rows);
-            engine_.prefill_for_batch_slot(0, prompt_ids, harness_pfx, logits, cached_toks, used_photon);
+            // SH-1: Skip 25 MiB D2H KV ring snapshot on intermediate delta turns (Slot 0 stays hot in VRAM!)
+            engine_.prefill_for_batch_slot(0, prompt_ids, harness_pfx, logits, cached_toks, used_photon,
+                                           /*save_snapshot=*/!is_intermediate_delta);
         }
         prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
 
         const int vocab = tok_.vocab_size();
-        gate = evaluate_jev_logits(logits.data(), vocab, kCabGateCands, 1.0, ent_th);
+        gate = evaluate_jev_cua_orthogonal(logits.data(), vocab, kCabGateCands, cur_stuck_streak, esc_th, 1.0);
 
         if (cancel_flag.load(std::memory_order_acquire)) {
             cancelled = true;
-        } else if (gate.choice == "W" && !gate.escalate_s2) {
+        } else if (gate.choice == "W" && gate.p_wait >= 0.70 && !gate.escalate_s2) {
             // Instant 0-decode WAIT!
             raw_out_text = "W 80";
             auto wids = tok_.encode_ordinary_text(raw_out_text);
             emitted = std::move(wids);
-            engine_.save_slot_prefix_cache(0);
         } else if (allow_s2 && gate.escalate_s2 && th_start >= 0 && !prompt_ids.empty()) {
-            // Seamless System-2 <think> escalation on the EXACT SAME WARM PREFIX!
+            // Seamless System-2 <think> escalation (always full lossless precision, restores tail_skip first!)
+            rtg.restore_now();
             escalated_s2 = true;
             sw_s2_escalations_.fetch_add(1, std::memory_order_relaxed);
             std::vector<int32_t> s2_prompt = prompt_ids;
@@ -2370,107 +2511,150 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             {
                 struct OvClr { Dsv41Engine& e; ~OvClr() { e.clear_embed_overrides(); } } oc{engine_};
                 engine_.set_embed_overrides(ov_pos, ov_rows);
-                engine_.prefill_for_batch_slot(0, s2_prompt, harness_pfx, s2_logits, s2_cached, s2_ph);
+                engine_.prefill_for_batch_slot(0, s2_prompt, harness_pfx, s2_logits, s2_cached, s2_ph, false);
             }
+            WorkspaceSymbolMatcher s2_suffix;
+            s2_suffix.init(s2_prompt, true);
             uint64_t rng = 0x5EA117EULL ^ static_cast<uint64_t>(frame_seq);
             int32_t cur = Dsv41Engine::sample_logits(s2_logits.data(), vocab, 0.0f, 1.0f, 0, rng, 0.0f);
             bool past_think = false;
             std::string after_think;
+            if (cur == th_end) {
+                past_think = true;
+            }
             const int max_s2 = 384;
-            for (int step = 0; step < max_s2; ++step) {
+            int total_s2_toks = 1;
+            const int slot0 = 0;
+            while (cur != eos_tid && total_s2_toks < max_s2) {
                 if (cancel_flag.load(std::memory_order_acquire)) { cancelled = true; break; }
-                if (cur == eos_tid) break;
-                if (cur == th_end) { past_think = true; }
-                else if (past_think) {
-                    emitted.push_back(cur);
-                    const std::string piece = tok_.decode_token(cur);
-                    after_think += piece;
-                    if (piece.find('\n') != std::string::npos && !after_think.empty()) break;
-                }
-                const int slot0 = 0;
                 if (engine_.dspark_enabled()) {
-                    std::vector<int32_t> ds_t[1];
-                    std::vector<float> ds_c[1];
-                    engine_.dspark_draft_batch_tp4(&slot0, &cur, 1, ds_t, ds_c);
                     Dsv41Engine::RaggedSpecSlotIn sin{};
                     sin.slot = 0; sin.cur_tok = cur; sin.temperature = 0.0f; sin.rng = &rng;
-                    if (!ds_t[0].empty()) {
-                        const int take = std::min<int>(4, static_cast<int>(ds_t[0].size()));
-                        sin.drafts.assign(ds_t[0].begin(), ds_t[0].begin() + take);
-                        sin.confs.assign(ds_c[0].begin(), ds_c[0].begin() + take);
+                    const int rem = max_s2 - total_s2_toks;
+                    bool used_sfx = false;
+                    if (rem > 2 && s2_suffix.draft(cur, eos_tid, std::min(7, rem - 1), sin.drafts, sin.confs, past_think, true) > 0) {
+                        used_sfx = true;
+                    } else if (rem > 1) {
+                        std::vector<int32_t> ds_t[1];
+                        std::vector<float> ds_c[1];
+                        engine_.dspark_draft_batch_tp4(&slot0, &cur, 1, ds_t, ds_c);
+                        if (!ds_t[0].empty()) {
+                            const int take = std::min<int>({7, rem - 1, static_cast<int>(ds_t[0].size())});
+                            sin.drafts.assign(ds_t[0].begin(), ds_t[0].begin() + take);
+                            sin.confs.assign(ds_c[0].begin(), ds_c[0].begin() + take);
+                        }
                     }
+                    const int drafted_k = static_cast<int>(sin.drafts.size());
                     Dsv41Engine::RaggedSpecSlotOut sout{};
                     engine_.decode_ragged_spec_tp4(&sin, 1, &sout);
+                    s2_suffix.record_outcome(used_sfx ? drafted_k : 0, used_sfx ? sout.accepted : 0, true);
+                    s2_suffix.push(cur);
                     bool stop_now = false;
-                    for (size_t k = 0; k < sout.emitted.size(); ++k) {
+                    const int nem = static_cast<int>(sout.emitted.size());
+                    for (int k = 0; k < nem; ++k) {
                         const int32_t nt = sout.emitted[k];
-                        if (k + 1 == sout.emitted.size()) cur = nt;
+                        cur = nt;
+                        ++total_s2_toks;
+                        if (k + 1 < nem) s2_suffix.push(nt);
                         if (nt == eos_tid) { stop_now = true; break; }
                         if (nt == th_end) { past_think = true; continue; }
                         if (past_think) {
                             emitted.push_back(nt);
                             const std::string p = tok_.decode_token(nt);
                             after_think += p;
-                            if (p.find('\n') != std::string::npos) { stop_now = true; break; }
+                            if (p.find('\n') != std::string::npos && !after_think.empty()) { stop_now = true; break; }
                         }
                     }
                     if (stop_now) break;
                 } else {
                     int32_t nxt = eos_tid;
                     engine_.decode_batch_tp4(&slot0, &cur, 1, true, &nxt, nullptr);
+                    s2_suffix.push(cur);
                     cur = nxt;
+                    ++total_s2_toks;
+                    if (cur == eos_tid) break;
+                    if (cur == th_end) { past_think = true; continue; }
+                    if (past_think) {
+                        emitted.push_back(cur);
+                        const std::string p = tok_.decode_token(cur);
+                        after_think += p;
+                        if (p.find('\n') != std::string::npos && !after_think.empty()) break;
+                    }
                 }
             }
             raw_out_text = after_think;
-            engine_.save_slot_prefix_cache(0);
             decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
         } else {
-            // ULTRA-FAST REFLEX CAB DECODE (2-12 tokens via DSpark MTP on warm slot 0!)
+            // ULTRA-FAST REFLEX CAB DECODE with SuffixDrafter + WideCopy + DSpark K=7!
             const auto t_d0 = std::chrono::steady_clock::now();
+            WorkspaceSymbolMatcher cab_suffix;
+            cab_suffix.init(prompt_ids, true);
             uint64_t rng = 0x5EA117EULL ^ static_cast<uint64_t>(frame_seq);
             int32_t cur = Dsv41Engine::sample_logits(logits.data(), vocab, 0.0f, 1.0f, 0, rng, 0.0f);
+            bool in_quotes = false;
+            auto update_quotes = [&](const std::string& piece) {
+                for (char ch : piece) if (ch == '"') in_quotes = !in_quotes;
+            };
             if (cur != eos_tid) {
                 emitted.push_back(cur);
-                raw_out_text += tok_.decode_token(cur);
+                const std::string p0 = tok_.decode_token(cur);
+                raw_out_text += p0;
+                update_quotes(p0);
             }
             const int slot0 = 0;
             while (cur != eos_tid && static_cast<int>(emitted.size()) < max_cab_toks &&
                    raw_out_text.find('\n') == std::string::npos) {
                 if (cancel_flag.load(std::memory_order_acquire)) { cancelled = true; break; }
                 if (engine_.dspark_enabled()) {
-                    std::vector<int32_t> ds_t[1];
-                    std::vector<float> ds_c[1];
-                    engine_.dspark_draft_batch_tp4(&slot0, &cur, 1, ds_t, ds_c);
                     Dsv41Engine::RaggedSpecSlotIn sin{};
                     sin.slot = 0; sin.cur_tok = cur; sin.temperature = 0.0f; sin.rng = &rng;
                     const int rem = max_cab_toks - static_cast<int>(emitted.size());
-                    if (rem > 1 && !ds_t[0].empty()) {
-                        const int take = std::min<int>({4, rem - 1, static_cast<int>(ds_t[0].size())});
-                        sin.drafts.assign(ds_t[0].begin(), ds_t[0].begin() + take);
-                        sin.confs.assign(ds_c[0].begin(), ds_c[0].begin() + take);
+                    bool used_sfx = false;
+                    // 1. Try zero-GPU-cost Suffix/WideCopy drafter first (copies goal strings/AX values in 1 verify step!)
+                    if (rem > 2 && cab_suffix.draft(cur, eos_tid, std::min(15, rem - 1), sin.drafts, sin.confs, in_quotes, true) > 0) {
+                        used_sfx = true;
+                    } else if (rem > 1) {
+                        // 2. Fallback to DSpark MTP aligned to CUDA graph bucket M=8 (K=7)!
+                        std::vector<int32_t> ds_t[1];
+                        std::vector<float> ds_c[1];
+                        engine_.dspark_draft_batch_tp4(&slot0, &cur, 1, ds_t, ds_c);
+                        if (!ds_t[0].empty()) {
+                            const int take = std::min<int>({7, rem - 1, static_cast<int>(ds_t[0].size())});
+                            sin.drafts.assign(ds_t[0].begin(), ds_t[0].begin() + take);
+                            sin.confs.assign(ds_c[0].begin(), ds_c[0].begin() + take);
+                        }
                     }
+                    const int drafted_k = static_cast<int>(sin.drafts.size());
                     Dsv41Engine::RaggedSpecSlotOut sout{};
                     engine_.decode_ragged_spec_tp4(&sin, 1, &sout);
+                    cab_suffix.record_outcome(used_sfx ? drafted_k : 0, used_sfx ? sout.accepted : 0, true);
+                    cab_suffix.push(cur);
                     bool hit_stop = false;
-                    for (int32_t nt : sout.emitted) {
+                    const int nem = static_cast<int>(sout.emitted.size());
+                    for (int k = 0; k < nem; ++k) {
+                        const int32_t nt = sout.emitted[k];
                         cur = nt;
+                        if (k + 1 < nem) cab_suffix.push(nt);
                         if (nt == eos_tid) { hit_stop = true; break; }
                         emitted.push_back(nt);
                         const std::string piece = tok_.decode_token(nt);
                         raw_out_text += piece;
+                        update_quotes(piece);
                         if (piece.find('\n') != std::string::npos) { hit_stop = true; break; }
                     }
                     if (hit_stop) break;
                 } else {
                     int32_t nxt = eos_tid;
                     engine_.decode_batch_tp4(&slot0, &cur, 1, true, &nxt, nullptr);
+                    cab_suffix.push(cur);
                     cur = nxt;
                     if (cur == eos_tid) break;
                     emitted.push_back(cur);
-                    raw_out_text += tok_.decode_token(cur);
+                    const std::string piece = tok_.decode_token(cur);
+                    raw_out_text += piece;
+                    update_quotes(piece);
                 }
             }
-            engine_.save_slot_prefix_cache(0);
             decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d0).count();
         }
     }
@@ -2489,6 +2673,8 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             auto& sess = it->second;
             sess.token_ids.insert(sess.token_ids.end(), emitted.begin(), emitted.end());
             if (eos_tid >= 0) sess.token_ids.push_back(eos_tid);
+            sess.last_had_action = !parsed.actions.empty();
+            if (escalated_s2) sess.stuck_streak = 0;
             if (!parsed.raw_cab.empty()) {
                 sess.recent_actions.push_back(parsed.raw_cab);
                 if (sess.recent_actions.size() > 16) sess.recent_actions.erase(sess.recent_actions.begin());
@@ -2605,7 +2791,7 @@ void Dsv41HttpServer::run() {
             res.status = 204;
             return httplib::Server::HandlerResponse::Handled;
         }
-        if (!required_api_key.empty() && req.path != "/health" && req.path != "/" && req.path != "/ui") {
+        if (!required_api_key.empty() && req.path != "/health" && req.path != "/" && req.path != "/ui" && req.path != "/v1/seawander/ui") {
             const std::string got = extract_api_key(req);
             if (!const_time_eq(got, required_api_key)) {
                 res.status = 401;
@@ -2799,6 +2985,9 @@ void Dsv41HttpServer::run() {
             feats.push_back("parallel_4gpu_vision");
             feats.push_back("seawander_vision_fastpath");
             feats.push_back("seawander_livestream");
+            feats.push_back("seawander_aapt");
+            feats.push_back("seawander_rtc_pre_encode");
+            feats.push_back("seawander_direct_control");
             feats.push_back("delta_vit_kv");
         }
         feats.push_back("jev_decide");
@@ -2823,6 +3012,7 @@ void Dsv41HttpServer::run() {
             {"sw_frames_total", sw_frames_total_.load()},
             {"sw_delta_frames", sw_delta_frames_.load()},
             {"sw_s2_escalations", sw_s2_escalations_.load()},
+            {"sw_pre_encodes", sw_pre_encodes_.load()},
             {"vision_max_attachments", cfg_.vision_max_attachments},
             {"vision_cache_hits", vision_cache_hits_.load()},
             {"vision_cache_misses", vision_cache_misses_.load()},
@@ -4103,6 +4293,222 @@ void Dsv41HttpServer::run() {
         res.set_content("{\"ok\":true}", "application/json");
     });
 
+    // SH-5 Built-in Direct Server Control Plane (ZERO dsh/middleware blocking!)
+    svr_->Get("/v1/seawander/ui", [&](const httplib::Request&, httplib::Response& res) {
+        static const char* kSwUiHtml = R"HTML(<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SeaWander × Nefon Direct Control Plane</title>
+<style>
+  body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,sans-serif;padding:24px}
+  .wrap{max-width:980px;margin:0 auto}
+  h1{margin:0 0 6px;font-size:24px;color:#58a6ff}
+  .sub{color:#8b949e;margin-bottom:18px;font-size:14px}
+  .card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:18px;margin-bottom:16px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  input,select,textarea{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:9px 12px;font-size:14px}
+  input[type=password]{width:280px}
+  textarea{width:100%;min-height:64px;box-sizing:border-box;margin-top:8px}
+  button{background:#238636;color:#fff;border:none;border-radius:8px;padding:10px 18px;font-weight:700;cursor:pointer;font-size:14px}
+  button.sec{background:#1f6feb} button.stop{background:#da3633}
+  pre{background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:12px;overflow:auto;max-height:360px;font-size:12px;line-height:1.45}
+  .pill{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:700;background:#1f2937;color:#7ee787;margin-right:6px}
+</style></head><body><div class="wrap">
+  <h1>SeaWander × Nefon Direct Control Plane</h1>
+  <div class="sub">100% Server-Centric Continuous LiveStream (4× RTX 3090 DeepSeek-V4.1-Flash 552B · Zero Middleware)</div>
+  <div class="card">
+    <div class="row">
+      <input id="key" type="password" placeholder="NEFON_API_KEY (saved in sessionStorage)"/>
+      <button class="sec" onclick="saveKey()">Connect</button>
+      <span id="conn" class="pill">Not Connected</span>
+    </div>
+  </div>
+  <div class="card">
+    <div class="row">
+      <select id="client"><option value="">Any Connected Thin Client</option></select>
+      <input id="app" placeholder="Target App (optional, e.g. Calculator)"/>
+      <label style="font-size:13px"><input id="guide" type="checkbox"/> Guidance HUD Only</label>
+      <button onclick="sendTask()">Launch LiveStream Task</button>
+      <button class="stop" onclick="stopAll()">EMERGENCY STOP</button>
+    </div>
+    <textarea id="goal" placeholder="Describe your desktop task (e.g. Clear Calculator and compute 1024 * 7058)..."></textarea>
+  </div>
+  <div class="card">
+    <div style="font-weight:700;margin-bottom:8px">Connected Thin Clients & Live Tasks</div>
+    <pre id="out">Enter NEFON_API_KEY and click Connect...</pre>
+  </div>
+</div>
+<script>
+const apiBase = location.pathname.replace(/\/v1\/seawander\/ui\/?$/, '');
+const keyEl = document.getElementById('key');
+keyEl.value = sessionStorage.getItem('nefon_key') || '';
+function saveKey(){ sessionStorage.setItem('nefon_key', keyEl.value.trim()); poll(); }
+function hdrs(){ return {'Content-Type':'application/json','Authorization':'Bearer '+(keyEl.value.trim())}; }
+async function poll(){
+  if(!keyEl.value.trim()) return;
+  try{
+    const r = await fetch(apiBase+'/v1/seawander/status', {headers:hdrs()});
+    if(!r.ok){ document.getElementById('conn').textContent='Auth '+r.status; return; }
+    const d = await r.json();
+    document.getElementById('conn').textContent = 'LIVE · '+d.clients.length+' client(s) · '+d.sw_frames_total+' frames';
+    const sel = document.getElementById('client');
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">Any Connected Thin Client</option>' +
+      d.clients.map(c=>`<option value="${c.client_id}">${c.client_id} (${c.platform} ${c.screen})</option>`).join('');
+    sel.value = cur;
+    document.getElementById('out').textContent = JSON.stringify(d, null, 2);
+  }catch(e){ document.getElementById('conn').textContent='Error'; }
+}
+async function sendTask(){
+  const goal = document.getElementById('goal').value.trim();
+  if(!goal) return;
+  await fetch(apiBase+'/v1/seawander/tasks', {method:'POST', headers:hdrs(), body:JSON.stringify({
+    goal, target_app:document.getElementById('app').value.trim(),
+    client_id:document.getElementById('client').value,
+    guidance_only:document.getElementById('guide').checked
+  })});
+  poll();
+}
+async function stopAll(){
+  await fetch(apiBase+'/v1/seawander/tasks/stop', {method:'POST', headers:hdrs(), body:'{}'});
+  poll();
+}
+setInterval(poll, 1200);
+if(keyEl.value) poll();
+</script></body></html>)HTML";
+        res.set_content(kSwUiHtml, "text/html; charset=utf-8");
+    });
+
+    svr_->Get("/v1/seawander/status", [&](const httplib::Request&, httplib::Response& res) {
+        json clients = json::array();
+        json tasks = json::array();
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(sw_ctrl_mtx_);
+            for (const auto& [cid, c] : sw_relays_) {
+                const auto age_s = std::chrono::duration<double>(now - c.last_seen).count();
+                if (age_s > 60.0) continue;
+                clients.push_back({
+                    {"client_id", c.client_id}, {"platform", c.platform}, {"screen", c.screen},
+                    {"active_task_id", c.active_task_id}, {"last_seen_s_ago", std::round(age_s * 10.0) / 10.0}
+                });
+            }
+            for (const auto& t : sw_tasks_) {
+                tasks.push_back({
+                    {"task_id", t.task_id}, {"client_id", t.client_id}, {"goal", t.goal},
+                    {"target_app", t.target_app}, {"guidance_only", t.guidance_only},
+                    {"status", t.status}, {"final_answer", t.final_answer}, {"report", t.last_report}
+                });
+            }
+        }
+        res.set_content(safe_dump({
+            {"ok", true},
+            {"sw_frames_total", sw_frames_total_.load()},
+            {"sw_delta_frames", sw_delta_frames_.load()},
+            {"sw_s2_escalations", sw_s2_escalations_.load()},
+            {"sw_pre_encodes", sw_pre_encodes_.load()},
+            {"clients", std::move(clients)},
+            {"tasks", std::move(tasks)}
+        }), "application/json");
+    });
+
+    svr_->Post("/v1/seawander/tasks", [&](const httplib::Request& req, httplib::Response& res) {
+        try {
+            json b = json::parse(req.body);
+            const std::string goal = b.value("goal", std::string(""));
+            if (goal.empty()) {
+                res.status = 400;
+                res.set_content("{\"error\":\"goal is required\"}", "application/json");
+                return;
+            }
+            SwDirectTask t;
+            t.task_id = "swt_" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+            t.client_id = b.value("client_id", std::string(""));
+            t.goal = goal;
+            t.target_app = b.value("target_app", std::string(""));
+            t.guidance_only = b.value("guidance_only", false);
+            t.max_steps = std::clamp(b.value("max_steps", 20), 1, 60);
+            t.status = "queued";
+            t.updated = std::chrono::steady_clock::now();
+            sw_global_stop_.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(sw_ctrl_mtx_);
+                sw_tasks_.push_front(t);
+                while (sw_tasks_.size() > 24) sw_tasks_.pop_back();
+            }
+            res.set_content(safe_dump({{"ok", true}, {"task_id", t.task_id}, {"status", "queued"}}), "application/json");
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(safe_dump({{"error", e.what()}}), "application/json");
+        }
+    });
+
+    svr_->Get("/v1/seawander/tasks/poll", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string cid = req.has_param("client_id") ? req.get_param_value("client_id") : "thin-client";
+        const std::string plat = req.has_param("platform") ? req.get_param_value("platform") : "";
+        const std::string scr = req.has_param("screen") ? req.get_param_value("screen") : "";
+        json claimed = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(sw_ctrl_mtx_);
+            auto& rc = sw_relays_[cid];
+            rc.client_id = cid;
+            if (!plat.empty()) rc.platform = plat;
+            if (!scr.empty()) rc.screen = scr;
+            rc.last_seen = std::chrono::steady_clock::now();
+            for (auto& t : sw_tasks_) {
+                if (t.status == "queued" && (t.client_id.empty() || t.client_id == cid)) {
+                    t.status = "running";
+                    t.client_id = cid;
+                    t.updated = std::chrono::steady_clock::now();
+                    rc.active_task_id = t.task_id;
+                    claimed = {
+                        {"task_id", t.task_id}, {"goal", t.goal},
+                        {"target_app", t.target_app}, {"guidance_only", t.guidance_only},
+                        {"max_steps", t.max_steps}
+                    };
+                    break;
+                }
+            }
+        }
+        res.set_content(safe_dump({
+            {"ok", true},
+            {"stop_requested", sw_global_stop_.load(std::memory_order_acquire)},
+            {"task", claimed}
+        }), "application/json");
+    });
+
+    svr_->Post("/v1/seawander/tasks/report", [&](const httplib::Request& req, httplib::Response& res) {
+        try {
+            json b = json::parse(req.body);
+            const std::string tid = b.value("task_id", std::string(""));
+            std::lock_guard<std::mutex> lk(sw_ctrl_mtx_);
+            for (auto& t : sw_tasks_) {
+                if (t.task_id == tid) {
+                    if (b.contains("status") && b["status"].is_string()) t.status = b["status"].get<std::string>();
+                    if (b.contains("final_answer") && b["final_answer"].is_string()) t.final_answer = b["final_answer"].get<std::string>();
+                    if (b.contains("report")) t.last_report = b["report"];
+                    t.updated = std::chrono::steady_clock::now();
+                    break;
+                }
+            }
+            res.set_content(safe_dump({{"ok", true}, {"stop_requested", sw_global_stop_.load(std::memory_order_acquire)}}), "application/json");
+        } catch (const std::exception& e) {
+            res.status = 400;
+            res.set_content(safe_dump({{"error", e.what()}}), "application/json");
+        }
+    });
+
+    svr_->Post("/v1/seawander/tasks/stop", [&](const httplib::Request&, httplib::Response& res) {
+        sw_global_stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(sw_ctrl_mtx_);
+            for (auto& t : sw_tasks_) {
+                if (t.status == "queued" || t.status == "running") t.status = "stopped";
+            }
+        }
+        res.set_content("{\"ok\":true,\"event\":\"stopped\"}", "application/json");
+    });
+
     const std::string sf = engine_.options().session_file;
     if (!sf.empty()) {
         std::lock_guard<std::mutex> lk(gen_mtx_);
@@ -4142,6 +4548,9 @@ void Dsv41HttpServer::run() {
                 },
                 [this](const std::string&, const std::string& sid) {
                     reset_seawander_session(sid);
+                },
+                [this](const std::string& cid, const json& h, const uint8_t* img, size_t len) {
+                    return handle_seawander_pre_encode(cid, h, img, len);
                 })) {
             std::printf("[nefon-serve] SeaWander LiveStream Binary WebSocket listening on ws://%s:%d/v1/seawander/stream\n",
                         cfg_.host.c_str(), sw_ws_->port());

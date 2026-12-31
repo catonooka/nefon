@@ -153,16 +153,58 @@ private:
         std::vector<__nv_bfloat16> ov_rows;
         int harness_prefix_tokens = 0;
         int delta_turns = 0;
+        int stuck_streak = 0;
+        bool last_had_action = false;
         std::vector<std::string> recent_actions;
         std::chrono::steady_clock::time_point last_used;
     };
     std::mutex live_sess_mtx_;
     std::unordered_map<std::string, LiveTubeSession> live_sessions_;
+    struct PreEncodedSlot {
+        int pre_seq = -1;
+        Dsv41DeltaFrameResult dfr;
+        std::string vis_boxes_text;
+        std::chrono::steady_clock::time_point created;
+    };
+    std::mutex pre_enc_mtx_;
+    std::unordered_map<std::string, PreEncodedSlot> pre_encoded_frames_;
     std::unique_ptr<SeaWanderWsServer> sw_ws_;
     std::atomic<uint64_t> sw_frames_total_{0};
     std::atomic<uint64_t> sw_delta_frames_{0};
     std::atomic<uint64_t> sw_s2_escalations_{0};
+    std::atomic<uint64_t> sw_pre_encodes_{0};
 
+    // SH-5 Built-in Direct Server Control Plane (zero middleware/dsh blocking!)
+    struct SwDirectTask {
+        std::string task_id;
+        std::string client_id;
+        std::string goal;
+        std::string target_app;
+        bool guidance_only = false;
+        int max_steps = 20;
+        std::string status = "queued"; // queued | running | done | stopped | error
+        std::string final_answer;
+        nlohmann::json last_report = nlohmann::json::object();
+        std::chrono::steady_clock::time_point updated;
+    };
+    struct SwRelayClient {
+        std::string client_id;
+        std::string platform;
+        std::string screen;
+        std::string active_task_id;
+        std::chrono::steady_clock::time_point last_seen;
+    };
+    std::mutex sw_ctrl_mtx_;
+    std::unordered_map<std::string, SwRelayClient> sw_relays_;
+    std::deque<SwDirectTask> sw_tasks_;
+    std::atomic<bool> sw_global_stop_{false};
+
+    std::string handle_seawander_pre_encode(
+        const std::string& conn_id,
+        const nlohmann::json& hdr,
+        const uint8_t* img_bytes,
+        size_t img_len
+    );
     std::string handle_seawander_stream_frame(
         const std::string& conn_id,
         const nlohmann::json& hdr,

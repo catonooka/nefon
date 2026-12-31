@@ -2417,7 +2417,8 @@ Dsv41GenResult Dsv41Engine::generate(
 
 void Dsv41Engine::prefill_for_batch_slot(
     int slot, const std::vector<int32_t>& prompt_tokens, int harness_prefix_tokens,
-    std::vector<float>& out_logits, int& out_cached, bool& out_photon
+    std::vector<float>& out_logits, int& out_cached, bool& out_photon,
+    bool save_snapshot
 ) {
     set_active_slot(slot);
     out_cached = 0;
@@ -2469,7 +2470,7 @@ void Dsv41Engine::prefill_for_batch_slot(
         live_last_logits_.clear();
         live_last_logits_pos_ = -1;
     }
-    if (use_pcache && cache_imgs_ok && N_prompt >= 64 && p_hit < N_prompt) {
+    if (save_snapshot && use_pcache && cache_imgs_ok && N_prompt >= 64 && p_hit < N_prompt) {
         save_prefix_snapshot_tp4(true, &out_logits, false);
     }
     if (weights_.is_tp() && pf_hist_valid_) {

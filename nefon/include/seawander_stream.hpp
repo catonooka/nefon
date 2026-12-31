@@ -31,6 +31,9 @@ struct JevDecision {
     double entropy_nats = 0.0;
     double max_entropy_nats = 0.0;
     double normalized_entropy = 0.0; // entropy / ln(K) in [0, 1]
+    double p_act = 0.0;
+    double p_wait = 0.0;
+    double p_esc = 0.0;
     bool escalate_s2 = false;
     std::vector<std::pair<std::string, double>> distribution;
 
@@ -44,6 +47,17 @@ JevDecision evaluate_jev_logits(
     const std::vector<JevCandidate>& candidates,
     double temperature = 1.0,
     double entropy_threshold = 0.78
+);
+
+// SH-1: 3-Way Orthogonal Jev-CUA Gate ({ACT, WAIT, ESC}) immune to synonymous-opcode entropy misfires!
+// Escalates to System-2 <think> ONLY when p_esc > esc_threshold OR stuck_streak >= 2 (never when C vs B vs K split!).
+JevDecision evaluate_jev_cua_orthogonal(
+    const float* logits,
+    int vocab_size,
+    const std::vector<JevCandidate>& candidates,
+    int stuck_streak = 0,
+    double esc_threshold = 0.35,
+    double temperature = 1.0
 );
 
 // ---------------------------------------------------------------------------
@@ -67,7 +81,9 @@ JevDecision evaluate_jev_logits(
 //   HX <x> <y> "<tip>"     -> highlight_xy(x, y, tip)
 //   W <ms>                 -> wait(ms)
 //   D "<answer>"           -> done(final_answer)
-//   B <cmd1> ; <cmd2> ...  -> MPC batched trajectory chunk (up to 8 actions!)
+//   WA "<substr>" <ms> C   -> AAPT server-compiled guard: wait up to <ms> for AX matching <substr>, then click (~15ms reaction!)
+//   WD "<substr>" <ms>     -> AAPT server-compiled guard: wait for AX <substr> value to change, then finish with verified value
+//   B <cmd1> ; <cmd2> ...  -> MPC batched trajectory chunk (up to 12 actions!)
 //   ?                      -> escalate to System-2 <think>
 
 struct CabParseResult {
@@ -102,15 +118,26 @@ const char* seawander_cab_system_prompt();
 //     [0x84] PONG:    empty or echoed payload
 
 enum class SwFrameType : uint8_t {
-    ClientFrame  = 0x01,
-    ClientCancel = 0x02,
-    ClientReset  = 0x03,
-    ClientPing   = 0x04,
-    ServerAction = 0x81,
-    ServerAck    = 0x82,
-    ServerError  = 0x83,
-    ServerPong   = 0x84,
+    ClientFrame     = 0x01,
+    ClientCancel    = 0x02,
+    ClientReset     = 0x03,
+    ClientPing      = 0x04,
+    ClientPreEncode = 0x05,
+    ServerAction    = 0x81,
+    ServerAck       = 0x82,
+    ServerError     = 0x83,
+    ServerPong      = 0x84,
 };
+
+// Pure-C++ (<0.5 ms, 0 VRAM) zero-AX visual button box proposal (for Canvas / Blender / Games)
+std::string detect_visual_boxes_compact(
+    const uint8_t* rgb24,
+    int img_w,
+    int img_h,
+    int logical_w,
+    int logical_h,
+    int max_boxes = 12
+);
 
 // RFC 6455 Sec-WebSocket-Accept helper (pure C++20 SHA-1 + Base64, exposed for unit tests)
 std::string ws_compute_accept_key(const std::string& client_key);
@@ -125,6 +152,12 @@ public:
         size_t img_len,
         const std::atomic<bool>& cancel_flag
     )>;
+    using PreEncodeHandlerFn = std::function<std::string(
+        const std::string& conn_id,
+        const nlohmann::json& header,
+        const uint8_t* img_bytes,
+        size_t img_len
+    )>;
     using ResetHandlerFn = std::function<void(const std::string& conn_id, const std::string& session_id)>;
 
     SeaWanderWsServer() = default;
@@ -136,7 +169,8 @@ public:
     bool start(const std::string& host, int port,
                AuthFn auth_fn,
                FrameHandlerFn on_frame,
-               ResetHandlerFn on_reset);
+               ResetHandlerFn on_reset,
+               PreEncodeHandlerFn on_pre_encode = nullptr);
     void stop();
     bool running() const { return running_.load(std::memory_order_acquire); }
     int port() const { return port_; }
@@ -152,6 +186,7 @@ private:
     AuthFn auth_fn_;
     FrameHandlerFn on_frame_;
     ResetHandlerFn on_reset_;
+    PreEncodeHandlerFn on_pre_encode_;
 };
 
 } // namespace dsv41

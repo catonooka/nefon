@@ -126,6 +126,22 @@ int main() {
         auto d3 = evaluate_jev_logits(logits.data(), 100, cands, 1.0, 0.75);
         check(d3.choice == "?" && d3.escalate_s2,
               "Jev Gate: explicit '?' opcode triggers System-2 escalation");
+
+        // SH-1 Orthogonal 3-Way Gate: synonymous action opcodes split probability -> MUST NOT escalate!
+        std::vector<float> logits2(100, -10.0f);
+        logits2[10] = 2.0f; // C (~38%)
+        logits2[11] = 1.9f; // B (~34%)
+        logits2[12] = 1.5f; // K (~23%)
+        logits2[20] = -2.0f; // W (~1%)
+        logits2[30] = -2.0f; // ? (~1%)
+        std::vector<JevCandidate> cands2 = {{"C", 10}, {"B", 11}, {"K", 12}, {"W", 20}, {"?", 30}};
+        auto o1 = evaluate_jev_cua_orthogonal(logits2.data(), 100, cands2, /*stuck_streak=*/0, 0.35, 1.0);
+        check(!o1.escalate_s2 && o1.p_act > 0.95 && o1.p_esc < 0.05,
+              "SH-1 Orthogonal Gate: split C/B/K action probabilities stay on Reflex fast-path (no false S2!)");
+
+        auto o2 = evaluate_jev_cua_orthogonal(logits2.data(), 100, cands2, /*stuck_streak=*/2, 0.35, 1.0);
+        check(o2.escalate_s2,
+              "SH-1 Orthogonal Gate: stuck_streak >= 2 cleanly escalates to System-2");
     }
 
     // 2. Compact Action Bytecode (CAB) Parser
@@ -156,6 +172,21 @@ int main() {
         check(p6.status == "continue" && p6.actions.size() == 1 &&
               p6.actions[0]["type"] == "type" && p6.actions[0]["text"] == "1024*7058=",
               "CAB Batch+Done guard preserves action and ignores premature D");
+
+        auto p7 = parse_cab_line("B C 1 ; WA \"Confirm Now\" 2500 C ; WD \"Result\" 1000");
+        check(p7.status == "continue" && p7.actions.size() == 3 &&
+              p7.actions[1]["type"] == "wait_ax" && p7.actions[1]["match"] == "Confirm Now" &&
+              p7.actions[2]["type"] == "wait_done_ax" && p7.actions[2]["match"] == "Result",
+              "SH-4 AAPT server-compiled WA/WD reactive policy rules parsed cleanly");
+
+        auto p8 = parse_cab_line("C 2 ; C 3");
+        check(p8.status == "continue" && p8.actions.size() == 2 && p8.actions[1]["id"] == 3,
+              "CAB tolerant semicolon multi-command without leading B");
+
+        auto p9 = parse_cab_line("T \"1024*7058\" ; TE");
+        check(p9.status == "continue" && p9.actions.size() == 2 &&
+              p9.actions[1]["type"] == "hotkey" && p9.actions[1]["keys"][0] == "return",
+              "CAB bare 'TE' emits Enter hotkey cleanly");
     }
 
     // 3. RFC 6455 Official Test Vector (Section 1.3)

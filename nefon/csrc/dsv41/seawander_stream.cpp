@@ -35,6 +35,9 @@ json JevDecision::to_json() const {
         {"entropy_nats", entropy_nats},
         {"max_entropy_nats", max_entropy_nats},
         {"normalized_entropy", normalized_entropy},
+        {"p_act", p_act},
+        {"p_wait", p_wait},
+        {"p_esc", p_esc},
         {"escalate_s2", escalate_s2},
         {"distribution", std::move(dist)}
     };
@@ -89,6 +92,35 @@ JevDecision evaluate_jev_logits(
     out.max_entropy_nats = (candidates.size() > 1) ? std::log(static_cast<double>(candidates.size())) : 1.0;
     out.normalized_entropy = (out.max_entropy_nats > 0.0) ? (ent / out.max_entropy_nats) : 0.0;
     out.escalate_s2 = (out.choice == "?" || out.choice == "THINK" || ent > entropy_threshold);
+    return out;
+}
+
+JevDecision evaluate_jev_cua_orthogonal(
+    const float* logits,
+    int vocab_size,
+    const std::vector<JevCandidate>& candidates,
+    int stuck_streak,
+    double esc_threshold,
+    double temperature
+) {
+    JevDecision out = evaluate_jev_logits(logits, vocab_size, candidates, temperature, 1e9);
+    double p_act = 0.0, p_wait = 0.0, p_esc = 0.0;
+    for (const auto& [lbl, p] : out.distribution) {
+        if (lbl == "?" || lbl == "THINK") p_esc += p;
+        else if (lbl == "W" || lbl == "WAIT") p_wait += p;
+        else p_act += p;
+    }
+    double orth_ent = 0.0;
+    for (double p : {p_act, p_wait, p_esc}) {
+        if (p > 1e-15) orth_ent -= p * std::log(p);
+    }
+    out.p_act = p_act;
+    out.p_wait = p_wait;
+    out.p_esc = p_esc;
+    out.entropy_nats = orth_ent;
+    out.max_entropy_nats = std::log(3.0);
+    out.normalized_entropy = orth_ent / out.max_entropy_nats;
+    out.escalate_s2 = (out.choice == "?" || out.choice == "THINK" || p_esc >= esc_threshold || stuck_streak >= 2);
     return out;
 }
 
@@ -219,7 +251,13 @@ static bool parse_single_cab_cmd(const std::string& raw, CabParseResult& out) {
         return true;
     }
     if (op == "T" || op == "TE" || op == "TYPE") {
-        if (args.size() < 2) return false;
+        if (args.size() < 2) {
+            if (op == "TE") {
+                out.actions.push_back({{"type", "hotkey"}, {"keys", json::array({"return"})}});
+                return true;
+            }
+            return false;
+        }
         std::string txt = args[1];
         for (size_t k = 2; k < args.size(); ++k) { txt.push_back(' '); txt += args[k]; }
         out.actions.push_back({{"type", "type"}, {"text", txt}, {"press_enter", op == "TE"}});
@@ -252,6 +290,35 @@ static bool parse_single_cab_cmd(const std::string& raw, CabParseResult& out) {
         std::string app = args[1];
         for (size_t k = 2; k < args.size(); ++k) { app.push_back(' '); app += args[k]; }
         out.actions.push_back({{"type", "open_app"}, {"app", app}});
+        return true;
+    }
+    if (op == "WA" || op == "WAIT_AX") {
+        // SH-4 AAPT Server-Compiled Reactive Guard: WA "<label_substr>" <timeout_ms> [C|DC]
+        if (args.size() < 2) return false;
+        int ms = 2500;
+        if (args.size() >= 3) parse_int_strict(args[2], ms);
+        std::string act_op = (args.size() >= 4) ? args[3] : "click";
+        for (auto& c : act_op) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (act_op == "c") act_op = "click";
+        else if (act_op == "dc") act_op = "double_click";
+        out.actions.push_back({
+            {"type", "wait_ax"},
+            {"match", args[1]},
+            {"timeout_ms", std::clamp(ms, 100, 10000)},
+            {"action", act_op}
+        });
+        return true;
+    }
+    if (op == "WD" || op == "WAIT_DONE") {
+        // SH-4 AAPT Server-Compiled Reactive Guard: WD "<label_substr>" <timeout_ms>
+        if (args.size() < 2) return false;
+        int ms = 1200;
+        if (args.size() >= 3) parse_int_strict(args[2], ms);
+        out.actions.push_back({
+            {"type", "wait_done_ax"},
+            {"match", args[1]},
+            {"timeout_ms", std::clamp(ms, 100, 10000)}
+        });
         return true;
     }
     if (op == "H" || op == "HL") {
@@ -304,9 +371,18 @@ CabParseResult parse_cab_line(const std::string& raw_line) {
         return out;
     }
 
-    // Batch chunk: "B cmd1 ; cmd2 ; ..." (up to 8 MPC actions!)
-    if ((line.size() >= 2 && (line[0] == 'B' || line[0] == 'b') && std::isspace(static_cast<unsigned char>(line[1])))) {
-        std::string rest = trim_cab(line.substr(2));
+    // Batch chunk: "B cmd1 ; cmd2 ; ..." OR implicit ';'-separated commands outside quotes (up to 12 MPC actions!)
+    auto has_unquoted_semi = [](const std::string& s) -> bool {
+        bool iq = false; char qch = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (iq) { if (s[i] == '\\' && i + 1 < s.size()) { ++i; continue; } if (s[i] == qch) iq = false; }
+            else { if (s[i] == '"' || s[i] == '\'') { iq = true; qch = s[i]; } else if (s[i] == ';') return true; }
+        }
+        return false;
+    };
+    const bool explicit_b = (line.size() >= 2 && (line[0] == 'B' || line[0] == 'b') && std::isspace(static_cast<unsigned char>(line[1])));
+    if (explicit_b || has_unquoted_semi(line)) {
+        std::string rest = explicit_b ? trim_cab(line.substr(2)) : line;
         // Split by ';' outside quotes
         std::vector<std::string> parts;
         bool in_q = false;
@@ -328,7 +404,7 @@ CabParseResult parse_cab_line(const std::string& raw_line) {
         parts.push_back(rest.substr(start));
         int parsed = 0;
         for (const auto& p : parts) {
-            if (parsed >= 8) break;
+            if (parsed >= 12) break;
             if (parse_single_cab_cmd(p, out)) ++parsed;
         }
         if (parsed == 0) out.status = "error";
@@ -356,13 +432,16 @@ const char* seawander_cab_system_prompt() {
         "  K <k1+k2>               hotkey e.g. K cmd+l or K cmd+space or K escape\n"
         "  S <up|down|left|right> <amt>  scroll\n"
         "  O \"<App>\"               open/focus macOS app\n"
-        "  B <cmd1> ; <cmd2> ...   batch 2..8 fast actions on the SAME stable window (e.g. B K escape ; TE \"1024*7058=\")\n"
+        "  B <cmd1> ; <cmd2> ...   batch 2..12 fast actions on the SAME stable window (e.g. B F 1 \"a\" ; F 2 \"b\" ; C 3)\n"
+        "  WA \"<label>\" <ms> C     AAPT reactive rule: AFTER triggering a UI event, wait up to <ms> for button <label> to appear, then click it (~15ms) e.g. B C 1 ; WA \"Confirm Now\" 2500 C\n"
+        "  WD \"<label>\" <ms>       AAPT reactive rule: AFTER submitting/computing, wait up to <ms> for AX status/display <label> to change, then finish with its exact value e.g. B K escape ; TE \"1024*7058=\" ; WD \"Display\" 1200\n"
         "  H <id> \"<tip>\"          highlight element on screen without clicking (guidance mode)\n"
         "  W <ms>                  wait if UI is still TRANSITIONING/loading\n"
-        "  D \"<answer>\"            goal verified complete on screen; concise final answer\n"
-        "  ?                       escalate to System-2 deep thinking (complex error/dialog)\n"
-        "RULES: Prefer B batching & keyboard shortcuts (e.g. TE \"1024*7058=\" in Calculator) over slow 1-by-1 clicks. "
-        "NEVER combine D inside a B batch: execute actions first, then emit D \"<answer>\" ALONE on the next frame after verifying the result on screen. "
+        "  D \"<answer>\"            goal verified complete on screen; ultra-short answer (1-6 words)\n"
+        "  ?                       escalate to System-2 deep thinking (ONLY on complex error/stuck)\n"
+        "RULES: Prefer B batching (up to 12 actions in ONE line) & AAPT rules (`WA` for appearing popups/buttons, `WD` after computing/saving to read verified output in 1 turn!). "
+        "NEVER combine D inside a B batch. NEVER emit D unless you SEE the verified final state on screen (if NO_CHANGE_RETRY appears, adjust coords or retry!). "
+        "If `[vis_boxes]` or a pink coordinate grid is shown (Canvas/zero-AX), use the exact `(x,y)` center of the matching box for `X <x> <y>`. "
         "Never click destructive buttons (Delete/Pay/Erase) without escalating `?`. Emit ONLY the single CAB line.";
 }
 
@@ -508,6 +587,129 @@ static std::string extract_query_param(const std::string& target, const std::str
 
 } // namespace
 
+std::string detect_visual_boxes_compact(
+    const uint8_t* rgb24,
+    int img_w,
+    int img_h,
+    int logical_w,
+    int logical_h,
+    int max_boxes
+) {
+    if (!rgb24 || img_w < 64 || img_h < 64 || max_boxes <= 0) return "";
+    const int lw = (logical_w > 0) ? logical_w : img_w;
+    const int lh = (logical_h > 0) ? logical_h : img_h;
+    const int step = 4;
+    const int sw = img_w / step;
+    const int sh = img_h / step;
+    if (sw < 16 || sh < 16) return "";
+
+    // Estimate dominant background color from border pixels
+    std::vector<int> br_r, br_g, br_b;
+    br_r.reserve(static_cast<size_t>(2 * (sw + sh)));
+    br_g.reserve(static_cast<size_t>(2 * (sw + sh)));
+    br_b.reserve(static_cast<size_t>(2 * (sw + sh)));
+    auto sample_px = [&](int sx, int sy, int& r, int& g, int& b) {
+        const size_t off = (static_cast<size_t>(sy * step) * img_w + static_cast<size_t>(sx * step)) * 3;
+        r = rgb24[off]; g = rgb24[off + 1]; b = rgb24[off + 2];
+    };
+    for (int x = 0; x < sw; ++x) {
+        int r, g, b;
+        sample_px(x, 0, r, g, b); br_r.push_back(r); br_g.push_back(g); br_b.push_back(b);
+        sample_px(x, sh - 1, r, g, b); br_r.push_back(r); br_g.push_back(g); br_b.push_back(b);
+    }
+    for (int y = 0; y < sh; ++y) {
+        int r, g, b;
+        sample_px(0, y, r, g, b); br_r.push_back(r); br_g.push_back(g); br_b.push_back(b);
+        sample_px(sw - 1, y, r, g, b); br_r.push_back(r); br_g.push_back(g); br_b.push_back(b);
+    }
+    std::nth_element(br_r.begin(), br_r.begin() + br_r.size() / 2, br_r.end());
+    std::nth_element(br_g.begin(), br_g.begin() + br_g.size() / 2, br_g.end());
+    std::nth_element(br_b.begin(), br_b.begin() + br_b.size() / 2, br_b.end());
+    const int bg_r = br_r[br_r.size() / 2];
+    const int bg_g = br_g[br_g.size() / 2];
+    const int bg_b = br_b[br_b.size() / 2];
+
+    std::vector<uint8_t> mask(static_cast<size_t>(sw) * sh, 0);
+    for (int y = 1; y < sh - 1; ++y) {
+        for (int x = 1; x < sw - 1; ++x) {
+            int r, g, b;
+            sample_px(x, y, r, g, b);
+            const int sat = std::max({r, g, b}) - std::min({r, g, b});
+            const int dist = std::max({std::abs(r - bg_r), std::abs(g - bg_g), std::abs(b - bg_b)});
+            if (sat >= 42 && dist >= 45) {
+                mask[static_cast<size_t>(y) * sw + x] = 1;
+            }
+        }
+    }
+
+    struct VBox { int cx, cy, w, h; std::string col; };
+    std::vector<VBox> boxes;
+    std::vector<uint8_t> vis(static_cast<size_t>(sw) * sh, 0);
+    std::vector<std::pair<int, int>> stk;
+    stk.reserve(512);
+
+    for (int y = 1; y < sh - 1; ++y) {
+        for (int x = 1; x < sw - 1; ++x) {
+            const size_t idx = static_cast<size_t>(y) * sw + x;
+            if (!mask[idx] || vis[idx]) continue;
+            vis[idx] = 1;
+            stk.clear();
+            stk.push_back({x, y});
+            int x0 = x, x1 = x, y0 = y, y1 = y, cnt = 0;
+            int64_t rs = 0, gs = 0, bs = 0;
+            while (!stk.empty()) {
+                auto [cx, cy] = stk.back();
+                stk.pop_back();
+                ++cnt;
+                int r, g, b;
+                sample_px(cx, cy, r, g, b);
+                rs += r; gs += g; bs += b;
+                x0 = std::min(x0, cx); x1 = std::max(x1, cx);
+                y0 = std::min(y0, cy); y1 = std::max(y1, cy);
+                const int dirs[4][2] = {{-1,0},{1,0},{0,-1},{0,1}};
+                for (auto& d : dirs) {
+                    const int nx = cx + d[0], ny = cy + d[1];
+                    if (nx >= 1 && nx < sw - 1 && ny >= 1 && ny < sh - 1) {
+                        const size_t ni = static_cast<size_t>(ny) * sw + nx;
+                        if (mask[ni] && !vis[ni]) { vis[ni] = 1; stk.push_back({nx, ny}); }
+                    }
+                }
+            }
+            const int bw = (x1 - x0 + 1) * step;
+            const int bh = (y1 - y0 + 1) * step;
+            const float fill = static_cast<float>(cnt) / std::max(1, (x1 - x0 + 1) * (y1 - y0 + 1));
+            if (bw >= 40 && bw <= img_w * 0.6 && bh >= 24 && bh <= img_h * 0.45 && fill >= 0.45f) {
+                const double mr = static_cast<double>(rs) / cnt;
+                const double mg = static_cast<double>(gs) / cnt;
+                const double mb = static_cast<double>(bs) / cnt;
+                std::string cname = "box";
+                if (mg > mr + 35 && mg > mb + 25) cname = "green";
+                else if (mr > mg + 40 && mr > mb + 40) cname = "red";
+                else if (mb > mr + 35 && mb > mg + 15) cname = "blue";
+                else if (mr > 100 && mb > 140 && mg < 110) cname = "purple";
+                else if (mr > 180 && mg > 120 && mb < 90) cname = "yellow";
+                const int lcx = static_cast<int>(std::round(((x0 + x1 + 1) * 0.5 * step) * lw / img_w));
+                const int lcy = static_cast<int>(std::round(((y0 + y1 + 1) * 0.5 * step) * lh / img_h));
+                const int lbw = static_cast<int>(std::round(bw * static_cast<double>(lw) / img_w));
+                const int lbh = static_cast<int>(std::round(bh * static_cast<double>(lh) / img_h));
+                boxes.push_back({lcx, lcy, lbw, lbh, std::move(cname)});
+            }
+        }
+    }
+    if (boxes.empty()) return "";
+    std::sort(boxes.begin(), boxes.end(), [](const VBox& a, const VBox& b) {
+        if (a.cy / 32 != b.cy / 32) return a.cy < b.cy;
+        return a.cx < b.cx;
+    });
+    std::string out = "[vis_boxes]";
+    const int lim = std::min<int>(max_boxes, static_cast<int>(boxes.size()));
+    for (int i = 0; i < lim; ++i) {
+        out += " [V" + std::to_string(i + 1) + "]" + boxes[i].col +
+               "@(" + std::to_string(boxes[i].cx) + "," + std::to_string(boxes[i].cy) + ")";
+    }
+    return out;
+}
+
 std::string ws_compute_accept_key(const std::string& client_key) {
     static const std::string kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     const auto d = sha1_bytes(trim_cab(client_key) + kGuid);
@@ -522,12 +724,14 @@ bool SeaWanderWsServer::start(
     const std::string& host, int port,
     AuthFn auth_fn,
     FrameHandlerFn on_frame,
-    ResetHandlerFn on_reset
+    ResetHandlerFn on_reset,
+    PreEncodeHandlerFn on_pre_encode
 ) {
     stop();
     auth_fn_ = std::move(auth_fn);
     on_frame_ = std::move(on_frame);
     on_reset_ = std::move(on_reset);
+    on_pre_encode_ = std::move(on_pre_encode);
 
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
@@ -769,6 +973,26 @@ void SeaWanderWsServer::handle_client(int fd, std::string conn_id) {
             }
             if (on_reset_) on_reset_(conn_id, sid);
             ws_send_typed(fd, send_mtx, SwFrameType::ServerAck, "{\"ok\":true,\"event\":\"reset\"}");
+        } else if (ftype == SwFrameType::ClientPreEncode) {
+            // SH-3 Overlapped Background Vision Pre-Encode (runs OUTSIDE worker/gen_mtx_!)
+            if (msg_buf.size() >= 5) {
+                const uint32_t hlen = (static_cast<uint32_t>(msg_buf[1]) << 24) |
+                                      (static_cast<uint32_t>(msg_buf[2]) << 16) |
+                                      (static_cast<uint32_t>(msg_buf[3]) << 8) |
+                                      static_cast<uint32_t>(msg_buf[4]);
+                if (5ULL + hlen <= msg_buf.size()) {
+                    try {
+                        json hdr = json::parse(msg_buf.begin() + 5, msg_buf.begin() + 5 + hlen);
+                        std::vector<uint8_t> img_copy(msg_buf.begin() + 5 + hlen, msg_buf.end());
+                        std::string ack = on_pre_encode_
+                            ? on_pre_encode_(conn_id, hdr, img_copy.data(), img_copy.size())
+                            : std::string("{\"ok\":true,\"event\":\"pre_encoded\"}");
+                        ws_send_typed(fd, send_mtx, SwFrameType::ServerAck, ack);
+                    } catch (const std::exception& ex) {
+                        ws_send_typed(fd, send_mtx, SwFrameType::ServerError, json({{"error", ex.what()}}).dump());
+                    }
+                }
+            }
         } else if (ftype == SwFrameType::ClientFrame) {
             if (msg_buf.size() < 5) {
                 ws_send_typed(fd, send_mtx, SwFrameType::ServerError, "{\"error\":\"truncated_frame\"}");
