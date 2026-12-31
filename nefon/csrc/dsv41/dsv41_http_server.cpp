@@ -2200,6 +2200,7 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
     const float reflex_tail_skip = std::clamp(hdr.value("reflex_tail_skip", 0.30f), 0.0f, 0.40f);
     const int reflex_min_keep    = std::clamp(hdr.value("reflex_min_keep", 4), 1, 8);
     const int reflex_ghost_cold  = std::clamp(hdr.value("reflex_ghost_cold", 0), 0, 1);
+    const int reflex_vram_only   = std::clamp(hdr.value("reflex_vram_only", 0), 0, 2);
 
     if (cancel_flag.load(std::memory_order_acquire)) {
         return safe_dump({{"status", "cancelled"}, {"seq", frame_seq}});
@@ -2458,19 +2459,24 @@ std::string Dsv41HttpServer::handle_seawander_stream_frame(
             float orig_ts;
             int orig_mk;
             int orig_gc;
+            int orig_vo;
             bool changed_ts = false;
             bool changed_gc = false;
-            ReflexTuneGuard(Dsv41Engine& e, float ts, int mk, int gc)
-                : eng(e), orig_ts(e.moe_tail_skip_frac()), orig_mk(e.moe_tail_min_keep()), orig_gc(e.ghost_cold_mode()) {
-                if (ts > 0.0f) { eng.set_moe_tail_skip(ts, mk); changed_ts = true; }
+            bool changed_vo = false;
+            ReflexTuneGuard(Dsv41Engine& e, float ts, int mk, int gc, int vo)
+                : eng(e), orig_ts(e.moe_tail_skip_frac()), orig_mk(e.moe_tail_min_keep()),
+                  orig_gc(e.ghost_cold_mode()), orig_vo(e.moe_vram_only()) {
+                if (ts > 0.0f || mk != orig_mk) { eng.set_moe_tail_skip(ts, mk); changed_ts = true; }
                 if (gc != 0) { eng.set_ghost_cold_mode(gc); changed_gc = true; }
+                if (vo != orig_vo) { eng.set_moe_vram_only(vo); changed_vo = true; }
             }
             void restore_now() {
+                if (changed_vo) { eng.set_moe_vram_only(orig_vo); changed_vo = false; }
                 if (changed_ts) { eng.set_moe_tail_skip(orig_ts, orig_mk); changed_ts = false; }
                 if (changed_gc) { eng.set_ghost_cold_mode(orig_gc); changed_gc = false; }
             }
             ~ReflexTuneGuard() { restore_now(); }
-        } rtg(engine_, reflex_tail_skip, reflex_min_keep, reflex_ghost_cold);
+        } rtg(engine_, reflex_tail_skip, reflex_min_keep, reflex_ghost_cold, reflex_vram_only);
 
         const auto t_pf0 = std::chrono::steady_clock::now();
         std::vector<float> logits;
@@ -3133,6 +3139,10 @@ void Dsv41HttpServer::run() {
                 engine_.set_moe_tail_skip(f, mk);
                 engine_.clear_prefix_cache();
             }
+            if (body.contains("moe_vram_only") && body["moe_vram_only"].is_number_integer()) {
+                engine_.set_moe_vram_only(std::clamp(body["moe_vram_only"].get<int>(), 0, 2));
+                engine_.clear_prefix_cache();
+            }
             if (body.contains("ar_bf16") && body["ar_bf16"].is_boolean()) {
                 engine_.set_tp4_ar_bf16(body["ar_bf16"].get<bool>());
             }
@@ -3182,7 +3192,7 @@ void Dsv41HttpServer::run() {
             {"tree_max_nodes", tree_max_nodes_.load(std::memory_order_relaxed)},
             {"dspark_conf_th", engine_.options().dspark_conf_threshold},
             {"dspark_cum_th", engine_.dspark_cum_threshold()},
-            {"moe_tail_skip", engine_.moe_tail_skip_frac()},
+            {"moe_tail_skip", engine_.moe_tail_skip_frac()}, {"moe_vram_only", engine_.moe_vram_only()},
             {"moe_min_keep", engine_.moe_tail_min_keep()},
             {"ar_bf16", engine_.tp4_ar_bf16()},
             {"ar_int16", engine_.tp4_ar_int16()},

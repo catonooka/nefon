@@ -620,6 +620,7 @@ void Dsv41DeviceWorkspace::init_dev_moe() {
     HF_CUDA_CHECK(cudaHostAlloc(&h_tail_skip, sizeof(TailSkipCfg), cudaHostAllocPortable));
     h_tail_skip->frac = 0.0f;
     h_tail_skip->min_keep = 4;
+    h_tail_skip->vram_only = 0;
     if (const char* ts = std::getenv("NEFON_DSV41_MOE_TAIL_SKIP"); ts && ts[0] != '\0') {
         h_tail_skip->frac = std::clamp(static_cast<float>(std::atof(ts)), 0.0f, 0.40f);
     }
@@ -3908,7 +3909,9 @@ __global__ void k_dsv41_moe_route(
     float routed_scale,
     int T, int E, int top_k,
     int32_t* __restrict__ out_idx,           // [T, top_k]
-    float* __restrict__ out_w                // [T, top_k]
+    float* __restrict__ out_w,               // [T, top_k]
+    const uint8_t* __restrict__ is_static,   // [E] optional per-layer static VRAM mask (bit 1 = globally static across TP4)
+    const Dsv41DeviceWorkspace::TailSkipCfg* __restrict__ d_tail_skip
 ) {
     const int t = blockIdx.x;
     if (t >= T) return;
@@ -3916,12 +3919,27 @@ __global__ void k_dsv41_moe_route(
     const half* srow = scores_raw + static_cast<size_t>(t) * E;
     const float* bptr = (bias_vl && is_vis && is_vis[t]) ? bias_vl : bias;
 
+    const int vo_mode = (d_tail_skip != nullptr && is_static != nullptr) ? d_tail_skip->vram_only : 0;
+    bool mask_vram = (vo_mode > 0);
+    int eff_top_k = top_k;
+    if (mask_vram) {
+        if (vo_mode >= 2 && d_tail_skip->min_keep > 0 && d_tail_skip->min_keep < top_k) {
+            eff_top_k = d_tail_skip->min_keep;
+        }
+        const int n_stat0 = __syncthreads_count(tid < E && (is_static[tid] & 2u) != 0u);
+        const int n_stat1 = __syncthreads_count((tid + 256) < E && (is_static[tid + 256] & 2u) != 0u);
+        if (n_stat0 + n_stat1 < eff_top_k) {
+            mask_vram = false;
+            eff_top_k = top_k;
+        }
+    }
+
     // 1 CTA per token, up to 384 experts -> each thread handles up to 2 experts in registers!
     float sc[2] = {-1e30f, -1e30f};
     float bs[2] = {-1e30f, -1e30f};
     for (int j = 0; j < 2; ++j) {
         const int e = tid + j * 256;
-        if (e < E) {
+        if (e < E && (!mask_vram || (is_static[e] & 2u) != 0u)) {
             const float v = __half2float(srow[e]);
             const float sp = (v > 20.0f) ? v : log1pf(expf(v));
             sc[j] = sqrtf(fmaxf(sp, 0.0f));
@@ -3934,7 +3952,7 @@ __global__ void k_dsv41_moe_route(
     __shared__ int s_idx[256];
     float w_sel[8];
     float wsum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
+    for (int k = 0; k < eff_top_k; ++k) {
         const bool pick1 = (bs[1] > bs[0]);
         s_bval[tid] = pick1 ? bs[1] : bs[0];
         s_raw[tid]  = pick1 ? sc[1] : sc[0];
@@ -3963,8 +3981,12 @@ __global__ void k_dsv41_moe_route(
     }
     if (tid == 0) {
         const float norm = routed_scale / (wsum + 1e-20f);
-        for (int k = 0; k < top_k; ++k) {
+        for (int k = 0; k < eff_top_k; ++k) {
             out_w[static_cast<size_t>(t) * top_k + k] = w_sel[k] * norm;
+        }
+        for (int k = eff_top_k; k < top_k; ++k) {
+            out_idx[static_cast<size_t>(t) * top_k + k] = -1;
+            out_w[static_cast<size_t>(t) * top_k + k] = 0.0f;
         }
     }
 }
@@ -4022,7 +4044,8 @@ void launch_dsv41_moe_route(
     const float* d_gate_bias, float routed_scale,
     int T, int H, int E, int top_k,
     int32_t* d_topk_idx, float* d_topk_w, half* d_scores_f16_scratch, cudaStream_t stream,
-    const float* d_gate_bias_vl, const uint8_t* d_is_vision_tok
+    const float* d_gate_bias_vl, const uint8_t* d_is_vision_tok,
+    const uint8_t* d_is_static, const Dsv41DeviceWorkspace::TailSkipCfg* d_tail_skip
 ) {
     if (T <= 0) return;
     if (T == 1 && (H & 7) == 0) {
@@ -4040,7 +4063,7 @@ void launch_dsv41_moe_route(
     }
     k_dsv41_moe_route<<<T, 256, 0, stream>>>(
         d_scores_f16_scratch, d_gate_bias, d_gate_bias_vl, d_is_vision_tok,
-        routed_scale, T, E, top_k, d_topk_idx, d_topk_w);
+        routed_scale, T, E, top_k, d_topk_idx, d_topk_w, d_is_static, d_tail_skip);
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
 

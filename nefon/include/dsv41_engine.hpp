@@ -343,6 +343,8 @@ public:
     void set_moe_tail_skip(float frac, int min_keep);
     float moe_tail_skip_frac() const { return (!ws_.empty() && ws_[0].h_tail_skip) ? ws_[0].h_tail_skip->frac : 0.0f; }
     int moe_tail_min_keep() const { return (!ws_.empty() && ws_[0].h_tail_skip) ? ws_[0].h_tail_skip->min_keep : 4; }
+    void set_moe_vram_only(int mode);
+    int moe_vram_only() const { return (!ws_.empty() && ws_[0].h_tail_skip) ? ws_[0].h_tail_skip->vram_only : 0; }
     bool tp4_ar_bf16() const { return tp4_comm_.ar_bf16(); }
     void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }
     bool tp4_ar_int16() const { return tp4_comm_.ar_int16(); }

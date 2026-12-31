@@ -2097,6 +2097,17 @@ void Dsv41Engine::set_moe_tail_skip(float frac, int min_keep) {
     }
 }
 
+void Dsv41Engine::set_moe_vram_only(int mode) {
+    const int m = std::clamp(mode, 0, 2);
+    for (size_t r = 0; r < ws_.size(); ++r) {
+        if (!ws_[r].dev_moe_ready || !ws_[r].d_tail_skip || !ws_[r].h_tail_skip) continue;
+        HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
+        ws_[r].h_tail_skip->vram_only = m;
+        HF_CUDA_CHECK(cudaMemcpy(ws_[r].d_tail_skip, ws_[r].h_tail_skip,
+                                 sizeof(Dsv41DeviceWorkspace::TailSkipCfg), cudaMemcpyHostToDevice));
+    }
+}
+
 void Dsv41Engine::pull_dev_moe_hits_tp4() {
     if (!weights_.is_tp() || ws_.empty() || !ws_[0].dev_moe_ready) return;
     constexpr int kML = Dsv41GpuExpertLru::kMaxLayers;
@@ -2433,7 +2444,7 @@ void Dsv41Engine::run_layer_range_tp4(
                     launch_dsv41_hc_pre_comb_rmsnorm(b.h, b.a_pre, b.a_comb, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, ws_[r].moe_x_exp, s);
                     launch_dsv41_moe_route(ws_[r].cublas, ws_[r].moe_x_exp, lw.gate_weight, eff_gb, cfg.routed_scaling_factor,
                                            T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, b.moe_sc, s,
-                                           eff_gbvl, has_vis_toks_ ? b.d_is_vis : nullptr);
+                                           eff_gbvl, has_vis_toks_ ? b.d_is_vis : nullptr, (ws_[r].d_expert_is_static ? (ws_[r].d_expert_is_static + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts) : nullptr), ws_[r].d_tail_skip);
                 }
                 if (g_ok) {
                     if (lw.wq_a.bits == lw.wkv.bits && (lw.wq_a.bits == 4 || lw.wq_a.bits == 5 || lw.wq_a.bits == 6)) {
@@ -2817,7 +2828,8 @@ void Dsv41Engine::run_layer_range_tp4(
                                               reinterpret_cast<float*>(ws_[r].exl3_scratch));
                     launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, b.x_f16, s);
                     launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, lw.gate_weight, eff_gb, cfg.routed_scaling_factor,
-                                           T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s);
+                                           T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s,
+                                           nullptr, nullptr, (ws_[r].d_expert_is_static ? (ws_[r].d_expert_is_static + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts) : nullptr), ws_[r].d_tail_skip);
                     if (has_any_routed) {
                         // Resolve before shared expert so ev_resolve + cold-expert PCIe DMA overlap
                         // with BOTH shared expert (~45 us/layer) and moe_buckets!
@@ -2856,7 +2868,7 @@ void Dsv41Engine::run_layer_range_tp4(
                 launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, T, H, hc, nullptr, b.x_f16, s);
                 launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, lw.gate_weight, eff_gb, cfg.routed_scaling_factor,
                                        T, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s,
-                                       eff_gbvl, has_vis_toks_ ? b.d_is_vis : nullptr);
+                                       eff_gbvl, has_vis_toks_ ? b.d_is_vis : nullptr, (ws_[r].d_expert_is_static ? (ws_[r].d_expert_is_static + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts) : nullptr), ws_[r].d_tail_skip);
                 if (r == 0 && record_pf_hist_ && ws_[0].d_pf_hist) {
                     launch_dsv41_accum_pf_hist(b.moe_idx, T, cfg.num_experts_per_tok, cfg.n_routed_experts,
                                                ws_[0].d_pf_hist + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts, s);
@@ -4845,7 +4857,8 @@ void Dsv41Engine::decode_batch_tp4(
                                               reinterpret_cast<float*>(ws_[r].exl3_scratch));
                     launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, B, H, hc, nullptr, b.x_f16, s);
                     launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
-                                           B, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s);
+                                           B, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s,
+                                           nullptr, nullptr, (ws_[r].d_expert_is_static ? (ws_[r].d_expert_is_static + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts) : nullptr), ws_[r].d_tail_skip);
                     if (has_any_routed) {
                         launch_dsv41_moe_dev_resolve(ws_[r], lw, false, 0, b.x_f16, b.moe_idx, b.moe_w,
                                                      B, H, inter_r, cfg.num_experts_per_tok, s);
@@ -4871,7 +4884,8 @@ void Dsv41Engine::decode_batch_tp4(
                                           reinterpret_cast<float*>(ws_[r].exl3_scratch));
                 launch_dsv41_hc_pre_rmsnorm(b.h, b.a_pre, lw.ffn_norm, cfg.rms_norm_eps, B, H, hc, nullptr, b.x_f16, s);
                 launch_dsv41_moe_route(ws_[r].cublas, b.x_f16, lw.gate_weight, lw.gate_bias, cfg.routed_scaling_factor,
-                                       B, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s);
+                                       B, H, cfg.n_routed_experts, cfg.num_experts_per_tok, b.moe_idx, b.moe_w, b.moe_sc, s,
+                                       nullptr, nullptr, (ws_[r].d_expert_is_static ? (ws_[r].d_expert_is_static + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts) : nullptr), ws_[r].d_tail_skip);
                 launch_dsv41_moe_forward_dev(ws_[r], lw, false, 0, b.x_f16, b.moe_idx, b.moe_w, B, H,
                                              inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, b.y_f32, s);
             }
@@ -5602,7 +5616,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                 if (do_pg_d) {
                     launch_dsv41_hc_pre_comb_rmsnorm(gb.h, gb.a_pre, gb.a_comb, lw.ffn_norm, cfg.rms_norm_eps, M_pad, H, hc, ws_[r].moe_x_exp, s);
                     launch_dsv41_moe_route(ws_[r].cublas, ws_[r].moe_x_exp, lw.gate_weight, eff_gb_d, cfg.routed_scaling_factor,
-                                           M_pad, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, gb.moe_sc, s);
+                                           M_pad, H, cfg.n_routed_experts, cfg.num_experts_per_tok, ws_[r].d_pg_idx, ws_[r].d_pg_w, gb.moe_sc, s,
+                                           nullptr, nullptr, (ws_[r].d_expert_is_static ? (ws_[r].d_expert_is_static + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts) : nullptr), ws_[r].d_tail_skip);
                 }
                 if (M_pad <= 8 && lw.wq_a.bits == lw.wkv.bits && (lw.wq_a.bits == 4 || lw.wq_a.bits == 5 || lw.wq_a.bits == 6)) {
                     Exl3MultiProj6 mp; mp.count = 2;
@@ -5889,7 +5904,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                                               reinterpret_cast<float*>(ws_[r].exl3_scratch));
                     launch_dsv41_hc_pre_rmsnorm(gb.h, gb.a_pre, lw.ffn_norm, cfg.rms_norm_eps, M_pad, H, hc, nullptr, gb.x_f16, s);
                     launch_dsv41_moe_route(ws_[r].cublas, gb.x_f16, lw.gate_weight, eff_gb_d, cfg.routed_scaling_factor,
-                                           M_pad, H, cfg.n_routed_experts, cfg.num_experts_per_tok, gb.moe_idx, gb.moe_w, gb.moe_sc, s);
+                                           M_pad, H, cfg.n_routed_experts, cfg.num_experts_per_tok, gb.moe_idx, gb.moe_w, gb.moe_sc, s,
+                                           nullptr, nullptr, (ws_[r].d_expert_is_static ? (ws_[r].d_expert_is_static + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts) : nullptr), ws_[r].d_tail_skip);
                     if (has_any_routed) {
                         launch_dsv41_moe_dev_resolve(ws_[r], lw, false, 0, gb.x_f16, gb.moe_idx, gb.moe_w,
                                                      M_pad, H, inter_r, cfg.num_experts_per_tok, s);
@@ -6065,7 +6081,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                                           reinterpret_cast<float*>(ws_[r].exl3_scratch));
                 launch_dsv41_hc_pre_rmsnorm(gb.h, gb.a_pre, lw.ffn_norm, cfg.rms_norm_eps, M_pad, H, hc, nullptr, gb.x_f16, s);
                 launch_dsv41_moe_route(ws_[r].cublas, gb.x_f16, lw.gate_weight, eff_gb_d, cfg.routed_scaling_factor,
-                                       M_pad, H, cfg.n_routed_experts, cfg.num_experts_per_tok, gb.moe_idx, gb.moe_w, gb.moe_sc, s);
+                                       M_pad, H, cfg.n_routed_experts, cfg.num_experts_per_tok, gb.moe_idx, gb.moe_w, gb.moe_sc, s,
+                                       nullptr, nullptr, (ws_[r].d_expert_is_static ? (ws_[r].d_expert_is_static + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts) : nullptr), ws_[r].d_tail_skip);
                 launch_dsv41_moe_forward_dev(ws_[r], lw, false, 0, gb.x_f16, gb.moe_idx, gb.moe_w, M_pad, H,
                                              inter_r, cfg.num_experts_per_tok, cfg.swiglu_limit, gb.y_f32, s);
             }
@@ -7301,7 +7318,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 ? core_sidecar_.layer_dev(r, li)->gate_bias_vl : lw.gate_bias_vl;
             launch_dsv41_moe_route(ws_[r].cublas, gb.x_f16, lw.gate_weight, eff_gb_p, cfg.routed_scaling_factor,
                                    M_cur, H, cfg.n_routed_experts, cfg.num_experts_per_tok, gb.moe_idx, gb.moe_w, gb.moe_sc, s,
-                                   eff_gbvl_p, any_vis_batch ? gb.d_is_vis : nullptr);
+                                   eff_gbvl_p, any_vis_batch ? gb.d_is_vis : nullptr, (ws_[r].d_expert_is_static ? (ws_[r].d_expert_is_static + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts) : nullptr), ws_[r].d_tail_skip);
             if (r == 0 && any_l21 && ws_[0].d_pf_hist) {
                 launch_dsv41_accum_pf_hist(gb.moe_idx, M_cur, cfg.num_experts_per_tok, cfg.n_routed_experts,
                                            ws_[0].d_pf_hist + static_cast<size_t>(li) * Dsv41GpuExpertLru::kMaxExperts, s);

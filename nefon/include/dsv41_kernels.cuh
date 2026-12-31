@@ -281,6 +281,7 @@ struct Dsv41DeviceWorkspace {
     struct TailSkipCfg {
         float   frac = 0.0f;      // 0 = disabled (exact); >0 skips cold-only tail experts w < frac*sum_w
         int32_t min_keep = 4;     // always keep at least top-min_keep experts per token
+        int32_t vram_only = 0;    // 0 = exact all-experts; 1 = top-k strictly in globally-static VRAM (is_static&2); 2 = top-min_keep in VRAM
     };
     TailSkipCfg*     d_tail_skip = nullptr;       // [1] constant addr for CUDA-Graph-safe cold-tail skip
     TailSkipCfg*     h_tail_skip = nullptr;       // pinned [1]
@@ -679,7 +680,9 @@ void launch_dsv41_moe_route(
     half* d_scores_f16_scratch,  // [T, E]
     cudaStream_t stream,
     const float* d_gate_bias_vl = nullptr,   // [E] optional vision router bias
-    const uint8_t* d_is_vision_tok = nullptr // [T] optional 1=vision, 0=text
+    const uint8_t* d_is_vision_tok = nullptr,// [T] optional 1=vision, 0=text
+    const uint8_t* d_is_static = nullptr,    // [E] optional per-layer static mask (bit 1 = globally static VRAM across TP4)
+    const Dsv41DeviceWorkspace::TailSkipCfg* d_tail_skip = nullptr // [1] CUDA-Graph-safe vram_only router mask
 );
 
 // Full MoE forward (Shared + Routed across VRAM resident & Pinned-Host cold experts via pipelined DMA ring!)
