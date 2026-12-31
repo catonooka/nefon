@@ -340,6 +340,7 @@ Dsv41EncodedPrompt encode_openai_request(
 
     const std::string req_model = body.value("model", "");
     if ((req_model.size() >= 8 && req_model.compare(req_model.size() - 8, 8, "-instant") == 0) ||
+        (req_model.size() >= 10 && req_model.compare(req_model.size() - 10, 10, "-seawander") == 0) ||
         (req_model.size() >= 4 && req_model.compare(req_model.size() - 4, 4, "-cua") == 0)) {
         enable_thinking = false;
     } else if (req_model.size() >= 5 && req_model.compare(req_model.size() - 5, 5, "-fast") == 0) {
@@ -2342,7 +2343,11 @@ void Dsv41HttpServer::run() {
         if (engine_.paged_kv_enabled()) { feats.push_back("paged_fp4_kv"); feats.push_back("cow_fork"); }
         feats.push_back("dsml_trie_drafter");
         feats.push_back("streaming_tool_calls");
-        if (vision_available_) feats.push_back("parallel_4gpu_vision");
+        if (vision_available_) {
+            feats.push_back("parallel_4gpu_vision");
+            feats.push_back("seawander_vision_fastpath");
+        }
+        feats.push_back("auto_cot");
         json j = {
             {"status", "ok"},
             {"engine", "nefon-dsv41"},

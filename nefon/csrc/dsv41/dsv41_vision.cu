@@ -889,12 +889,12 @@ Dsv41VisionConfig Dsv41VisionEncoder::effective_config_for_detail(
     lo.reserve(detail.size());
     for (unsigned char c : detail) lo.push_back(static_cast<char>(std::tolower(c)));
     if (lo == "low") {
-        // CUA-01 fast System-1 screen tick: <= 384 vision tokens, skip OCR upscale (~3-4x faster prefill!)
+        // SeaWander fast System-1 screen tick: <= 384 vision tokens, skip OCR upscale (~3-4x faster prefill!)
         eff.max_image_tokens = std::min(base_cfg.max_image_tokens, 384);
         eff.min_pixels = std::min(base_cfg.min_pixels, 147968);
         allow_ocr = false;
     } else if (lo == "medium") {
-        // CUA-01 balanced Set-of-Mark web frame: <= 768 vision tokens, skip OCR upscale
+        // SeaWander balanced Set-of-Mark web frame: <= 768 vision tokens, skip OCR upscale
         eff.max_image_tokens = std::min(base_cfg.max_image_tokens, 768);
         allow_ocr = false;
     } else if (lo == "high") {
@@ -925,8 +925,8 @@ Dsv41ImagePlan Dsv41VisionEncoder::plan_image_file(
         }
     }
 
-    // [E4 + CUA-01] Detail-Aware & Text-Edge-Aware Dynamic Hi-Res Resize:
-    // - detail="low" / "medium": fast single-pass CUA mode (skips 2nd ffmpeg stroke-check & upscale!).
+    // [E4 + SeaWander] Detail-Aware & Text-Edge-Aware Dynamic Hi-Res Resize:
+    // - detail="low" / "medium": fast single-pass SeaWander mode (skips 2nd ffmpeg stroke-check & upscale!).
     // - detail="auto" / "high": dense small-font text screenshots with sharp 1px RGB strokes get
     //   Lanczos Super-Res (up to 2.0M px, capped inside max_image_tokens) so tiny digits/code stay crisp!
     bool detail_allows_ocr = true;

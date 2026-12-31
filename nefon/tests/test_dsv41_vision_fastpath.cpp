@@ -81,7 +81,7 @@ static std::vector<uint8_t> make_bmp_header(int32_t w, int32_t h) {
 }
 
 int main() {
-    std::printf("=== Dsv41Vision CUA Fast-Path Unit Tests ===\n");
+    std::printf("=== Dsv41Vision SeaWander Fast-Path & Auto-CoT Unit Tests ===\n");
 
     // 1. Native header dimension sniffing (PNG / JPEG / WebP / BMP / invalid)
     int w = 0, h = 0;
