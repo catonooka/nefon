@@ -205,6 +205,14 @@ private:
         const uint8_t* img_bytes,
         size_t img_len
     );
+    std::string handle_seawander_video_ingest(
+        const std::string& conn_id,
+        const nlohmann::json& hdr,
+        const uint8_t* img_bytes,
+        size_t img_len
+    );
+    std::string handle_seawander_video_query(const nlohmann::json& body);
+    std::string handle_seawander_video_state(const std::string& session_id);
     std::string handle_seawander_stream_frame(
         const std::string& conn_id,
         const nlohmann::json& hdr,

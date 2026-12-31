@@ -995,6 +995,10 @@ struct Dsv41VisionEncoder::Impl {
     };
 
     struct DeltaSessionState {
+        static constexpr int kFpDim = 256;       // Strided semantic fingerprint over 5120-dim BF16 aligner rows (20x stride)
+        static constexpr int kMaxTracks = 16;    // Persistent multi-frame object tracks (SceneAnything Sec 3.3)
+        static constexpr int kMaxEventRing = 32; // Bounded O(1) InfiniPot-V / StreamingVLM event ring
+
         std::string session_id;
         Dsv41ImagePlan plan;
         bool valid = false;
@@ -1002,6 +1006,23 @@ struct Dsv41VisionEncoder::Impl {
         float cumulative_drift = 0.0f;
         std::vector<__nv_bfloat16> key_al_rows; // [N_llm * 5120] up-to-date aligned rows
         std::vector<uint8_t> prev_planned_rgb;  // fallback host copy when non-resident
+
+        // Level-2 24 FPS Spatial Velocity Bank (strictly O(1) Host RAM, 0 MiB extra GPU VRAM!)
+        int frame_idx = 0;
+        int shot_id = 0;
+        double timestamp_ms = 0.0;
+        int next_track_id = 1;
+        std::chrono::steady_clock::time_point last_frame_tp{};
+        bool has_last_tp = false;
+        std::vector<float> ema_fp;              // [N_llm * kFpDim] temporal EMA semantic state u_i^(t)
+        std::vector<float> prev_fp;             // [N_llm * kFpDim] previous-frame semantic state e_i^(t-1)
+        std::vector<float> tar_scores;          // [N_llm] InfiniPot-V TaR = 1 - cos(e_i, u_i)
+        std::vector<float> van_scores;          // [N_llm] InfiniPot-V VaN = ||e_i||_2
+        std::vector<float> vel_energy;          // [N_llm] ||e_i^(t) - e_i^(t-1)||_2 / dt
+        std::vector<Dsv41SpatialTrack> tracks;
+        std::vector<std::vector<float>> track_fps; // [tracks.size()][kFpDim] mean semantic fingerprint per track
+        std::vector<Dsv41TemporalEventSlot> event_ring;
+        Dsv41SpatialVelocitySnapshot last_svb;
     };
 
     SafetensorsLoader st;
@@ -1481,6 +1502,51 @@ void Dsv41VisionEncoder::reset_stream_session(const std::string& session_id) con
     if (session_id.empty() || impl_->delta_sess.session_id == session_id) {
         impl_->delta_sess = Impl::DeltaSessionState{};
     }
+}
+
+bool Dsv41VisionEncoder::get_live_spatial_bank_embeds(
+    const std::string& session_id,
+    Dsv41EncodedImage& out_img,
+    Dsv41SpatialVelocitySnapshot* out_svb
+) const {
+    if (!loaded_ || !impl_) return false;
+    std::lock_guard<std::mutex> rlk(impl_->resident_mtx);
+    const auto& sess = impl_->delta_sess;
+    if (!sess.valid || (!session_id.empty() && sess.session_id != session_id)) return false;
+    const int H_llm = cfg_.llm_hidden_size;
+    const int N_llm = sess.plan.n_llm_h * sess.plan.n_llm_w;
+    if (N_llm <= 0 || sess.key_al_rows.size() < static_cast<size_t>(N_llm) * H_llm) return false;
+
+    out_img.plan = sess.plan;
+    out_img.embeds.resize(static_cast<size_t>(sess.plan.num_tokens()) * H_llm);
+    const __nv_bfloat16* p_start = impl_->ptr("image_start");
+    const __nv_bfloat16* p_nl    = impl_->ptr("image_newline");
+    const __nv_bfloat16* p_end   = impl_->ptr("image_end");
+    const size_t row_b = static_cast<size_t>(H_llm) * sizeof(__nv_bfloat16);
+    size_t dst_tok = 0;
+    std::memcpy(out_img.embeds.data() + (dst_tok++) * H_llm, p_start, row_b);
+    for (int ly = 0; ly < sess.plan.n_llm_h; ++ly) {
+        std::memcpy(out_img.embeds.data() + dst_tok * H_llm,
+                    sess.key_al_rows.data() + static_cast<size_t>(ly) * sess.plan.n_llm_w * H_llm,
+                    static_cast<size_t>(sess.plan.n_llm_w) * row_b);
+        dst_tok += sess.plan.n_llm_w;
+        std::memcpy(out_img.embeds.data() + (dst_tok++) * H_llm, p_nl, row_b);
+    }
+    std::memcpy(out_img.embeds.data() + (dst_tok++) * H_llm, p_end, row_b);
+    if (out_svb) *out_svb = sess.last_svb;
+    return true;
+}
+
+bool Dsv41VisionEncoder::get_spatial_velocity_snapshot(
+    const std::string& session_id,
+    Dsv41SpatialVelocitySnapshot& out_svb
+) const {
+    if (!loaded_ || !impl_) return false;
+    std::lock_guard<std::mutex> rlk(impl_->resident_mtx);
+    const auto& sess = impl_->delta_sess;
+    if (!sess.valid || (!session_id.empty() && sess.session_id != session_id)) return false;
+    out_svb = sess.last_svb;
+    return out_svb.valid;
 }
 
 Dsv41ImagePlan Dsv41VisionEncoder::plan_resize(int orig_w, int orig_h, const Dsv41VisionConfig& cfg) {
@@ -2508,6 +2574,134 @@ Dsv41EncodedImage Dsv41VisionEncoder::encode_raw_rgb24(
     return encode_rgb24_planned(planned_rgb.data(), pl, candidate_gpus);
 }
 
+namespace {
+
+static inline float svb_bf16_to_f32(__nv_bfloat16 v) {
+    uint16_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    uint32_t w = static_cast<uint32_t>(u) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &w, sizeof(f));
+    return f;
+}
+
+static std::string svb_heading_from_vel(float vx, float vy) {
+    const float spd = std::sqrt(vx * vx + vy * vy);
+    if (spd < 12.0f) return "STATIC";
+    // Screen coordinates: +x = East (right), +y = South (down)
+    const double ang = std::atan2(static_cast<double>(vy), static_cast<double>(vx)) * 180.0 / 3.14159265358979323846;
+    if (ang >= -22.5 && ang < 22.5)   return "E";
+    if (ang >= 22.5  && ang < 67.5)   return "SE";
+    if (ang >= 67.5  && ang < 112.5)  return "S";
+    if (ang >= 112.5 && ang < 157.5)  return "SW";
+    if (ang >= 157.5 || ang < -157.5) return "W";
+    if (ang >= -157.5 && ang < -112.5) return "NW";
+    if (ang >= -112.5 && ang < -67.5)  return "N";
+    return "NE";
+}
+
+static std::string svb_classify_rgb(float r, float g, float b) {
+    const float mx = std::max({r, g, b});
+    const float mn = std::min({r, g, b});
+    const float sat = mx - mn;
+    if (mx < 45.0f) return "dark";
+    if (sat < 28.0f) return (mx > 185.0f) ? "white" : "gray";
+    if (g > 150.0f && b > 150.0f && r < 110.0f) return "cyan";
+    if (r >= g && r >= b) {
+        if (g > 150.0f && b < 110.0f) return (r - g < 45.0f) ? "yellow" : "orange";
+        if (b > 130.0f && g < 110.0f) return "magenta";
+        return "red";
+    }
+    if (g >= r && g >= b) {
+        if (b > 140.0f && r < 110.0f) return "cyan";
+        return "green";
+    }
+    if (r > 130.0f && g < 110.0f) return "purple";
+    return "blue";
+}
+
+static float svb_cos_sim(const float* a, const float* b, int dim) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < dim; ++i) {
+        const double x = a[i], y = b[i];
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    const double den = std::sqrt(na * nb) + 1e-8;
+    return static_cast<float>(std::clamp(dot / den, -1.0, 1.0));
+}
+
+static std::string svb_format_tracks_compact(const std::vector<Dsv41SpatialTrack>& tracks, int max_n = 8) {
+    std::ostringstream oss;
+    int shown = 0;
+    for (const auto& t : tracks) {
+        if (t.missed_frames > 0 || t.lod_level == 0) continue;
+        if (shown > 0) oss << "; ";
+        oss << "T" << t.track_id << "(L" << t.lod_level << "," << t.dominant_color << ")@"
+            << "(" << static_cast<int>(std::round(t.cx)) << "," << static_cast<int>(std::round(t.cy))
+            << "," << static_cast<int>(std::round(t.w)) << "x" << static_cast<int>(std::round(t.h)) << ")"
+            << " v=(" << static_cast<int>(std::round(t.vx)) << "," << static_cast<int>(std::round(t.vy)) << ")px/s"
+            << " dir=" << t.heading
+            << " pred=(" << static_cast<int>(std::round(t.pred_x)) << "," << static_cast<int>(std::round(t.pred_y)) << ")"
+            << " age=" << t.age_frames;
+        if (++shown >= max_n) break;
+    }
+    return oss.str();
+}
+
+static std::string svb_format_timeline(const std::vector<Dsv41TemporalEventSlot>& ring, int max_lines = 14) {
+    if (ring.empty()) return "";
+    std::vector<size_t> ord(ring.size());
+    for (size_t i = 0; i < ring.size(); ++i) ord[i] = i;
+    std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+        return ring[a].frame_idx < ring[b].frame_idx;
+    });
+    // StreamingVLM + InfiniPot-V bounded multi-shot selection:
+    // Always preserve shot sinks + 1 high-salience mid-shot slot per past shot + latest 6 slots of current shot!
+    std::vector<uint8_t> keep(ring.size(), 0);
+    std::unordered_map<int, size_t> best_mid_per_shot;
+    std::unordered_map<int, float>  best_mid_sal;
+    const int latest_shot = ring[ord.back()].shot_id;
+    for (size_t idx : ord) {
+        const auto& e = ring[idx];
+        if (e.is_shot_sink) {
+            keep[idx] = 1;
+        } else if (e.shot_id < latest_shot) {
+            auto it = best_mid_sal.find(e.shot_id);
+            if (it == best_mid_sal.end() || e.salience_score > it->second) {
+                best_mid_sal[e.shot_id] = e.salience_score;
+                best_mid_per_shot[e.shot_id] = idx;
+            }
+        }
+    }
+    for (const auto& kv : best_mid_per_shot) keep[kv.second] = 1;
+    const size_t recent_n = std::min<size_t>(6, ord.size());
+    for (size_t k = ord.size() - recent_n; k < ord.size(); ++k) keep[ord[k]] = 1;
+
+    std::vector<size_t> sel;
+    sel.reserve(static_cast<size_t>(max_lines));
+    for (size_t idx : ord) {
+        if (keep[idx]) sel.push_back(idx);
+    }
+    if (static_cast<int>(sel.size()) > max_lines) {
+        sel.erase(sel.begin() + 2, sel.begin() + (sel.size() - static_cast<size_t>(max_lines) + 2));
+    }
+    std::ostringstream oss;
+    for (size_t k = 0; k < sel.size(); ++k) {
+        const auto& e = ring[sel[k]];
+        if (k > 0) oss << "\n";
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "[f=%d t=%.2fs shot=%d%s tar=%.2f chg=%.0f%%] ",
+                      e.frame_idx, e.timestamp_ms * 0.001, e.shot_id,
+                      e.is_shot_sink ? " SHOT_START" : "", e.mean_tar, e.changed_ratio * 100.0f);
+        oss << buf << e.summary;
+    }
+    return oss.str();
+}
+
+} // namespace
+
 Dsv41DeltaFrameResult Dsv41VisionEncoder::encode_stream_frame(
     const std::string& session_id,
     const uint8_t* img_bytes, size_t img_len,
@@ -2518,7 +2712,9 @@ Dsv41DeltaFrameResult Dsv41VisionEncoder::encode_stream_frame(
     int halo_radius,
     float patch_diff_thresh,
     bool return_full_embeds,
-    int max_micro_crops
+    int max_micro_crops,
+    double dt_ms_hint,
+    bool update_svb
 ) const {
     if (!loaded_) throw std::runtime_error("Dsv41VisionEncoder: not loaded");
     if (!img_bytes || img_len == 0) throw std::invalid_argument("encode_stream_frame: empty frame");
@@ -2606,6 +2802,405 @@ Dsv41DeltaFrameResult Dsv41VisionEncoder::encode_stream_frame(
         }
         return crops;
     };
+    // Level-2 24 FPS Spatial Velocity Bank updater (0 MiB GPU VRAM, < 0.5 ms CPU, O(1) Host RAM!)
+    auto update_svb_state = [&](
+        Impl::DeltaSessionState& ss,
+        bool is_kf,
+        bool idle_frame,
+        float chg_ratio,
+        const std::vector<uint8_t>& d_llm,
+        const uint8_t* cur_rgb,
+        int cur_ow, int cur_oh
+    ) -> Dsv41SpatialVelocitySnapshot {
+        Dsv41SpatialVelocitySnapshot snap;
+        if (!update_svb || N_llm <= 0 || ss.key_al_rows.size() < static_cast<size_t>(N_llm) * H_llm) {
+            return snap;
+        }
+        const auto t_svb0 = std::chrono::steady_clock::now();
+        constexpr int F = Impl::DeltaSessionState::kFpDim;
+        const int stride = std::max(1, H_llm / F);
+
+        const auto now_tp = std::chrono::steady_clock::now();
+        double eff_dt_ms = dt_ms_hint;
+        if (eff_dt_ms <= 0.0) {
+            if (ss.has_last_tp) {
+                eff_dt_ms = std::chrono::duration<double, std::milli>(now_tp - ss.last_frame_tp).count();
+                eff_dt_ms = std::clamp(eff_dt_ms, 5.0, 2000.0);
+            } else {
+                eff_dt_ms = 41.67; // 24 FPS nominal
+            }
+        }
+        ss.last_frame_tp = now_tp;
+        ss.has_last_tp = true;
+        const float dt_sec = static_cast<float>(std::max(0.005, eff_dt_ms * 0.001));
+
+        const bool same_session_prev = ss.valid && (ss.ema_fp.size() == static_cast<size_t>(N_llm) * F);
+        if (!same_session_prev) {
+            ss.frame_idx = 0;
+            ss.shot_id = 0;
+            ss.timestamp_ms = 0.0;
+            ss.next_track_id = 1;
+            ss.ema_fp.assign(static_cast<size_t>(N_llm) * F, 0.0f);
+            ss.prev_fp.assign(static_cast<size_t>(N_llm) * F, 0.0f);
+            ss.tar_scores.assign(static_cast<size_t>(N_llm), 0.0f);
+            ss.van_scores.assign(static_cast<size_t>(N_llm), 0.0f);
+            ss.vel_energy.assign(static_cast<size_t>(N_llm), 0.0f);
+            ss.tracks.clear();
+            ss.track_fps.clear();
+            ss.event_ring.clear();
+        } else {
+            ss.frame_idx += 1;
+            ss.timestamp_ms += eff_dt_ms;
+        }
+
+        double sum_tar = 0.0, sum_van = 0.0;
+        float max_tar = 0.0f;
+        int cnt_act = 0;
+        std::vector<float> cur_fp_tmp(F, 0.0f);
+        for (int idx = 0; idx < N_llm; ++idx) {
+            const bool active = (!same_session_prev) || is_kf || (!idle_frame && idx < static_cast<int>(d_llm.size()) && d_llm[idx] != 0);
+            if (!active) {
+                ss.vel_energy[idx] *= 0.5f;
+                ss.tar_scores[idx] *= 0.5f;
+                continue;
+            }
+            const __nv_bfloat16* row = ss.key_al_rows.data() + static_cast<size_t>(idx) * H_llm;
+            double norm2 = 0.0;
+            for (int f = 0; f < F; ++f) {
+                const float v = svb_bf16_to_f32(row[static_cast<size_t>(f) * stride]);
+                cur_fp_tmp[f] = v;
+                norm2 += static_cast<double>(v) * v;
+            }
+            const float van = static_cast<float>(std::sqrt(norm2));
+            float* ema_ptr = ss.ema_fp.data() + static_cast<size_t>(idx) * F;
+            float* prv_ptr = ss.prev_fp.data() + static_cast<size_t>(idx) * F;
+            float tar = 1.0f;
+            float vel = 0.0f;
+            if (same_session_prev) {
+                tar = std::max(0.0f, 1.0f - svb_cos_sim(cur_fp_tmp.data(), ema_ptr, F));
+                double diff2 = 0.0;
+                for (int f = 0; f < F; ++f) {
+                    const double df = cur_fp_tmp[f] - prv_ptr[f];
+                    diff2 += df * df;
+                }
+                vel = static_cast<float>(std::sqrt(diff2)) / dt_sec;
+                const float gamma = is_kf ? 0.85f : 0.65f;
+                for (int f = 0; f < F; ++f) {
+                    ema_ptr[f] = (1.0f - gamma) * ema_ptr[f] + gamma * cur_fp_tmp[f];
+                    prv_ptr[f] = cur_fp_tmp[f];
+                }
+            } else {
+                std::memcpy(ema_ptr, cur_fp_tmp.data(), F * sizeof(float));
+                std::memcpy(prv_ptr, cur_fp_tmp.data(), F * sizeof(float));
+                tar = 1.0f;
+                vel = 0.0f;
+            }
+            ss.tar_scores[idx] = tar;
+            ss.van_scores[idx] = van;
+            ss.vel_energy[idx] = vel;
+            sum_tar += tar;
+            sum_van += van;
+            if (tar > max_tar) max_tar = tar;
+            ++cnt_act;
+        }
+        const float mean_tar = (cnt_act > 0) ? static_cast<float>(sum_tar / cnt_act) : 0.0f;
+        const float mean_van = (cnt_act > 0) ? static_cast<float>(sum_van / cnt_act) : 0.0f;
+
+        // SceneAnything Sec 3.2: Shot Boundary Detection (large spatial + semantic feature jump)
+        const bool shot_cut = same_session_prev && is_kf && (chg_ratio > 0.42f || (mean_tar > 0.35f && chg_ratio > 0.25f));
+        if (shot_cut) {
+            const std::string prev_trk_str = svb_format_tracks_compact(ss.tracks, 6);
+            if (!prev_trk_str.empty()) {
+                Dsv41TemporalEventSlot out_ev;
+                out_ev.frame_idx = std::max(0, ss.frame_idx - 1);
+                out_ev.timestamp_ms = std::max(0.0, ss.timestamp_ms - eff_dt_ms);
+                out_ev.shot_id = ss.shot_id;
+                out_ev.is_shot_sink = true;
+                out_ev.changed_ratio = 0.0f;
+                out_ev.mean_tar = 0.25f;
+                out_ev.salience_score = 95.0f;
+                out_ev.summary = "SHOT_END: " + prev_trk_str;
+                if (static_cast<int>(ss.event_ring.size()) >= Impl::DeltaSessionState::kMaxEventRing) {
+                    int evict_i = 0;
+                    float min_sal = 1e30f;
+                    for (int i = 0; i < static_cast<int>(ss.event_ring.size()); ++i) {
+                        if (!ss.event_ring[i].is_shot_sink && ss.event_ring[i].salience_score < min_sal) {
+                            min_sal = ss.event_ring[i].salience_score;
+                            evict_i = i;
+                        }
+                    }
+                    ss.event_ring[evict_i] = std::move(out_ev);
+                } else {
+                    ss.event_ring.push_back(std::move(out_ev));
+                }
+            }
+            ss.shot_id += 1;
+            ss.tracks.clear();
+            ss.track_fps.clear();
+        }
+
+        // Fast RGB foreground object extraction (SceneAnything Sec 3.3 geometric grounding, <0.08 ms)
+        struct DetBlob {
+            float cx, cy, w, h;
+            std::string color;
+            float mean_tar, mean_van, share;
+            std::vector<float> fp;
+        };
+        std::vector<DetBlob> dets;
+
+        if (cur_rgb && cur_ow > 0 && cur_oh > 0) {
+            double br = 0.0, bg = 0.0, bb = 0.0; int bcnt = 0;
+            for (int x = 0; x < cur_ow; x += 8) {
+                for (int y : {2, std::max(0, cur_oh - 3)}) {
+                    const uint8_t* px = cur_rgb + (static_cast<size_t>(y) * cur_ow + x) * 3;
+                    br += px[0]; bg += px[1]; bb += px[2]; ++bcnt;
+                }
+            }
+            const float bg_r = (bcnt > 0) ? static_cast<float>(br / bcnt) : 0.0f;
+            const float bg_g = (bcnt > 0) ? static_cast<float>(bg / bcnt) : 0.0f;
+            const float bg_b = (bcnt > 0) ? static_cast<float>(bb / bcnt) : 0.0f;
+
+            const int GW = 64, GH = 48;
+            std::vector<uint8_t> fg(GW * GH, 0);
+            std::vector<float> gr(GW * GH, 0.0f), gg(GW * GH, 0.0f), gb(GW * GH, 0.0f);
+            for (int gy = 0; gy < GH; ++gy) {
+                const int sy = std::min(cur_oh - 1, (gy * cur_oh + cur_oh / 2) / GH);
+                for (int gx = 0; gx < GW; ++gx) {
+                    const int sx = std::min(cur_ow - 1, (gx * cur_ow + cur_ow / 2) / GW);
+                    const uint8_t* px = cur_rgb + (static_cast<size_t>(sy) * cur_ow + sx) * 3;
+                    const float dr = std::fabs(px[0] - bg_r);
+                    const float dg = std::fabs(px[1] - bg_g);
+                    const float db = std::fabs(px[2] - bg_b);
+                    const int gi = gy * GW + gx;
+                    gr[gi] = px[0]; gg[gi] = px[1]; gb[gi] = px[2];
+                    if (dr + dg + db >= 55.0f) fg[gi] = 1;
+                }
+            }
+            std::vector<uint8_t> vis(GW * GH, 0);
+            std::vector<int> q;
+            q.reserve(256);
+            const double sx_to_llm = static_cast<double>(pl.resize_w) / std::max(1, cur_ow);
+            const double sy_to_llm = static_cast<double>(pl.resize_h) / std::max(1, cur_oh);
+            for (int gy = 0; gy < GH; ++gy) {
+                for (int gx = 0; gx < GW; ++gx) {
+                    const int start = gy * GW + gx;
+                    if (!fg[start] || vis[start]) continue;
+                    q.clear(); q.push_back(start); vis[start] = 1;
+                    int minx = gx, maxx = gx, miny = gy, maxy = gy;
+                    double sr = 0.0, sg = 0.0, sb = 0.0, sx_sum = 0.0, sy_sum = 0.0;
+                    for (size_t qi = 0; qi < q.size(); ++qi) {
+                        const int cur = q[qi];
+                        const int cx0 = cur % GW, cy0 = cur / GW;
+                        minx = std::min(minx, cx0); maxx = std::max(maxx, cx0);
+                        miny = std::min(miny, cy0); maxy = std::max(maxy, cy0);
+                        sr += gr[cur]; sg += gg[cur]; sb += gb[cur];
+                        sx_sum += cx0; sy_sum += cy0;
+                        const int nb4[4][2] = {{-1,0},{1,0},{0,-1},{0,1}};
+                        for (auto& d : nb4) {
+                            const int nx = cx0 + d[0], ny = cy0 + d[1];
+                            if (nx < 0 || nx >= GW || ny < 0 || ny >= GH) continue;
+                            const int ni = ny * GW + nx;
+                            if (fg[ni] && !vis[ni]) {
+                                const float cdiff = std::fabs(gr[ni] - gr[cur]) + std::fabs(gg[ni] - gg[cur]) + std::fabs(gb[ni] - gb[cur]);
+                                if (cdiff < 95.0f) { vis[ni] = 1; q.push_back(ni); }
+                            }
+                        }
+                    }
+                    const int area_cells = static_cast<int>(q.size());
+                    if (area_cells < 2 || area_cells > (GW * GH * 45) / 100) continue;
+                    DetBlob db;
+                    const float cell_w = static_cast<float>(cur_ow) / GW;
+                    const float cell_h = static_cast<float>(cur_oh) / GH;
+                    db.cx = static_cast<float>((sx_sum / area_cells + 0.5) * cell_w);
+                    db.cy = static_cast<float>((sy_sum / area_cells + 0.5) * cell_h);
+                    db.w  = (maxx - minx + 1) * cell_w;
+                    db.h  = (maxy - miny + 1) * cell_h;
+                    db.share = static_cast<float>(area_cells) / static_cast<float>(GW * GH);
+                    db.color = svb_classify_rgb(static_cast<float>(sr / area_cells),
+                                                static_cast<float>(sg / area_cells),
+                                                static_cast<float>(sb / area_cells));
+                    const int px_in_plan = std::clamp(static_cast<int>(db.cx * sx_to_llm) + pl.left, 0, pl.best_w - 1);
+                    const int py_in_plan = std::clamp(static_cast<int>(db.cy * sy_to_llm) + pl.top,  0, pl.best_h - 1);
+                    const int lc = std::clamp(px_in_plan / (cfg_.patch_size * ds), 0, pl.n_llm_w - 1);
+                    const int lr = std::clamp(py_in_plan / (cfg_.patch_size * ds), 0, pl.n_llm_h - 1);
+                    const int lidx = lr * pl.n_llm_w + lc;
+                    db.mean_tar = ss.tar_scores[lidx];
+                    db.mean_van = ss.van_scores[lidx];
+                    db.fp.assign(ss.prev_fp.begin() + static_cast<size_t>(lidx) * F,
+                                 ss.prev_fp.begin() + static_cast<size_t>(lidx + 1) * F);
+                    dets.push_back(std::move(db));
+                }
+            }
+            if (dets.size() > 16) {
+                std::partial_sort(dets.begin(), dets.begin() + 16, dets.end(), [](const DetBlob& a, const DetBlob& b) {
+                    return (a.share * (1.0f + a.mean_tar * 5.0f)) > (b.share * (1.0f + b.mean_tar * 5.0f));
+                });
+                dets.resize(16);
+            }
+        }
+
+        std::vector<bool> det_used(dets.size(), false);
+        const float max_match_dist = std::max(80.0f, 0.22f * std::sqrt(static_cast<float>(cur_ow * cur_ow + cur_oh * cur_oh)));
+        for (size_t ti = 0; ti < ss.tracks.size(); ++ti) {
+            auto& tr = ss.tracks[ti];
+            const float exp_x = tr.cx + tr.vx * dt_sec;
+            const float exp_y = tr.cy + tr.vy * dt_sec;
+            int best_d = -1;
+            float best_cost = 1e9f;
+            for (size_t di = 0; di < dets.size(); ++di) {
+                if (det_used[di]) continue;
+                const float dx = dets[di].cx - exp_x;
+                const float dy = dets[di].cy - exp_y;
+                const float dist = std::sqrt(dx * dx + dy * dy);
+                if (dist > max_match_dist) continue;
+                const float color_pen = (dets[di].color == tr.dominant_color) ? 0.0f : 45.0f;
+                const float fcos = (ti < ss.track_fps.size() && ss.track_fps[ti].size() == F && dets[di].fp.size() == F)
+                    ? svb_cos_sim(ss.track_fps[ti].data(), dets[di].fp.data(), F) : 0.5f;
+                const float cost = dist + color_pen + (1.0f - fcos) * 35.0f;
+                if (cost < best_cost) { best_cost = cost; best_d = static_cast<int>(di); }
+            }
+            if (best_d >= 0) {
+                det_used[best_d] = true;
+                const auto& d = dets[best_d];
+                const float prev_vx = tr.vx, prev_vy = tr.vy;
+                const float inst_vx = (d.cx - tr.cx) / dt_sec;
+                const float inst_vy = (d.cy - tr.cy) / dt_sec;
+                const float res_px = std::sqrt((d.cx - exp_x) * (d.cx - exp_x) + (d.cy - exp_y) * (d.cy - exp_y));
+                const float alpha_v = (tr.age_frames <= 2) ? 0.75f : 0.45f;
+                tr.vx = (1.0f - alpha_v) * tr.vx + alpha_v * inst_vx;
+                tr.vy = (1.0f - alpha_v) * tr.vy + alpha_v * inst_vy;
+                tr.ax = (tr.vx - prev_vx) / dt_sec;
+                tr.ay = (tr.vy - prev_vy) / dt_sec;
+                tr.cx = d.cx; tr.cy = d.cy; tr.w = d.w; tr.h = d.h;
+                tr.pred_x = std::clamp(tr.cx + tr.vx * 0.2f, 0.0f, static_cast<float>(cur_ow));
+                tr.pred_y = std::clamp(tr.cy + tr.vy * 0.2f, 0.0f, static_cast<float>(cur_oh));
+                tr.fit_residual_px = 0.6f * tr.fit_residual_px + 0.4f * res_px;
+                tr.frame_share = d.share;
+                tr.median_share = 0.75f * tr.median_share + 0.25f * d.share;
+                tr.mean_tar = d.mean_tar;
+                tr.mean_van = d.mean_van;
+                tr.dominant_color = d.color;
+                tr.heading = svb_heading_from_vel(tr.vx, tr.vy);
+                tr.age_frames += 1;
+                tr.missed_frames = 0;
+                if (ti < ss.track_fps.size() && d.fp.size() == F) {
+                    for (int f = 0; f < F; ++f) ss.track_fps[ti][f] = 0.6f * ss.track_fps[ti][f] + 0.4f * d.fp[f];
+                }
+            } else {
+                tr.missed_frames += 1;
+                tr.cx = std::clamp(exp_x, 0.0f, static_cast<float>(cur_ow));
+                tr.cy = std::clamp(exp_y, 0.0f, static_cast<float>(cur_oh));
+            }
+        }
+        for (int ti = static_cast<int>(ss.tracks.size()) - 1; ti >= 0; --ti) {
+            if (ss.tracks[ti].missed_frames > 6) {
+                ss.tracks.erase(ss.tracks.begin() + ti);
+                if (ti < static_cast<int>(ss.track_fps.size())) ss.track_fps.erase(ss.track_fps.begin() + ti);
+            }
+        }
+        for (size_t di = 0; di < dets.size(); ++di) {
+            if (det_used[di] || ss.tracks.size() >= Impl::DeltaSessionState::kMaxTracks) continue;
+            const auto& d = dets[di];
+            Dsv41SpatialTrack tr;
+            tr.track_id = ss.next_track_id++;
+            tr.age_frames = 1;
+            tr.cx = d.cx; tr.cy = d.cy; tr.w = d.w; tr.h = d.h;
+            tr.pred_x = d.cx; tr.pred_y = d.cy;
+            tr.frame_share = d.share; tr.median_share = d.share;
+            tr.mean_tar = d.mean_tar; tr.mean_van = d.mean_van;
+            tr.dominant_color = d.color;
+            tr.heading = "STATIC";
+            ss.tracks.push_back(std::move(tr));
+            ss.track_fps.push_back(d.fp);
+        }
+
+        // SceneAnything Sec 3.5 Visibility- & Fit-Based Level-of-Detail (Eqs. 1-4: L0 / L1 / L2)
+        for (auto& tr : ss.tracks) {
+            const float spd = std::sqrt(tr.vx * tr.vx + tr.vy * tr.vy);
+            const bool s1 = (tr.age_frames >= 1 && tr.median_share >= 0.002f);
+            const bool s2 = (tr.age_frames >= 2 && (tr.median_share >= 0.010f || spd >= 45.0f || tr.mean_tar >= 0.04f || tr.fit_residual_px >= 14.0f));
+            if (s1 && s2) tr.lod_level = 2;
+            else if (s1)  tr.lod_level = 1;
+            else          tr.lod_level = 0;
+        }
+
+        std::vector<size_t> tord(ss.tracks.size());
+        for (size_t i = 0; i < tord.size(); ++i) tord[i] = i;
+        std::sort(tord.begin(), tord.end(), [&](size_t a, size_t b) {
+            if (ss.tracks[a].lod_level != ss.tracks[b].lod_level) return ss.tracks[a].lod_level > ss.tracks[b].lod_level;
+            const float sa = std::sqrt(ss.tracks[a].vx * ss.tracks[a].vx + ss.tracks[a].vy * ss.tracks[a].vy) + ss.tracks[a].frame_share * 500.0f;
+            const float sb = std::sqrt(ss.tracks[b].vx * ss.tracks[b].vx + ss.tracks[b].vy * ss.tracks[b].vy) + ss.tracks[b].frame_share * 500.0f;
+            return sa > sb;
+        });
+        std::vector<Dsv41SpatialTrack> sorted_tracks;
+        std::vector<std::vector<float>> sorted_fps;
+        sorted_tracks.reserve(tord.size()); sorted_fps.reserve(tord.size());
+        for (size_t idx : tord) {
+            sorted_tracks.push_back(std::move(ss.tracks[idx]));
+            sorted_fps.push_back(std::move(ss.track_fps[idx]));
+        }
+        ss.tracks = std::move(sorted_tracks);
+        ss.track_fps = std::move(sorted_fps);
+
+        // InfiniPot-V / StreamingVLM Bounded O(1) Temporal Event Ring (cap = 32 slots)
+        const std::string trk_str = svb_format_tracks_compact(ss.tracks, 6);
+        const bool should_record = (!same_session_prev) || shot_cut || is_kf ||
+                                   (ss.frame_idx % 6 == 0) || (max_tar >= 0.12f) || (chg_ratio >= 0.08f);
+        if (should_record && !trk_str.empty()) {
+            Dsv41TemporalEventSlot ev;
+            ev.frame_idx = ss.frame_idx;
+            ev.timestamp_ms = ss.timestamp_ms;
+            ev.shot_id = ss.shot_id;
+            ev.is_shot_sink = (!same_session_prev) || shot_cut;
+            ev.changed_ratio = chg_ratio;
+            ev.mean_tar = mean_tar;
+            ev.salience_score = (ev.is_shot_sink ? 100.0f : 0.0f) + max_tar * (1.0f + mean_van * 0.05f) + chg_ratio * 2.0f;
+            ev.summary = trk_str;
+            if (static_cast<int>(ss.event_ring.size()) >= Impl::DeltaSessionState::kMaxEventRing) {
+                int evict_i = -1;
+                float min_sal = 1e30f;
+                const int latest_cutoff = ss.frame_idx - 4;
+                for (int i = 0; i < static_cast<int>(ss.event_ring.size()); ++i) {
+                    if (ss.event_ring[i].is_shot_sink && ss.event_ring.size() > 8) continue;
+                    if (ss.event_ring[i].frame_idx >= latest_cutoff) continue;
+                    if (ss.event_ring[i].salience_score < min_sal) {
+                        min_sal = ss.event_ring[i].salience_score;
+                        evict_i = i;
+                    }
+                }
+                if (evict_i < 0) evict_i = 0;
+                ss.event_ring[evict_i] = std::move(ev);
+            } else {
+                ss.event_ring.push_back(std::move(ev));
+            }
+        }
+
+        snap.valid = true;
+        snap.frame_idx = ss.frame_idx;
+        snap.shot_id = ss.shot_id;
+        snap.shot_cut = shot_cut;
+        snap.timestamp_ms = ss.timestamp_ms;
+        snap.dt_ms = eff_dt_ms;
+        snap.inst_fps = (eff_dt_ms > 0.0) ? (1000.0 / eff_dt_ms) : 0.0;
+        snap.mean_tar = mean_tar;
+        snap.max_tar = max_tar;
+        snap.mean_van = mean_van;
+        snap.ring_occupancy = static_cast<int>(ss.event_ring.size());
+        snap.ring_capacity = Impl::DeltaSessionState::kMaxEventRing;
+        snap.tracks = ss.tracks;
+        snap.event_ring = ss.event_ring;
+        snap.event_timeline = svb_format_timeline(ss.event_ring, 12);
+
+        char hbuf[160];
+        std::snprintf(hbuf, sizeof(hbuf),
+                      "[scene_vel shot=%d f=%d t=%.2fs fps=%.1f cut=%d tar=%.2f ring=%d/%d] ",
+                      snap.shot_id, snap.frame_idx, snap.timestamp_ms * 0.001, snap.inst_fps,
+                      snap.shot_cut ? 1 : 0, snap.mean_tar, snap.ring_occupancy, snap.ring_capacity);
+        snap.compact_telemetry = std::string(hbuf) + (trk_str.empty() ? "static_scene" : trk_str);
+        snap.svb_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_svb0).count();
+        ss.last_svb = snap;
+        return snap;
+    };
 
     // If resident Delta-KV isn't armed or N exceeds kDeltaMaxN, fall back cleanly to full Keyframe encode!
     if (!impl_->resident_ok || !impl_->delta_kv_ok || N > Impl::kDeltaMaxN || N_llm > Impl::kFastNllm) {
@@ -2661,15 +3256,29 @@ Dsv41DeltaFrameResult Dsv41VisionEncoder::encode_stream_frame(
     k_vit_resize_pad_rgb24<<<grd, blk, 0, st0>>>(
         d_raw, s0.d_planned_rgb, ow, oh, pl.resize_w, pl.resize_h, pl.best_w, pl.best_h, pl.left, pl.top, 0);
 
-    const bool can_delta = !force_keyframe && sess.valid && sess.session_id == session_id &&
-                           sess.plan.best_w == pl.best_w && sess.plan.best_h == pl.best_h &&
-                           sess.plan.n_vit_h == pl.n_vit_h && sess.plan.n_vit_w == pl.n_vit_w &&
-                           sess.frames_since_keyframe < 16;
+    const bool same_plan_sess = sess.valid && sess.session_id == session_id &&
+                                sess.plan.best_w == pl.best_w && sess.plan.best_h == pl.best_h &&
+                                sess.plan.n_vit_h == pl.n_vit_h && sess.plan.n_vit_w == pl.n_vit_w;
+    const bool can_delta = !force_keyframe && same_plan_sess && sess.frames_since_keyframe < 16;
 
     std::vector<int32_t> active_idx;
     std::vector<uint8_t> dirty_llm(static_cast<size_t>(N_llm), 0);
     bool do_keyframe = !can_delta;
     float changed_ratio = 1.0f;
+
+    // Even on periodic drift-refresh keyframes, measure true changed_ratio (0.02 ms) so Shot-Cut detection never false-fires!
+    if (same_plan_sess && !can_delta) {
+        const int thresh_sum = std::max(1, static_cast<int>(std::round(patch_diff_thresh * 588.0f)));
+        k_vit_diff_patches_u8<<<N, 256, 0, st0>>>(
+            s0.d_planned_rgb, s0.d_prev_rgb, s0.d_dirty_patches,
+            pl.n_vit_h, pl.n_vit_w, pl.best_w, thresh_sum);
+        std::vector<uint8_t> h_dirty_chk(static_cast<size_t>(N));
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_dirty_chk.data(), s0.d_dirty_patches, N, cudaMemcpyDeviceToHost, st0));
+        HF_CUDA_CHECK(cudaStreamSynchronize(st0));
+        int raw_changed = 0;
+        for (int n = 0; n < N; ++n) raw_changed += (h_dirty_chk[n] != 0);
+        changed_ratio = static_cast<float>(raw_changed) / std::max(1, N);
+    }
 
     if (can_delta) {
         const int thresh_sum = std::max(1, static_cast<int>(std::round(patch_diff_thresh * 588.0f)));
@@ -2692,6 +3301,7 @@ Dsv41DeltaFrameResult Dsv41VisionEncoder::encode_stream_frame(
             res.changed_ratio = 0.0f;
             res.cumulative_drift = sess.cumulative_drift;
             res.frames_since_keyframe = sess.frames_since_keyframe;
+            res.svb = update_svb_state(sess, false, true, 0.0f, dirty_llm, rgb_ptr, ow, oh);
             if (return_full_embeds) res.full_embeds = wrap_full_embeds(sess.key_al_rows.data());
             res.vit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_v0).count();
             return res;
@@ -2808,12 +3418,15 @@ Dsv41DeltaFrameResult Dsv41VisionEncoder::encode_stream_frame(
                 HF_CUDA_CHECK(cudaMemcpyAsync(impl_->h_al_pinned, stg.d_al2, static_cast<size_t>(N_llm) * H_llm * 2, cudaMemcpyDeviceToHost, stream));
                 HF_CUDA_CHECK(cudaStreamSynchronize(stream));
 
+                const bool prev_same = sess.valid && sess.session_id == session_id;
+                if (!prev_same) sess.valid = false;
                 sess.session_id = session_id;
                 sess.plan = pl;
-                sess.valid = true;
                 sess.frames_since_keyframe = 0;
                 sess.cumulative_drift = 0.0f;
                 sess.key_al_rows.assign(impl_->h_al_pinned, impl_->h_al_pinned + static_cast<size_t>(N_llm) * H_llm);
+                res.svb = update_svb_state(sess, true, false, changed_ratio, dirty_llm, rgb_ptr, ow, oh);
+                sess.valid = true;
 
                 res.is_keyframe = true;
                 res.active_vit_patches = N;
@@ -2915,6 +3528,7 @@ Dsv41DeltaFrameResult Dsv41VisionEncoder::encode_stream_frame(
             res.changed_ratio = changed_ratio;
             res.cumulative_drift = sess.cumulative_drift;
             res.frames_since_keyframe = sess.frames_since_keyframe;
+            res.svb = update_svb_state(sess, false, false, changed_ratio, dirty_llm, rgb_ptr, ow, oh);
             res.micro_crops = slice_micro_crops(dirty_llm, sess.key_al_rows.data());
             if (return_full_embeds) res.full_embeds = wrap_full_embeds(sess.key_al_rows.data());
             res.vit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_v0).count();

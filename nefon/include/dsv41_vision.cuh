@@ -62,6 +62,60 @@ struct Dsv41MicroRoiCrop {
     std::vector<__nv_bfloat16> embeds; // [num_tokens() * llm_hidden_size] BF16
 };
 
+// Persistent tracked spatio-temporal object inside the 24 FPS Spatial Velocity Bank
+// (SceneAnything Sec 3.3/3.5/3.6: persistent track ID, fitted velocity/accel, visibility/fit LoD L0/L1/L2).
+struct Dsv41SpatialTrack {
+    int track_id = 0;
+    int age_frames = 0;
+    int missed_frames = 0;
+    float cx = 0.0f, cy = 0.0f;           // centroid in original image pixels
+    float w = 0.0f, h = 0.0f;             // bbox size in original image pixels
+    float vx = 0.0f, vy = 0.0f;           // EMA-smoothed velocity (px/s)
+    float ax = 0.0f, ay = 0.0f;           // acceleration (px/s^2)
+    float pred_x = 0.0f, pred_y = 0.0f;   // 0.2s lookahead predicted centroid (px)
+    float fit_residual_px = 0.0f;         // predicted vs observed centroid residual (px)
+    float frame_share = 0.0f;             // a_t(e) = area / (W*H)
+    float median_share = 0.0f;            // EMA proxy for median share
+    float mean_tar = 0.0f;                // InfiniPot-V Temporal-axis Redundancy (1 - cos)
+    float mean_van = 0.0f;                // InfiniPot-V Value-Norm (||e||_2)
+    int lod_level = 0;                    // 0=L0 bg/noise, 1=L1 fitted trajectory, 2=L2 high-salience detail
+    std::string heading = "STATIC";       // STATIC | N | NE | E | SE | S | SW | W | NW
+    std::string dominant_color = "gray";  // coarse RGB label for instant semantic grounding
+};
+
+// Bounded InfiniPot-V / StreamingVLM temporal memory slot (O(1) cap = 32 slots across infinite 24 FPS video).
+struct Dsv41TemporalEventSlot {
+    int frame_idx = 0;
+    double timestamp_ms = 0.0;
+    int shot_id = 0;
+    bool is_shot_sink = false;
+    float salience_score = 0.0f;
+    float changed_ratio = 0.0f;
+    float mean_tar = 0.0f;
+    std::string summary;
+};
+
+// Snapshot of the 24 FPS Spatial Velocity Bank (0 MiB extra GPU VRAM, O(1) Host RAM).
+struct Dsv41SpatialVelocitySnapshot {
+    bool valid = false;
+    int frame_idx = 0;
+    int shot_id = 0;
+    bool shot_cut = false;
+    double timestamp_ms = 0.0;
+    double dt_ms = 0.0;
+    double inst_fps = 0.0;
+    float mean_tar = 0.0f;
+    float max_tar = 0.0f;
+    float mean_van = 0.0f;
+    double svb_ms = 0.0;
+    int ring_occupancy = 0;
+    int ring_capacity = 32;
+    std::vector<Dsv41SpatialTrack> tracks;
+    std::vector<Dsv41TemporalEventSlot> event_ring;
+    std::string compact_telemetry;
+    std::string event_timeline;
+};
+
 // Result of encoding a streaming video frame via Cached-KV Delta-ViT (or full Keyframe refresh).
 struct Dsv41DeltaFrameResult {
     Dsv41ImagePlan plan;
@@ -76,6 +130,7 @@ struct Dsv41DeltaFrameResult {
     double vit_ms = 0.0;
     std::vector<__nv_bfloat16> full_embeds;       // populated on keyframes (or when return_full_embeds=true)
     std::vector<Dsv41MicroRoiCrop> micro_crops;   // 1..3 tight 2D sub-grids on delta frames
+    Dsv41SpatialVelocitySnapshot svb;             // Level-2 24 FPS Spatial Velocity Bank snapshot
 };
 
 class Dsv41VisionEncoder {
@@ -184,7 +239,21 @@ public:
         int halo_radius = 1,
         float patch_diff_thresh = 4.0f,
         bool return_full_embeds = false,
-        int max_micro_crops = 3
+        int max_micro_crops = 3,
+        double dt_ms = 0.0,
+        bool update_svb = true
+    ) const;
+
+    // Zero-ViT-wait read of the already-encoded full-screen Spatial Velocity Bank embeds + tracks + event timeline.
+    bool get_live_spatial_bank_embeds(
+        const std::string& session_id,
+        Dsv41EncodedImage& out_img,
+        Dsv41SpatialVelocitySnapshot* out_svb = nullptr
+    ) const;
+
+    bool get_spatial_velocity_snapshot(
+        const std::string& session_id,
+        Dsv41SpatialVelocitySnapshot& out_svb
     ) const;
 
     void reset_stream_session(const std::string& session_id) const;

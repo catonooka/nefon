@@ -725,13 +725,15 @@ bool SeaWanderWsServer::start(
     AuthFn auth_fn,
     FrameHandlerFn on_frame,
     ResetHandlerFn on_reset,
-    PreEncodeHandlerFn on_pre_encode
+    PreEncodeHandlerFn on_pre_encode,
+    PreEncodeHandlerFn on_ingest
 ) {
     stop();
     auth_fn_ = std::move(auth_fn);
     on_frame_ = std::move(on_frame);
     on_reset_ = std::move(on_reset);
     on_pre_encode_ = std::move(on_pre_encode);
+    on_ingest_ = std::move(on_ingest);
 
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
@@ -990,6 +992,27 @@ void SeaWanderWsServer::handle_client(int fd, std::string conn_id) {
                         ws_send_typed(fd, send_mtx, SwFrameType::ServerAck, ack);
                     } catch (const std::exception& ex) {
                         ws_send_typed(fd, send_mtx, SwFrameType::ServerError, json({{"error", ex.what()}}).dump());
+                    }
+                }
+            }
+        } else if (ftype == SwFrameType::ClientIngest) {
+            // Level-2 24 FPS Continuous Spatial Velocity Bank Ingest (runs 100% OUTSIDE worker/gen_mtx_!)
+            if (msg_buf.size() >= 5) {
+                const uint32_t hlen = (static_cast<uint32_t>(msg_buf[1]) << 24) |
+                                      (static_cast<uint32_t>(msg_buf[2]) << 16) |
+                                      (static_cast<uint32_t>(msg_buf[3]) << 8) |
+                                      static_cast<uint32_t>(msg_buf[4]);
+                if (5ULL + hlen <= msg_buf.size()) {
+                    try {
+                        json hdr = json::parse(msg_buf.begin() + 5, msg_buf.begin() + 5 + hlen);
+                        std::vector<uint8_t> img_copy(msg_buf.begin() + 5 + hlen, msg_buf.end());
+                        std::string ack = on_ingest_
+                            ? on_ingest_(conn_id, hdr, img_copy.data(), img_copy.size())
+                            : std::string("{\"ok\":true,\"event\":\"ingested\"}");
+                        ws_send_typed(fd, send_mtx, SwFrameType::ServerAck, ack);
+                    } catch (const std::exception& ex) {
+                        ws_send_typed(fd, send_mtx, SwFrameType::ServerError,
+                                      json({{"error", ex.what()}}).dump());
                     }
                 }
             }

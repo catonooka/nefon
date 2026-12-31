@@ -123,6 +123,7 @@ enum class SwFrameType : uint8_t {
     ClientReset     = 0x03,
     ClientPing      = 0x04,
     ClientPreEncode = 0x05,
+    ClientIngest    = 0x06,
     ServerAction    = 0x81,
     ServerAck       = 0x82,
     ServerError     = 0x83,
@@ -170,7 +171,8 @@ public:
                AuthFn auth_fn,
                FrameHandlerFn on_frame,
                ResetHandlerFn on_reset,
-               PreEncodeHandlerFn on_pre_encode = nullptr);
+               PreEncodeHandlerFn on_pre_encode = nullptr,
+               PreEncodeHandlerFn on_ingest = nullptr);
     void stop();
     bool running() const { return running_.load(std::memory_order_acquire); }
     int port() const { return port_; }
@@ -187,6 +189,7 @@ private:
     FrameHandlerFn on_frame_;
     ResetHandlerFn on_reset_;
     PreEncodeHandlerFn on_pre_encode_;
+    PreEncodeHandlerFn on_ingest_;
 };
 
 } // namespace dsv41
