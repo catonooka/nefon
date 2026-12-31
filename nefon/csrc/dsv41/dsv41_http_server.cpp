@@ -94,24 +94,78 @@ int budget_tokens_to_effort(int budget) {
     return 100;
 }
 
-std::string extract_last_user_text_for_intent(const ojson& body) {
+std::string strip_injected_reminders(std::string s) {
+    static const std::string kOpen = "<system-reminder>";
+    static const std::string kClose = "</system-reminder>";
+    while (true) {
+        const size_t p = s.find(kOpen);
+        if (p == std::string::npos) break;
+        const size_t q = s.find(kClose, p + kOpen.size());
+        if (q == std::string::npos) {
+            s.erase(p);
+            break;
+        }
+        s.erase(p, (q + kClose.size()) - p);
+    }
+    return trim_ws(std::move(s));
+}
+
+std::string extract_last_user_text_for_intent(const ojson& body, bool* out_last_is_user = nullptr) {
+    if (out_last_is_user) *out_last_is_user = false;
     if (!body.contains("messages") || !body["messages"].is_array()) return {};
     const auto& msgs = body["messages"];
+    bool seen_non_user = false;
     for (int i = static_cast<int>(msgs.size()) - 1; i >= 0; --i) {
         const auto& m = msgs[static_cast<size_t>(i)];
-        if (!m.is_object() || m.value("role", "") != "user") continue;
-        if (!m.contains("content")) return {};
-        if (m["content"].is_string()) return m["content"].get<std::string>();
-        if (m["content"].is_array()) {
+        if (!m.is_object()) continue;
+        const std::string role = m.value("role", "");
+        if (role != "user") {
+            seen_non_user = true;
+            continue;
+        }
+        if (m.contains("content_blocks") && m["content_blocks"].is_array()) {
+            bool has_tr = false;
             std::string acc;
-            for (const auto& b : m["content"]) {
-                if (b.is_object() && b.value("type", "") == "text" && b.contains("text") && b["text"].is_string()) {
+            for (const auto& b : m["content_blocks"]) {
+                if (!b.is_object()) continue;
+                const std::string bt = b.value("type", "");
+                if (bt == "tool_result") has_tr = true;
+                else if (bt == "text" && b.contains("text") && b["text"].is_string()) {
                     acc += b["text"].get<std::string>() + " ";
                 }
             }
-            return acc;
+            if (has_tr) {
+                seen_non_user = true;
+                continue;
+            }
+            const std::string clean = strip_injected_reminders(std::move(acc));
+            if (clean.empty()) continue;
+            if (out_last_is_user) *out_last_is_user = !seen_non_user;
+            return clean;
         }
-        return {};
+        if (!m.contains("content")) continue;
+        std::string raw;
+        if (m["content"].is_string()) {
+            raw = m["content"].get<std::string>();
+        } else if (m["content"].is_array()) {
+            bool has_tr = false;
+            for (const auto& b : m["content"]) {
+                if (!b.is_object()) continue;
+                const std::string bt = b.value("type", "");
+                if (bt == "tool_result") has_tr = true;
+                else if (bt == "text" && b.contains("text") && b["text"].is_string()) {
+                    raw += b["text"].get<std::string>() + " ";
+                }
+            }
+            if (has_tr) {
+                seen_non_user = true;
+                continue;
+            }
+        }
+        const std::string clean = strip_injected_reminders(std::move(raw));
+        if (clean.empty()) continue; // skip pure <system-reminder> injected-context user messages (e.g. dsh)
+        if (out_last_is_user) *out_last_is_user = !seen_non_user;
+        return clean;
     }
     return {};
 }
@@ -282,6 +336,7 @@ Dsv41EncodedPrompt encode_openai_request(
     bool enable_thinking = true;
     int effort = 75;
     bool drop_thinking = true;
+    bool explicit_think_on = false;
 
     const std::string req_model = body.value("model", "");
     if ((req_model.size() >= 8 && req_model.compare(req_model.size() - 8, 8, "-instant") == 0) ||
@@ -295,6 +350,7 @@ Dsv41EncodedPrompt encode_openai_request(
 
     if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
         enable_thinking = body["enable_thinking"].get<bool>();
+        if (enable_thinking) explicit_think_on = true;
     }
     if (body.contains("drop_thinking") && body["drop_thinking"].is_boolean()) {
         drop_thinking = body["drop_thinking"].get<bool>();
@@ -306,14 +362,22 @@ Dsv41EncodedPrompt encode_openai_request(
         else if (tt == "enabled" || tt == "adaptive") {
             enable_thinking = true;
             if (th.contains("budget_tokens") && th["budget_tokens"].is_number_integer()) {
-                effort = budget_tokens_to_effort(th["budget_tokens"].get<int>());
+                const int btok = th["budget_tokens"].get<int>();
+                effort = budget_tokens_to_effort(btok);
+                if (btok > 0) explicit_think_on = true;
             }
         }
     }
     if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
         const auto& kw = body["chat_template_kwargs"];
-        if (kw.contains("thinking") && kw["thinking"].is_boolean()) enable_thinking = kw["thinking"].get<bool>();
-        if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) enable_thinking = kw["enable_thinking"].get<bool>();
+        if (kw.contains("thinking") && kw["thinking"].is_boolean()) {
+            enable_thinking = kw["thinking"].get<bool>();
+            if (enable_thinking) explicit_think_on = true;
+        }
+        if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) {
+            enable_thinking = kw["enable_thinking"].get<bool>();
+            if (enable_thinking) explicit_think_on = true;
+        }
         if (kw.contains("drop_thinking") && kw["drop_thinking"].is_boolean()) drop_thinking = kw["drop_thinking"].get<bool>();
         if (kw.contains("reasoning_effort") && !kw["reasoning_effort"].is_null()) {
             if (kw["reasoning_effort"].is_number_integer()) effort = std::clamp(kw["reasoning_effort"].get<int>(), 1, 100);
@@ -334,11 +398,6 @@ Dsv41EncodedPrompt encode_openai_request(
         }
     }
 
-    ojson case_obj = ojson::object();
-    case_obj["thinking_mode"] = enable_thinking ? "thinking" : "chat";
-    case_obj["reasoning_effort"] = effort;
-    case_obj["drop_thinking"] = drop_thinking;
-
     ojson msgs = body["messages"];
     for (auto& m : msgs) {
         if (m.is_object() && m.contains("role") && m["role"].is_string() && m["role"].get<std::string>() == "developer") {
@@ -352,6 +411,8 @@ Dsv41EncodedPrompt encode_openai_request(
     const bool has_tools = !suppress_tools && body.contains("tools") && body["tools"].is_array() && !body["tools"].empty();
     const bool has_rf = body.contains("response_format") && body["response_format"].is_object();
     const bool has_sys = !msgs.empty() && msgs[0].is_object() && msgs[0].value("role", "") == "system";
+    bool last_is_user = false;
+    const std::string last_user_text = extract_last_user_text_for_intent(body, &last_is_user);
     const bool has_img_msg = [&]() {
         for (const auto& m : msgs) {
             if (m.is_object() && m.contains("content") && m["content"].is_array()) {
@@ -362,6 +423,25 @@ Dsv41EncodedPrompt encode_openai_request(
         }
         return false;
     }();
+
+    // Layer-1 Smart Auto-CoT: skip <think> on trivial short greeting/ack turns at low/minimal effort
+    // (works seamlessly even when dsh appends trailing <system-reminder> blocks and attaches tools,
+    // while preserving 100% CoT on all real tasks, tool-continuation turns, images, and effort >= medium).
+    if (enable_thinking &&
+        Dsv41Tokenizer::should_auto_skip_cot(
+            last_user_text,
+            last_is_user,
+            has_img_msg,
+            has_rf,
+            effort,
+            explicit_think_on)) {
+        enable_thinking = false;
+    }
+
+    ojson case_obj = ojson::object();
+    case_obj["thinking_mode"] = enable_thinking ? "thinking" : "chat";
+    case_obj["reasoning_effort"] = effort;
+    case_obj["drop_thinking"] = drop_thinking;
     static const bool no_low_concise = []() {
         const char* e = std::getenv("NEFON_DSV41_NO_LOW_CONCISE");
         return (e && std::strcmp(e, "1") == 0);

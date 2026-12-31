@@ -896,6 +896,204 @@ int Dsv41Tokenizer::parse_reasoning_effort(const std::string& s, bool* out_disab
     }
 }
 
+namespace {
+
+// Lowercase ASCII + common Latin-1 / Vietnamese UTF-8 uppercase characters for trivial-turn detection.
+std::string fold_utf8_lower(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+            ++i;
+            continue;
+        }
+        // 2-byte UTF-8: Latin-1 Supplement (U+00C0..U+00DE -> +0x20) and Đ (U+0110 -> đ U+0111)
+        if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            uint32_t cp = ((c & 0x1Fu) << 6) | (c1 & 0x3Fu);
+            if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00DE)) {
+                cp += 0x20;
+            } else if (cp == 0x0102 || cp == 0x0110 || cp == 0x0128 || cp == 0x0168 || cp == 0x01A0 || cp == 0x01AF) {
+                // Ă->ă, Đ->đ, Ĩ->ĩ, Ũ->ũ, Ơ->ơ, Ư->ư
+                cp += 1;
+            }
+            out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            i += 2;
+            continue;
+        }
+        // 3-byte UTF-8: Vietnamese Latin Extended Additional (U+1EA0..U+1EF8 even -> +1 odd lowercase)
+        if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            uint32_t cp = ((c & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+            if (cp >= 0x1EA0 && cp <= 0x1EF8 && (cp & 1u) == 0u) {
+                cp += 1;
+            }
+            out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            i += 3;
+            continue;
+        }
+        out.push_back(static_cast<char>(c));
+        ++i;
+    }
+    return out;
+}
+
+bool matches_any_str(const std::string& s, const char* const* list, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (s == list[i]) return true;
+    }
+    return false;
+}
+
+std::string strip_system_reminder_blocks(const std::string& raw) {
+    std::string out = raw;
+    static const std::string kOpen = "<system-reminder>";
+    static const std::string kClose = "</system-reminder>";
+    while (true) {
+        const size_t p = out.find(kOpen);
+        if (p == std::string::npos) break;
+        const size_t q = out.find(kClose, p + kOpen.size());
+        if (q == std::string::npos) {
+            out.erase(p);
+            break;
+        }
+        out.erase(p, (q + kClose.size()) - p);
+    }
+    return out;
+}
+
+} // namespace
+
+bool Dsv41Tokenizer::should_auto_skip_cot(
+    const std::string& last_user_text,
+    bool last_is_user,
+    bool has_images,
+    bool has_response_format,
+    int effort,
+    bool explicit_budget_or_enable
+) {
+    const char* env_flag = std::getenv("NEFON_DSV41_AUTO_COT");
+    if (env_flag && (std::strcmp(env_flag, "0") == 0 || std::strcmp(env_flag, "false") == 0)) {
+        return false;
+    }
+    if (!last_is_user || has_images || has_response_format || explicit_budget_or_enable) {
+        return false;
+    }
+    // Only engage Auto-CoT on minimal (25) / low (50) effort; medium/high/max ALWAYS keep full CoT.
+    if (effort <= 0 || effort > 50) {
+        return false;
+    }
+
+    const std::string cleaned = strip_system_reminder_blocks(last_user_text);
+    // Trim ASCII whitespace
+    size_t b = 0, e = cleaned.size();
+    while (b < e && (cleaned[b] == ' ' || cleaned[b] == '\t' || cleaned[b] == '\r' || cleaned[b] == '\n')) ++b;
+    while (e > b && (cleaned[e - 1] == ' ' || cleaned[e - 1] == '\t' || cleaned[e - 1] == '\r' || cleaned[e - 1] == '\n')) --e;
+    if (b >= e || (e - b) > 64) {
+        return false;
+    }
+
+    const std::string trimmed = cleaned.substr(b, e - b);
+    // Reject any multiline prompt, digit, code/path/math/symbol character immediately
+    for (unsigned char ch : trimmed) {
+        if (ch == '\n' || ch == '\r') return false;
+        if (ch >= '0' && ch <= '9') return false;
+        if (ch == '`' || ch == '/' || ch == '\\' || ch == '{' || ch == '}' ||
+            ch == '[' || ch == ']' || ch == '<' || ch == '>' || ch == '=' ||
+            ch == '+' || ch == '*' || ch == '^' || ch == '_' || ch == '@' ||
+            ch == '#' || ch == '$' || ch == '%' || ch == ';' || ch == ':' ||
+            ch == '|' || ch == '(' || ch == ')') {
+            return false;
+        }
+    }
+
+    // Fold case, collapse spaces, strip trailing sentence punctuation
+    std::string norm = fold_utf8_lower(trimmed);
+    std::string compact;
+    compact.reserve(norm.size());
+    bool prev_sp = false;
+    for (char ch : norm) {
+        if (ch == ' ' || ch == '\t') {
+            if (!compact.empty() && !prev_sp) compact.push_back(' ');
+            prev_sp = true;
+        } else {
+            compact.push_back(ch);
+            prev_sp = false;
+        }
+    }
+    while (!compact.empty() && (compact.back() == '!' || compact.back() == '?' || compact.back() == '.' ||
+                                compact.back() == ',' || compact.back() == '~' || compact.back() == ' ')) {
+        compact.pop_back();
+    }
+    if (compact.empty()) return false;
+
+    // 1. Exact trivial acknowledgements, farewells, pings & tiny conversational checks (EN + VI)
+    static const char* const kExactTrivial[] = {
+        // EN greetings
+        "hi", "hii", "hiii", "hello", "hey", "heyy", "yo", "sup", "hola",
+        "gm", "gn", "morning", "greetings",
+        "good morning", "good afternoon", "good evening", "good night",
+        // VI greetings
+        "chào", "chao", "xin chào", "xin chao", "chào bạn", "chao ban",
+        "chào buổi sáng", "chao buoi sang", "chào buổi chiều", "chao buoi chieu",
+        "chào buổi tối", "chao buoi toi", "alo", "alô", "hê lô", "helo",
+        "hello bạn", "hi bạn", "hey bạn",
+        // EN acks / farewells / pings
+        "ok", "okay", "okey", "k", "kk", "yep", "yes", "yeah", "yup", "nope", "no", "nah",
+        "sure", "got it", "cool", "nice", "great", "awesome", "perfect", "sounds good",
+        "thanks", "thank you", "thx", "ty", "tysm", "np", "no problem", "you're welcome",
+        "bye", "goodbye", "see ya", "see you", "cya", "ping", "test", "testing", "check",
+        // VI acks / farewells
+        "oke", "okie", "okê", "oki", "ừ", "ừm", "uh", "uhm", "vâng", "dạ",
+        "được", "được rồi", "rồi", "xong", "tốt", "tuyệt", "ổn", "quá đã", "ngon",
+        "cảm ơn", "cam on", "cảm ơn bạn", "cam on ban", "cảm ơn nhiều", "cam on nhieu",
+        "thanks bạn", "tạm biệt", "tam biet", "ngủ ngon", "ngu ngon",
+        // Tiny pure conversational checks
+        "how are you", "how are you doing", "how's it going", "hows it going",
+        "what's up", "whats up", "who are you", "what are you",
+        "are you there", "you there", "what can you do", "hello are you there",
+        "bạn khỏe không", "ban khoe khong", "khỏe không", "khoe khong",
+        "bạn là ai", "ban la ai", "có đó không", "co do khong",
+        "bạn có đó không", "ban co do khong", "bạn làm được gì", "ban lam duoc gi",
+        "mọi thứ ổn không"
+    };
+    if (matches_any_str(compact, kExactTrivial, sizeof(kExactTrivial) / sizeof(kExactTrivial[0]))) {
+        return true;
+    }
+
+    // 2. Greeting/thanks + single polite vocative (e.g., "hi bro", "hello there", "cảm ơn nha", "chào em", "ok bro")
+    static const char* const kBasePrefix[] = {
+        "hi", "hello", "hey", "yo", "chào", "chao", "xin chào", "xin chao",
+        "ok", "oke", "okay", "thanks", "thank you", "cảm ơn", "cam on", "bye", "tạm biệt"
+    };
+    static const char* const kVocative[] = {
+        "bro", "bạn", "ban", "ơi", "oi", "nha", "nhé", "nhe", "em", "anh", "chị", "chi",
+        "ai", "bot", "there", "everyone", "mate", "man", "pal", "friend", "nefon", "deepseek",
+        "bồ", "bo", "nhiều", "nhieu", "rồi", "roi"
+    };
+    for (const char* pfx : kBasePrefix) {
+        const size_t plen = std::strlen(pfx);
+        if (compact.size() > plen + 1 && compact.compare(0, plen, pfx) == 0 &&
+            (compact[plen] == ' ' || compact[plen] == ',')) {
+            size_t rest_pos = plen + 1;
+            while (rest_pos < compact.size() && (compact[rest_pos] == ' ' || compact[rest_pos] == ',')) ++rest_pos;
+            const std::string rest = compact.substr(rest_pos);
+            if (matches_any_str(rest, kVocative, sizeof(kVocative) / sizeof(kVocative[0]))) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 Dsv41EncodedPrompt Dsv41Tokenizer::encode_chat(
     const std::vector<Dsv41ChatMessage>& input_messages,
     const Dsv41ChatOptions& opts

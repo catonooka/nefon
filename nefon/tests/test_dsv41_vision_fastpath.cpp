@@ -2,6 +2,7 @@
 #include "dsv41_tokenizer.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -144,6 +145,67 @@ int main() {
         check(p_hi.num_tokens() > p_med.num_tokens() && p_hi.num_tokens() <= 2048, "1920x1080 detail='high' preserves full sharp resolution");
         std::printf("  [info] 1280x800 tokens: low=%d, medium=%d | 1920x1080 high=%d\n",
                     p_low.num_tokens(), p_med.num_tokens(), p_hi.num_tokens());
+    }
+
+    // 3. Layer-1 Smart Auto-CoT fast-path (EN/VI greetings vs real tasks, effort gates, opt-out)
+    {
+        unsetenv("NEFON_DSV41_AUTO_COT");
+        // Should skip CoT at effort <= 50 (low/minimal) on trivial EN/VI greetings, acks & pings
+        const char* should_skip[] = {
+            "hi", "Hi!", "Hello there!", "hey bro", "Chào bạn!", "Xin chào", "chào em",
+            "ok", "Oke bro", "thanks!", "Cảm ơn nha", "cảm ơn bạn!", "ping", "test",
+            "who are you?", "Bạn khỏe không?", "bạn là ai?", "bye", "tạm biệt!"
+        };
+        for (const char* s : should_skip) {
+            check(Dsv41Tokenizer::should_auto_skip_cot(s, true, false, false, 50, false),
+                  (std::string("Auto-CoT skips trivial low-effort turn: '") + s + "'").c_str());
+        }
+        check(Dsv41Tokenizer::should_auto_skip_cot("hi", true, false, false, 25, false),
+              "Auto-CoT skips at minimal effort (25)");
+        check(Dsv41Tokenizer::should_auto_skip_cot("<system-reminder>cwd=/tmp</system-reminder>\n\nhi", true, false, false, 50, false),
+              "Auto-CoT strips <system-reminder> injected context before matching 'hi'");
+        check(!Dsv41Tokenizer::should_auto_skip_cot("<system-reminder>cwd=/tmp</system-reminder>\n\nfix main.cpp", true, false, false, 50, false),
+              "Auto-CoT preserves CoT when real task follows <system-reminder>");
+
+        // MUST NOT skip on real tasks, math, code, paths, multi-clause greetings, or higher efforts!
+        const char* must_keep_cot[] = {
+            "Prove x^n + y^n = z^n",
+            "2 + 2",
+            "hi, fix bug in main.cpp",
+            "ok, now run the tests",
+            "open Calculator",
+            "Viết một bài thơ lục bát về mùa thu",
+            "giải phương trình bậc hai",
+            "explain CUDA graphs",
+            "chào bạn, giúp tôi tối ưu engine nefon",
+            "https://github.com/catonooka/nefon",
+            "ls /tmp"
+        };
+        for (const char* s : must_keep_cot) {
+            check(!Dsv41Tokenizer::should_auto_skip_cot(s, true, false, false, 50, false),
+                  (std::string("Auto-CoT preserves CoT on real task: '") + s + "'").c_str());
+        }
+
+        // Strict preconditions: effort > 50, images, response_format, tool continuation, explicit flag, env opt-out
+        check(!Dsv41Tokenizer::should_auto_skip_cot("hi", true, false, false, 60, false),
+              "Auto-CoT NEVER skips at medium effort (60)");
+        check(!Dsv41Tokenizer::should_auto_skip_cot("hi", true, false, false, 75, false),
+              "Auto-CoT NEVER skips at high effort (75)");
+        check(!Dsv41Tokenizer::should_auto_skip_cot("hi", true, false, false, 100, false),
+              "Auto-CoT NEVER skips at max effort (100)");
+        check(!Dsv41Tokenizer::should_auto_skip_cot("hi", true, true, false, 50, false),
+              "Auto-CoT NEVER skips when request has images");
+        check(!Dsv41Tokenizer::should_auto_skip_cot("hi", true, false, true, 50, false),
+              "Auto-CoT NEVER skips when response_format is set");
+        check(!Dsv41Tokenizer::should_auto_skip_cot("hi", false, false, false, 50, false),
+              "Auto-CoT NEVER skips on tool-result continuation turn (last_is_user=false)");
+        check(!Dsv41Tokenizer::should_auto_skip_cot("hi", true, false, false, 50, true),
+              "Auto-CoT NEVER overrides explicit enable_thinking/budget_tokens");
+
+        setenv("NEFON_DSV41_AUTO_COT", "0", 1);
+        check(!Dsv41Tokenizer::should_auto_skip_cot("hi", true, false, false, 50, false),
+              "NEFON_DSV41_AUTO_COT=0 cleanly disables Auto-CoT");
+        unsetenv("NEFON_DSV41_AUTO_COT");
     }
 
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);

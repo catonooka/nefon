@@ -95,6 +95,18 @@ public:
     // Returns 1..100 (or 0 if "none" when out_disable_thinking is set to true).
     static int parse_reasoning_effort(const std::string& s, bool* out_disable_thinking = nullptr);
 
+    // Layer-1 Smart Auto-CoT fast-path: returns true ONLY when a request at low/minimal effort (<=50)
+    // is a short trivial phatic greeting/ack/ping turn with no images, no response_format, and no
+    // explicit thinking budget/enable override. Opt-out via NEFON_DSV41_AUTO_COT=0.
+    static bool should_auto_skip_cot(
+        const std::string& last_user_text,
+        bool last_is_user,
+        bool has_images,
+        bool has_response_format,
+        int effort,
+        bool explicit_budget_or_enable
+    );
+
     // Serialize JSON string with Python json.dumps default separators (", ", ": "), ensure_ascii=False, preserving key order.
     static std::string to_py_json(const std::string& raw_json);
 
