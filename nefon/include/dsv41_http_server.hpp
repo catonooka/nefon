@@ -4,6 +4,7 @@
 #include "dsv41_tokenizer.hpp"
 #include "dsv41_vision.cuh"
 #include "dsv41_dsml_drafter.hpp"
+#include "seawander_stream.hpp"
 #include "constrained_grammar.hpp"
 #include "http_common.hpp"
 #include "http_server.hpp"
@@ -142,6 +143,34 @@ private:
         Dsv41GenParams params,
         std::vector<int> ov_pos,
         std::vector<__nv_bfloat16> ov_rows);
+
+    // SeaWander LiveStream v1.0: Causal Video KV Tube sessions + RFC 6455 Binary WebSocket
+    struct LiveTubeSession {
+        std::string session_id;
+        std::string goal;
+        std::vector<int32_t> token_ids;
+        std::vector<int> ov_pos;
+        std::vector<__nv_bfloat16> ov_rows;
+        int harness_prefix_tokens = 0;
+        int delta_turns = 0;
+        std::vector<std::string> recent_actions;
+        std::chrono::steady_clock::time_point last_used;
+    };
+    std::mutex live_sess_mtx_;
+    std::unordered_map<std::string, LiveTubeSession> live_sessions_;
+    std::unique_ptr<SeaWanderWsServer> sw_ws_;
+    std::atomic<uint64_t> sw_frames_total_{0};
+    std::atomic<uint64_t> sw_delta_frames_{0};
+    std::atomic<uint64_t> sw_s2_escalations_{0};
+
+    std::string handle_seawander_stream_frame(
+        const std::string& conn_id,
+        const nlohmann::json& hdr,
+        const uint8_t* img_bytes,
+        size_t img_len,
+        const std::atomic<bool>& cancel_flag
+    );
+    void reset_seawander_session(const std::string& session_id);
 };
 
 } // namespace dsv41

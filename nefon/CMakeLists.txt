@@ -19,6 +19,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)
 find_package(OpenMP REQUIRED)
 find_package(PkgConfig REQUIRED)
+find_package(ZLIB)
 pkg_check_modules(PCRE2 REQUIRED libpcre2-8)
 pkg_check_modules(LIBCURL libcurl)
 
@@ -143,6 +144,7 @@ if(NOT NEFON_USE_HIP)
         csrc/dsv41/dsv41_tokenizer.cpp
         csrc/dsv41/dsv41_http_server.cpp
         csrc/dsv41/dsv41_cpu_exl3.cpp
+        csrc/dsv41/seawander_stream.cpp
     )
     target_compile_definitions(nefon_core PUBLIC NEFON_HAS_DSV41=1)
     set_source_files_properties(csrc/dsv41/dsv41_tp4_comm.cu PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-O3,-march=native>")
@@ -180,6 +182,14 @@ else()
         Threads::Threads
       OpenMP::OpenMP_CXX
     )
+    if(TARGET CUDA::nvjpeg)
+        target_compile_definitions(nefon_core PUBLIC NEFON_HAS_NVJPEG=1)
+        target_link_libraries(nefon_core PUBLIC CUDA::nvjpeg)
+    endif()
+    if(ZLIB_FOUND)
+        target_compile_definitions(nefon_core PUBLIC NEFON_HAS_ZLIB=1)
+        target_link_libraries(nefon_core PUBLIC ZLIB::ZLIB)
+    endif()
 endif()
 
 add_executable(nefon-serve csrc/server/main_serve.cpp)
@@ -560,6 +570,15 @@ if(BUILD_TESTING)
         target_link_libraries(test_dsv41_vit_attn PRIVATE nefon_core)
         add_test(NAME dsv41_vit_attn COMMAND test_dsv41_vit_attn)
         set_tests_properties(dsv41_vit_attn PROPERTIES LABELS "gpu")
+
+        add_executable(test_dsv41_delta_vit tests/test_dsv41_delta_vit.cu)
+        target_link_libraries(test_dsv41_delta_vit PRIVATE nefon_core)
+        add_test(NAME dsv41_delta_vit COMMAND test_dsv41_delta_vit)
+        set_tests_properties(dsv41_delta_vit PROPERTIES LABELS "gpu")
+
+        add_executable(test_seawander_stream tests/test_seawander_stream.cpp)
+        target_link_libraries(test_seawander_stream PRIVATE nefon_core)
+        add_test(NAME seawander_stream COMMAND test_seawander_stream)
 
         add_executable(test_dsv41_fp4_kv_parity tests/test_dsv41_fp4_kv_parity.cu)
         target_link_libraries(test_dsv41_fp4_kv_parity PRIVATE nefon_core)
