@@ -229,14 +229,18 @@ struct Dsv41EngramBatch {
     };
     std::vector<Task> misses;
     std::vector<std::pair<int, int>> dups; // (dst_idx, src_idx inside batch)
+    std::atomic<int> next_miss{0};
+    int chunk_size = 128;
     std::atomic<int> remaining{0};
     std::mutex mu;
     std::condition_variable cv;
 };
 
-// Multi-threaded asynchronous POSIX pread() reader + clock cache for Engram F8 tables.
+// Multi-threaded asynchronous io_uring / POSIX pread() reader + 16-way sharded clock cache for Engram F8 tables.
 class Dsv41EngramReader {
 public:
+    static constexpr int kCacheShards = 16;
+
     Dsv41EngramReader() = default;
     ~Dsv41EngramReader();
 
@@ -255,7 +259,8 @@ public:
     void wait_batch(const std::shared_ptr<Dsv41EngramBatch>& batch);
 
     bool is_open() const { return open_; }
-    size_t cache_rows() const { return cache_.capacity(); }
+    bool uses_io_uring() const { return io_uring_active_.load(std::memory_order_relaxed); }
+    size_t cache_rows() const { return cache_total_cap_; }
     int64_t num_embeddings(int engram_idx) const {
         return (engram_idx >= 0 && engram_idx < 2) ? layer_files_[engram_idx].num_rows : 0;
     }
@@ -267,24 +272,32 @@ private:
         size_t scales_offset = 0;
         int64_t num_rows = 0;
     };
-    struct Job {
-        std::shared_ptr<Dsv41EngramBatch> batch;
-        int miss_idx = 0;
-    };
+
+    static inline uint32_t shard_of(uint64_t key) noexcept {
+        uint64_t x = (key ^ (key >> 33)) * 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return static_cast<uint32_t>(x & static_cast<uint64_t>(kCacheShards - 1));
+    }
 
     static void parse_safetensors_engram_file(
         const std::string& path, int layer_id, LayerFileMeta& out);
     void worker_loop(int worker_id);
 
     bool open_ = false;
+    bool io_uring_want_ = true;
+    bool sort_misses_ = true;
+    int chunk_max_ = 128;
+    std::atomic<bool> io_uring_active_{false};
+    std::atomic<int> ready_workers_{0};
     LayerFileMeta layer_files_[2];
     std::vector<uint8_t> scales_ram_[2];
-    Dsv41EngramRowCache cache_;
-    std::mutex cache_mu_;
+    size_t cache_total_cap_ = 0;
+    Dsv41EngramRowCache cache_shards_[kCacheShards];
+    std::mutex cache_mu_[kCacheShards];
 
     std::mutex q_mu_;
     std::condition_variable q_cv_;
-    std::deque<Job> queue_;
+    std::deque<std::shared_ptr<Dsv41EngramBatch>> queue_;
     bool stop_ = false;
     std::vector<std::thread> workers_;
 };
@@ -395,6 +408,61 @@ public:
     static inline int tp_inter_offset(int layer_id, int rank) {
         int off = 0;
         for (int r = 0; r < rank; ++r) off += tp_inter_size(layer_id, r);
+        return off;
+    }
+    // Parse NEFON_DSV41_TP4_ATTN_SHARDS: "a,b,c,d" (4 positive ints summing to 8 o_groups = 64 heads).
+    static inline bool parse_tp_attn_shards(const char* spec, int out4[4]) {
+        if (!spec || !spec[0]) return false;
+        int vals[4] = {};
+        int n = 0;
+        const char* p = spec;
+        while (*p && n < 4) {
+            while (*p == ' ' || *p == '\t') ++p;
+            if (!*p) break;
+            if (*p < '0' || *p > '9') return false;
+            int v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+            vals[n++] = v;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p == ',') { ++p; }
+            else if (*p != '\0') return false;
+        }
+        if (n != 4 || *p != '\0') return false;
+        int s = 0;
+        for (int r = 0; r < 4; ++r) {
+            if (vals[r] < 1) return false;
+            s += vals[r];
+        }
+        if (s != 8) return false;
+        for (int r = 0; r < 4; ++r) out4[r] = vals[r];
+        return true;
+    }
+    static inline const int* tp_attn_og_table() {
+        static const struct Table {
+            int t[4];
+            Table() {
+                t[0] = t[1] = t[2] = t[3] = 2;
+                if (const char* env = std::getenv("NEFON_DSV41_TP4_ATTN_SHARDS"); env && env[0] != '\0') {
+                    int parsed[4] = {};
+                    if (parse_tp_attn_shards(env, parsed)) {
+                        for (int r = 0; r < 4; ++r) t[r] = parsed[r];
+                        std::fprintf(stderr,
+                            "[Dsv41Weights TP=4] Custom NEFON_DSV41_TP4_ATTN_SHARDS: o_groups=[%d,%d,%d,%d] (heads=[%d,%d,%d,%d])\n",
+                            t[0], t[1], t[2], t[3], t[0] * 8, t[1] * 8, t[2] * 8, t[3] * 8);
+                    } else {
+                        std::fprintf(stderr,
+                            "[Dsv41Weights TP=4] WARNING: ignoring invalid NEFON_DSV41_TP4_ATTN_SHARDS='%s' (expected 4 positive ints summing to 8)\n",
+                            env);
+                    }
+                }
+            }
+        } tbl;
+        return tbl.t;
+    }
+    static inline int tp_og_size(int rank) { return tp_attn_og_table()[rank]; }
+    static inline int tp_og_offset(int rank) {
+        int off = 0;
+        for (int r = 0; r < rank; ++r) off += tp_og_size(r);
         return off;
     }
     // 129,280 / 128 = 1010 = 253 + 253 + 252 + 252 -> [32384, 32384, 32256, 32256]

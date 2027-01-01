@@ -43,6 +43,7 @@ struct ServerConfig {
     // placeholder tokens through a text-only model.
     bool vision_enabled = true;
     bool ngram_draft = true;                // --no-ngram-draft: prompt-lookup drafting off (bit-reproducible greedy)
+    std::string draft_corpus_path;          // --draft-corpus <dir_or_file>: workspace suffix-index corpus for zero-KL drafting
     int vision_max_attachments = 16;       // --vision-max-attachments (per request)
     bool vision_allow_http = false;        // --vision-allow-http: ffmpeg fetches http(s) URLs (SSRF risk)
     bool vision_allow_local_files = false; // --vision-allow-local-files: ffmpeg opens host paths
@@ -145,6 +146,7 @@ private:
         std::atomic<uint64_t> prompt_tokens{0}, output_tokens{0}, reasoning_tokens{0};
         std::atomic<uint64_t> prefill_us{0}, decode_us{0}, decode_tokens{0};
         std::atomic<uint64_t> spec_steps{0}, spec_accepted{0}, m1_steps{0}, think_forced{0};
+        std::atomic<uint64_t> cow_forks{0}, cow_shared_tokens{0};
     } stats_;
     std::mutex finish_mtx_;
     std::map<std::string, uint64_t> finish_; // completed requests by finish/stop reason

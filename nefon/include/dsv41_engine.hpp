@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "dsv41_config.hpp"
+#include "dsv41_cpu_exl3.hpp"
 #include "dsv41_kernels.cuh"
 #include "dsv41_paged_kv.hpp"
 #include "dsv41_sidecar.cuh"
@@ -150,7 +151,7 @@ struct Dsv41KvState {
     int dspark_gpu = 0;
     float* dspark_ring_kv[3] = {};
 
-    static constexpr int kMaxSpecBackup = 16;
+    static constexpr int kMaxSpecBackup = 32;
     int bak_pos = 0;
     int bak_clen[kNumKvSrc] = {};
     bool bak_has_half[kNumKvSrc] = {};
@@ -280,11 +281,14 @@ public:
         // Optional speculative tree topology (size == 1 + drafts.size(), [0] = -1, [i] = parent row in [0, i-1]).
         // Empty => standard linear chain verification.
         std::vector<int32_t> tree_parents;
-        // Optional Constrained JSON grammar mask (GaaD-lite): drafts[0..forced_accept_count-1] are
-        // deterministically forced (100% accepted without sampling), then row `forced_accept_count`
-        // is sampled via `sample_masked_token` against `grammar_mask`.
+        // Optional Constrained JSON grammar mask:
+        //   - Forced-literal mode (`grammar_mask_stride == 0`): drafts[0..forced_accept_count-1]
+        //     are deterministically forced, then row `forced_accept_count` is masked by `grammar_mask`.
+        //   - Speculative grammar mode (`grammar_mask_stride > 0`): row `lt` (0..drafts.size()) is
+        //     masked by `grammar_mask + lt * grammar_mask_stride`.
         const uint32_t* grammar_mask = nullptr;
         int forced_accept_count = 0;
+        int grammar_mask_stride = 0;
         // Optional boundary token (e.g. </think>): stop verifying speculative drafts right after emitting it
         // so grammar constraints activate cleanly on the very next token.
         int32_t stop_spec_at_tok = -1;
@@ -340,7 +344,24 @@ public:
     int moe_tail_min_keep() const { return (!ws_.empty() && ws_[0].h_tail_skip) ? ws_[0].h_tail_skip->min_keep : 4; }
     bool tp4_ar_bf16() const { return tp4_comm_.ar_bf16(); }
     void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }
+    bool tp4_ar_int16() const { return tp4_comm_.ar_int16(); }
     void set_tp4_ar_int16(bool v) { if (tp4_comm_.ar_int16() != v) { tp4_comm_.set_ar_int16(v); invalidate_tp4_graphs(); } }
+    int ghost_cold_mode() const { return ghost_cold_mode_; }
+    void set_ghost_cold_mode(int m) { ghost_cold_mode_ = m; }
+    float cpu_cold_ratio() const { return cpu_cold_ratio_; }
+    void set_cpu_cold_ratio(float v) { cpu_cold_ratio_ = v; }
+    int cpu_cold_max_m() const { return cpu_cold_max_m_; }
+    void set_cpu_cold_max_m(int v) { cpu_cold_max_m_ = v; }
+    int cpu_cold_min_gpu() const { return cpu_cold_min_gpu_; }
+    void set_cpu_cold_min_gpu(int v) { cpu_cold_min_gpu_ = v; }
+    float cpu_cold_credit() const { return cpu_cold_credit_; }
+    void set_cpu_cold_credit(float v) { cpu_cold_credit_ = v; }
+    int pf_cpu_max_t() const { return pf_cpu_max_t_; }
+    void set_pf_cpu_max_t(int v) { pf_cpu_max_t_ = v; }
+    int pf_cpu_max_m() const { return pf_cpu_max_m_; }
+    void set_pf_cpu_max_m(int v) { pf_cpu_max_m_ = v; }
+    float pf_cpu_ratio() const { return pf_cpu_ratio_; }
+    void set_pf_cpu_ratio(float v) { pf_cpu_ratio_ = v; }
     void clear_prefix_cache();
     size_t prefix_cache_bytes() const { return prefix_cache_bytes_; }
     size_t prefix_cache_entries() const { return prefix_cache_.size(); }
@@ -448,6 +469,7 @@ private:
         uint32_t* d_tree_comp_mask = nullptr; // [4, 8]
         int32_t*  d_tree_pair_pos  = nullptr; // [8]
         int32_t*  d_tree_win_rows  = nullptr; // [8]
+        float*    d_y_cpu_f32      = nullptr; // [32, H] rank-0 staging for CPU-offloaded cold experts
     };
 
     void run_layer_range(
@@ -484,6 +506,14 @@ private:
     bool pf_hist_valid_ = false;
     bool has_vis_toks_ = false;
     float dspark_cum_th_ = -1.0f; // <0 => use default/env NEFON_DSV41_DSPARK_CUM
+    int ghost_cold_mode_ = -1;    // <0 => use env NEFON_DSV41_GHOST_COLD; 0=off, 1=on
+    float cpu_cold_ratio_ = -1.0f;  // <0 => use env NEFON_DSV41_CPU_COLD_RATIO (default 0.85); 0=off
+    int cpu_cold_max_m_ = -1;       // <0 => use env NEFON_DSV41_CPU_COLD_MAX_M (default 2)
+    int cpu_cold_min_gpu_ = -1;     // <0 => use env NEFON_DSV41_CPU_COLD_MIN_GPU (default 1)
+    float cpu_cold_credit_ = -1.0f; // <0 => use env NEFON_DSV41_CPU_COLD_CREDIT (default 0.0 ms)
+    int pf_cpu_max_t_ = -1;         // <0 => use env NEFON_DSV41_PREFILL_CPU_MAX_T (default 1280); 0=off
+    int pf_cpu_max_m_ = -1;         // <0 => use env NEFON_DSV41_PREFILL_CPU_MAX_M (default 6)
+    float pf_cpu_ratio_ = -1.0f;    // <0 => use env NEFON_DSV41_PREFILL_CPU_RATIO (default 0.80)
 
     __nv_bfloat16* d_embed_noise_last_ = nullptr;
     __nv_bfloat16* d_embed_row_last_ = nullptr;
@@ -543,7 +573,8 @@ private:
         uint64_t* const* slot_rng, const int32_t* const* slot_drafts,
         std::vector<int32_t>& out_toks,
         const int32_t* slot_sup_tok = nullptr, const float* slot_sup_bias = nullptr,
-        const uint32_t* const* slot_grammar_mask = nullptr, const int* slot_forced_cnt = nullptr);
+        const uint32_t* const* slot_grammar_mask = nullptr, const int* slot_forced_cnt = nullptr,
+        const int* slot_grammar_stride = nullptr);
     void dspark_seed_ragged_tp4(const int32_t keep_n[kDsv41RaggedMaxSlots], int M, int B, const int* slots, const int* pos0_arr);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
     void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
@@ -561,6 +592,7 @@ private:
     void capture_mid_ckpt_slot_tp4(int slot, int pos);
 
     Dsv41Tp4Comm tp4_comm_;
+    int tp4_prefill_w_[4] = {25, 25, 25, 25};
     Dsv41KvState tp_kv_[4];
     struct ImgOverrideSpan {
         int start = 0;
@@ -629,6 +661,15 @@ private:
     static constexpr int kMaxEgPrefetch = 32;
     Dsv41RaggedMeta* h_ragged_meta_pin_[4] = {};
     int32_t*         h_ragged_keep_pin_ = nullptr;
+    half*            h_x_cpu_f16_ = nullptr;  // pinned [32, H] D2H MoE input for CPU cold pool
+    float*           h_y_cpu_f32_ = nullptr;  // pinned [32, H] CPU cold-expert partial sum
+    half*            h_x_pf_f16_ = nullptr;   // lazily allocated pinned [h_pf_cpu_cap_t_, H] for NEF-06 hybrid prefill
+    float*           h_y_pf_f32_ = nullptr;   // lazily allocated pinned [h_pf_cpu_cap_t_, H] for NEF-06 hybrid prefill
+    int              h_pf_cpu_cap_t_ = 0;
+    cudaEvent_t      ev_pf_x_ready_ = nullptr;
+    cudaEvent_t      ev_pf_x_done_  = nullptr;
+    Dsv41CpuExl3Pool cpu_exl3_pool_;
+    double           tp4_pcie_mib_per_ms_[4] = {19.0, 19.0, 19.0, 19.0};
     uint8_t* h_eg_codes_pin_[2] = {};
     uint8_t* h_eg_scales_pin_[2] = {};
     int eg_pf_pos_ = -1;

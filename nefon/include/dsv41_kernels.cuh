@@ -454,9 +454,11 @@ void launch_dsv41_sparse_attn(
     cudaStream_t stream
 );
 
-// Helper: F32 -> half conversion & F16/F32 residual add
+// Helper: F32 <-> F16/BF16 conversion
 void launch_dsv41_f32_to_f16(const float* src, half* dst, size_t n, cudaStream_t stream);
 void launch_dsv41_f16_to_f32(const half* src, float* dst, size_t n, cudaStream_t stream);
+void launch_dsv41_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t stream);
+void launch_dsv41_bf16_to_f32(const __nv_bfloat16* src, float* dst, size_t n, cudaStream_t stream);
 
 void launch_dsv41_sparse_attn_ex(
     const float* d_q_f32,
@@ -681,6 +683,13 @@ void launch_dsv41_moe_route(
 );
 
 // Full MoE forward (Shared + Routed across VRAM resident & Pinned-Host cold experts via pipelined DMA ring!)
+struct Dsv41PrefillColdHook {
+    // Called after ws.cpu_cold_list[0..n_cold) and ws.cpu_counts/offs/rows/wts are ready,
+    // BEFORE GPU issues cold-expert DMA. Setting skip_cold[ci] = 1 omits expert ci from GPU DMA & LRU.
+    void (*on_cold_ready)(void* ctx, int n_cold, uint8_t* skip_cold) = nullptr;
+    void* ctx = nullptr;
+};
+
 void launch_dsv41_moe_forward(
     Dsv41DeviceWorkspace& ws,
     const Dsv41DenseLayerWeights& lw,
@@ -689,7 +698,8 @@ void launch_dsv41_moe_forward(
     const float* d_topk_w,       // [T, top_k] (device!)
     int T, int H, int inter, int top_k, float swiglu_limit,
     float* d_out_f32,            // [T, H]
-    cudaStream_t stream
+    cudaStream_t stream,
+    Dsv41PrefillColdHook cold_hook = {}
 );
 
 // Zero-sync GPU-resident MoE forward for T <= 8 (falls back to launch_dsv41_moe_forward when ineligible).
@@ -726,7 +736,9 @@ void launch_dsv41_moe_dev_buckets(
 void launch_dsv41_moe_dev_drain_cold(
     Dsv41DeviceWorkspace& ws, const Dsv41DenseLayerWeights& lw,
     const half* d_x_f16, int H, int inter, float swiglu_limit,
-    float* d_out_f32, cudaStream_t stream);
+    float* d_out_f32, cudaStream_t stream,
+    const uint8_t* cpu_skip_mask = nullptr,
+    bool copy_stream_synced = false);
 
 void launch_dsv41_accum_pf_hist(
     const int32_t* d_topk_idx, int T, int top_k, int E,
