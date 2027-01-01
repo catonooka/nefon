@@ -2,22 +2,24 @@
 """Operator Task 14 verification harness: chonk.cpp vs nefon-serve parity & feature E2E.
 
 Usage:
-  # Step 1 (while chonk-8082-nemochonk.service is still running):
+  # Step 1 (against a chonk.cpp reference server):
   python3 verify_nemochonk_parity.py --mode record-reference \
       --base-url http://127.0.0.1:8082 \
-      --out /home/hermes/.hermes/cache/scratch/chonk_ref_baseline.json
+      --out /tmp/chonk_ref_baseline.json
 
-  # Step 2 (after stopping chonk.cpp and starting nefon-serve on 8082):
+  # Step 2 (after switching the server to nefon-serve):
   python3 verify_nemochonk_parity.py --mode verify-nefon \
       --base-url http://127.0.0.1:8082 \
-      --reference /home/hermes/.hermes/cache/scratch/chonk_ref_baseline.json
+      --reference /tmp/chonk_ref_baseline.json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -274,7 +276,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Verify NemoChonk parity in nefon vs chonk.cpp")
     parser.add_argument("--mode", choices=["record-reference", "verify-nefon"], required=True)
     parser.add_argument("--base-url", default="http://127.0.0.1:8082")
-    parser.add_argument("--out", default="/home/hermes/.hermes/cache/scratch/chonk_ref_baseline.json")
+    parser.add_argument(
+        "--out",
+        default=os.path.join(tempfile.gettempdir(), "chonk_ref_baseline.json"),
+    )
     parser.add_argument("--reference", default=None)
     args = parser.parse_args()
 

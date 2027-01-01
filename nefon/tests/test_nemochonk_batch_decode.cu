@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -246,88 +247,92 @@ bool test_edge_cases_and_regressions(const std::string& path) {
         }
     }
 
-    NemoChonkEngine engine;
-    engine.load(options_for(path, 3));
-    if (engine.prefill_slot(0, {1, 2, 3, 4}, cancel) != 0 ||
-        engine.prefill_slot(1, {5, 6, 7}, cancel) != 0) {
-        return false;
-    }
-    const auto slot0_logits = engine.logits_cpu(0);
-    const auto slot1_logits = engine.logits_cpu(1);
-    const int64_t slot0_seq = engine.seq_len(0);
-    const int64_t slot1_seq = engine.seq_len(1);
-
-    // Duplicate slots, out-of-range slots, mismatched sizes, and invalid tokens must throw.
-    auto expect_invalid = [](auto fn, const char* label) {
-        try {
-            fn();
-        } catch (const std::invalid_argument&) {
-            return true;
+    {
+        NemoChonkEngine engine;
+        engine.load(options_for(path, 3));
+        if (engine.prefill_slot(0, {1, 2, 3, 4}, cancel) != 0 ||
+            engine.prefill_slot(1, {5, 6, 7}, cancel) != 0) {
+            return false;
         }
-        std::cerr << "FAIL: expected std::invalid_argument for " << label << "\n";
-        return false;
-    };
-    std::vector<std::vector<float>> ignored;
-    if (!expect_invalid([&] { engine.decode_batch({0, 0}, {1, 2}, ignored, cancel); }, "duplicate slots") ||
-        !expect_invalid([&] { engine.decode_batch({}, {}, ignored, cancel); }, "empty batch") ||
-        !expect_invalid([&] { engine.decode_batch({0, 1}, {1}, ignored, cancel); }, "size mismatch") ||
-        !expect_invalid([&] { engine.decode_batch({3}, {1}, ignored, cancel); }, "slot out of range") ||
-        !expect_invalid([&] { engine.decode_batch({-1}, {1}, ignored, cancel); }, "negative slot") ||
-        !expect_invalid([&] { engine.decode_batch({0}, {99999}, ignored, cancel); }, "token out of vocab")) {
-        return false;
-    }
+        const auto slot0_logits = engine.logits_cpu(0);
+        const auto slot1_logits = engine.logits_cpu(1);
+        const int64_t slot0_seq = engine.seq_len(0);
+        const int64_t slot1_seq = engine.seq_len(1);
 
-    // Empty prefill_slot must preserve existing slot state (matching legacy prefill).
-    if (engine.prefill_slot(0, {}, cancel) != 0 ||
-        engine.seq_len(0) != slot0_seq ||
-        !close_vector("empty_prefill_slot", engine.logits_cpu(0), slot0_logits, 0.0)) {
-        std::cerr << "FAIL: empty prefill_slot clobbered slot state\n";
-        return false;
-    }
+        // Duplicate slots, out-of-range slots, mismatched sizes, and invalid tokens must throw.
+        auto expect_invalid = [](auto fn, const char* label) {
+            try {
+                fn();
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            std::cerr << "FAIL: expected std::invalid_argument for " << label << "\n";
+            return false;
+        };
+        std::vector<std::vector<float>> ignored;
+        if (!expect_invalid([&] { engine.decode_batch({0, 0}, {1, 2}, ignored, cancel); }, "duplicate slots") ||
+            !expect_invalid([&] { engine.decode_batch({}, {}, ignored, cancel); }, "empty batch") ||
+            !expect_invalid([&] { engine.decode_batch({0, 1}, {1}, ignored, cancel); }, "size mismatch") ||
+            !expect_invalid([&] { engine.decode_batch({3}, {1}, ignored, cancel); }, "slot out of range") ||
+            !expect_invalid([&] { engine.decode_batch({-1}, {1}, ignored, cancel); }, "negative slot") ||
+            !expect_invalid([&] { engine.decode_batch({0}, {99999}, ignored, cancel); }, "token out of vocab")) {
+            return false;
+        }
 
-    // Pre-cancelled prefill_slot and decode_batch must return -2 without mutating any slot.
-    std::atomic_bool cancelled{true};
-    const uint64_t cancels_before = engine.stats().cancelled;
-    if (engine.prefill_slot(0, {9, 10}, cancelled) != -2 ||
-        engine.decode_batch({0, 1}, {8, 9}, ignored, cancelled) != -2) {
-        std::cerr << "FAIL: cancelled slot ops did not return -2\n";
-        return false;
-    }
-    if (engine.stats().cancelled != cancels_before + 2 ||
-        engine.seq_len(0) != slot0_seq || engine.seq_len(1) != slot1_seq ||
-        !close_vector("cancelled_slot0", engine.logits_cpu(0), slot0_logits, 0.0) ||
-        !close_vector("cancelled_slot1", engine.logits_cpu(1), slot1_logits, 0.0)) {
-        std::cerr << "FAIL: cancelled ops mutated slot state or stats\n";
-        return false;
-    }
+        // Empty prefill_slot must preserve existing slot state (matching legacy prefill).
+        if (engine.prefill_slot(0, {}, cancel) != 0 ||
+            engine.seq_len(0) != slot0_seq ||
+            !close_vector("empty_prefill_slot", engine.logits_cpu(0), slot0_logits, 0.0)) {
+            std::cerr << "FAIL: empty prefill_slot clobbered slot state\n";
+            return false;
+        }
 
-    // Operating on slot 1 via decode_step_slot must leave slot 0 active and intact.
-    if (engine.decode_step_slot(1, 11, cancel) != 0 ||
-        engine.seq_len() != slot0_seq ||
-        engine.seq_len(1) != slot1_seq + 1 ||
-        !close_vector("active_slot0_preserved", engine.logits_cpu(), slot0_logits, 0.0)) {
-        std::cerr << "FAIL: decode_step_slot did not preserve active slot 0\n";
-        return false;
-    }
+        // Pre-cancelled prefill_slot and decode_batch must return -2 without mutating any slot.
+        std::atomic_bool cancelled{true};
+        const uint64_t cancels_before = engine.stats().cancelled;
+        if (engine.prefill_slot(0, {9, 10}, cancelled) != -2 ||
+            engine.decode_batch({0, 1}, {8, 9}, ignored, cancelled) != -2) {
+            std::cerr << "FAIL: cancelled slot ops did not return -2\n";
+            return false;
+        }
+        if (engine.stats().cancelled != cancels_before + 2 ||
+            engine.seq_len(0) != slot0_seq || engine.seq_len(1) != slot1_seq ||
+            !close_vector("cancelled_slot0", engine.logits_cpu(0), slot0_logits, 0.0) ||
+            !close_vector("cancelled_slot1", engine.logits_cpu(1), slot1_logits, 0.0)) {
+            std::cerr << "FAIL: cancelled ops mutated slot state or stats\n";
+            return false;
+        }
 
-    // Unified CUDA Graph single-slot path must still capture and replay when max_batch_slots > 1.
-    NemoChonkEngine unified;
-    unified.load(options_for(path, 2, hf::NemoChonkGraphMode::Unified));
-    NemoChonkEngine eager_ref;
-    eager_ref.load(options_for(path, 1, hf::NemoChonkGraphMode::EagerOnly));
-    const std::vector<int64_t> gprompt = {1, 2, 3, 4, 5, 6};
-    if (unified.prefill(gprompt, cancel) != 0 || eager_ref.prefill(gprompt, cancel) != 0) return false;
-    for (int t = 7; t <= 10; ++t) {
-        if (unified.decode_step(t, cancel) != 0 || eager_ref.decode_step(t, cancel) != 0) return false;
-        if (!close_vector("unified_graph_step_" + std::to_string(t),
-                          unified.logits_cpu(), eager_ref.logits_cpu(), 1e-4)) {
+        // Operating on slot 1 via decode_step_slot must leave slot 0 active and intact.
+        if (engine.decode_step_slot(1, 11, cancel) != 0 ||
+            engine.seq_len() != slot0_seq ||
+            engine.seq_len(1) != slot1_seq + 1 ||
+            !close_vector("active_slot0_preserved", engine.logits_cpu(), slot0_logits, 0.0)) {
+            std::cerr << "FAIL: decode_step_slot did not preserve active slot 0\n";
             return false;
         }
     }
-    if (unified.stats().graph_captures < 1 || unified.stats().graph_replays < 2) {
-        std::cerr << "FAIL: Unified graph regression captures=" << unified.stats().graph_captures
-                  << " replays=" << unified.stats().graph_replays << "\n";
-        return false;
+
+    // Unified CUDA Graph single-slot path must still capture and replay when max_batch_slots > 1.
+    {
+        NemoChonkEngine unified;
+        unified.load(options_for(path, 2, hf::NemoChonkGraphMode::Unified));
+        NemoChonkEngine eager_ref;
+        eager_ref.load(options_for(path, 1, hf::NemoChonkGraphMode::EagerOnly));
+        const std::vector<int64_t> gprompt = {1, 2, 3, 4, 5, 6};
+        if (unified.prefill(gprompt, cancel) != 0 || eager_ref.prefill(gprompt, cancel) != 0) return false;
+        for (int t = 7; t <= 10; ++t) {
+            if (unified.decode_step(t, cancel) != 0 || eager_ref.decode_step(t, cancel) != 0) return false;
+            if (!close_vector("unified_graph_step_" + std::to_string(t),
+                              unified.logits_cpu(), eager_ref.logits_cpu(), 1e-4)) {
+                return false;
+            }
+        }
+        if (unified.stats().graph_captures < 1 || unified.stats().graph_replays < 2) {
+            std::cerr << "FAIL: Unified graph regression captures=" << unified.stats().graph_captures
+                      << " replays=" << unified.stats().graph_replays << "\n";
+            return false;
+        }
     }
 
     // PHOTON-compressed slot + ordinary slot must fall back cleanly to sequential decode_batch.
@@ -367,17 +372,24 @@ bool test_edge_cases_and_regressions(const std::string& path) {
 }  // namespace
 
 int main() {
-    const std::filesystem::path path =
-        "/home/hermes/.hermes/cache/scratch/nemochonk_batch_decode.gguf";
+    const char* env_tmp = std::getenv("TMPDIR");
+    const std::filesystem::path tmp_dir =
+        (env_tmp && env_tmp[0] != '\0') ? std::filesystem::path(env_tmp)
+                                        : std::filesystem::temp_directory_path();
+    const std::filesystem::path path = tmp_dir / "nemochonk_batch_decode.gguf";
     std::filesystem::create_directories(path.parent_path());
     nemochonk_synthetic::write_model(path);
+    int rc = 0;
     try {
-        if (!test_parity_and_recycle(path.string())) return 1;
-        if (!test_edge_cases_and_regressions(path.string())) return 1;
+        if (!test_parity_and_recycle(path.string())) rc = 1;
+        else if (!test_edge_cases_and_regressions(path.string())) rc = 1;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: exception: " << e.what() << "\n";
-        return 1;
+        rc = 1;
     }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (rc != 0) return rc;
     std::cout << "test_nemochonk_batch_decode ALL PASSED\n";
     return 0;
 }

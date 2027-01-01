@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -62,8 +63,11 @@ bool check_step(const std::string& label, NemoChonkEngine& engine, Oracle& oracl
 }  // namespace
 
 int main() {
-    const std::filesystem::path path =
-        "/home/hermes/.hermes/cache/scratch/nemochonk_engine_synthetic.gguf";
+    const char* env_tmp = std::getenv("TMPDIR");
+    const std::filesystem::path tmp_dir =
+        (env_tmp && env_tmp[0] != '\0') ? std::filesystem::path(env_tmp)
+                                        : std::filesystem::temp_directory_path();
+    const std::filesystem::path path = tmp_dir / "nemochonk_engine_synthetic.gguf";
     std::filesystem::create_directories(path.parent_path());
     const auto model = nemochonk_synthetic::make_model();
     nemochonk_synthetic::write_model(path);
@@ -100,41 +104,58 @@ int main() {
         return 1;
     }
 
-    NemoChonkEngine unified;
-    try { unified.load(options_for(path.string(), hf::NemoChonkGraphMode::Unified)); }
-    catch (const std::exception& e) { std::cerr << "FAIL: unified load: " << e.what() << "\n"; return 1; }
-    Oracle unified_oracle(model);
-    unified_oracle.run(prompt);
-    if (unified.prefill(prompt, cancel) != 0 ||
-        !close_vector("unified_prefill", unified.logits_cpu(), prefill_logits) ||
-        !close_vector("unified_prefill_hidden", unified.last_hidden_normed_device(), prefill_hidden) ||
-        !check_step("unified_prefill_oracle", unified, unified_oracle)) return 1;
-    for (size_t i = 0; i < decode_tokens.size(); ++i) {
-        if (unified.decode_step(decode_tokens[i], cancel) != 0 ||
-            !close_vector("unified_decode_" + std::to_string(i), unified.logits_cpu(), eager_logits[i]) ||
-            !close_vector("unified_decode_hidden_" + std::to_string(i), unified.last_hidden_normed_device(), eager_hidden[i])) return 1;
-    }
-    if (unified.decode_greedy(14, cancel) < 0 ||
-        !close_vector("unified_greedy", unified.logits_cpu(), eager.logits_cpu())) return 1;
+    const auto eager_greedy_logits = eager.logits_cpu();
 
-    NemoChonkEngine cached;
-    try { cached.load(options_for(path.string(), hf::NemoChonkGraphMode::Unified, 8)); }
-    catch (const std::exception& e) { std::cerr << "FAIL: cached load: " << e.what() << "\n"; return 1; }
-    if (cached.prefill(prompt, cancel) != 0) return 1;
-    for (size_t i = 0; i < decode_tokens.size(); ++i) {
-        if (cached.decode_step(decode_tokens[i], cancel) != 0 ||
-            !close_vector("cached_decode_" + std::to_string(i), cached.logits_cpu(), eager_logits[i])) return 1;
+    {
+        NemoChonkEngine unified;
+        try { unified.load(options_for(path.string(), hf::NemoChonkGraphMode::Unified)); }
+        catch (const std::exception& e) { std::cerr << "FAIL: unified load: " << e.what() << "\n"; return 1; }
+        Oracle unified_oracle(model);
+        unified_oracle.run(prompt);
+        if (unified.prefill(prompt, cancel) != 0 ||
+            !close_vector("unified_prefill", unified.logits_cpu(), prefill_logits) ||
+            !close_vector("unified_prefill_hidden", unified.last_hidden_normed_device(), prefill_hidden) ||
+            !check_step("unified_prefill_oracle", unified, unified_oracle)) return 1;
+        for (size_t i = 0; i < decode_tokens.size(); ++i) {
+            if (unified.decode_step(decode_tokens[i], cancel) != 0 ||
+                !close_vector("unified_decode_" + std::to_string(i), unified.logits_cpu(), eager_logits[i]) ||
+                !close_vector("unified_decode_hidden_" + std::to_string(i), unified.last_hidden_normed_device(), eager_hidden[i])) return 1;
+        }
+        if (unified.decode_greedy(14, cancel) < 0 ||
+            !close_vector("unified_greedy", unified.logits_cpu(), eager_greedy_logits)) return 1;
+        const auto& us = unified.stats();
+        if (us.vram_bytes > 48ull * 1024 * 1024) {
+            std::cerr << "FAIL: synthetic engine VRAM budget\n";
+            return 1;
+        }
+        if (us.graph_captures < 1 || us.graph_replays < 1) {
+            std::cerr << "FAIL: unified mode did not capture/replay a CUDA graph\n";
+            return 1;
+        }
     }
 
-    NemoChonkEngine prefix;
-    try { prefix.load(options_for(path.string())); }
-    catch (const std::exception& e) { std::cerr << "FAIL: prefix load: " << e.what() << "\n"; return 1; }
-    const std::vector<int64_t> short_prompt(prompt.begin(), prompt.begin() + 4);
-    if (prefix.prefill(short_prompt, cancel) != 0 || prefix.prefill(prompt, cancel) != 0 ||
-        prefix.seq_len() != static_cast<int64_t>(prompt.size()) ||
-        prefix.stats().prefix_hits < 1 || prefix.stats().tokens_processed != 9) {
-        std::cerr << "FAIL: prefix cache extension/statistics\n";
-        return 1;
+    {
+        NemoChonkEngine cached;
+        try { cached.load(options_for(path.string(), hf::NemoChonkGraphMode::Unified, 8)); }
+        catch (const std::exception& e) { std::cerr << "FAIL: cached load: " << e.what() << "\n"; return 1; }
+        if (cached.prefill(prompt, cancel) != 0) return 1;
+        for (size_t i = 0; i < decode_tokens.size(); ++i) {
+            if (cached.decode_step(decode_tokens[i], cancel) != 0 ||
+                !close_vector("cached_decode_" + std::to_string(i), cached.logits_cpu(), eager_logits[i])) return 1;
+        }
+    }
+
+    {
+        NemoChonkEngine prefix;
+        try { prefix.load(options_for(path.string())); }
+        catch (const std::exception& e) { std::cerr << "FAIL: prefix load: " << e.what() << "\n"; return 1; }
+        const std::vector<int64_t> short_prompt(prompt.begin(), prompt.begin() + 4);
+        if (prefix.prefill(short_prompt, cancel) != 0 || prefix.prefill(prompt, cancel) != 0 ||
+            prefix.seq_len() != static_cast<int64_t>(prompt.size()) ||
+            prefix.stats().prefix_hits < 1 || prefix.stats().tokens_processed != 9) {
+            std::cerr << "FAIL: prefix cache extension/statistics\n";
+            return 1;
+        }
     }
 
     eager.reset();
@@ -144,40 +165,39 @@ int main() {
     if (eager.prefill(reset_prompt, cancel) != 0 || eager.seq_len() != 3 ||
         !check_step("reset", eager, reset_oracle)) return 1;
 
-    NemoChonkEngine cancelled;
-    try { cancelled.load(options_for(path.string())); }
-    catch (const std::exception& e) { std::cerr << "FAIL: cancelled load: " << e.what() << "\n"; return 1; }
-    std::atomic_bool stop{false};
-    std::vector<int64_t> long_prompt;
-    for (int i = 0; i < 128; ++i) long_prompt.push_back(1 + (i % 17));
-    std::thread canceller([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        stop.store(true);
-    });
-    const int cancel_rc = cancelled.prefill(long_prompt, stop);
-    canceller.join();
-    if (cancel_rc == 0 || cancelled.seq_len() == 0 || cancelled.seq_len() == static_cast<int64_t>(long_prompt.size()) ||
-        cancelled.stats().cancelled < 1) {
-        std::cerr << "FAIL: cancellation must stop mid-prefill without completing the sequence\n";
-        return 1;
-    }
-    cancelled.reset();
-    stop.store(false);
-    if (cancelled.prefill(reset_prompt, stop) != 0 || cancelled.seq_len() != 3) {
-        std::cerr << "FAIL: reset after cancellation\n";
-        return 1;
+    {
+        NemoChonkEngine cancelled;
+        try { cancelled.load(options_for(path.string())); }
+        catch (const std::exception& e) { std::cerr << "FAIL: cancelled load: " << e.what() << "\n"; return 1; }
+        std::atomic_bool stop{false};
+        std::vector<int64_t> long_prompt;
+        for (int i = 0; i < 128; ++i) long_prompt.push_back(1 + (i % 17));
+        std::thread canceller([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            stop.store(true);
+        });
+        const int cancel_rc = cancelled.prefill(long_prompt, stop);
+        canceller.join();
+        if (cancel_rc == 0 || cancelled.seq_len() == 0 || cancelled.seq_len() == static_cast<int64_t>(long_prompt.size()) ||
+            cancelled.stats().cancelled < 1) {
+            std::cerr << "FAIL: cancellation must stop mid-prefill without completing the sequence\n";
+            return 1;
+        }
+        cancelled.reset();
+        stop.store(false);
+        if (cancelled.prefill(reset_prompt, stop) != 0 || cancelled.seq_len() != 3) {
+            std::cerr << "FAIL: reset after cancellation\n";
+            return 1;
+        }
     }
 
     const auto& es = eager.stats();
-    const auto& us = unified.stats();
-    if (es.vram_bytes > 48ull * 1024 * 1024 || us.vram_bytes > 48ull * 1024 * 1024) {
+    if (es.vram_bytes > 48ull * 1024 * 1024) {
         std::cerr << "FAIL: synthetic engine VRAM budget\n";
         return 1;
     }
-    if (us.graph_captures < 1 || us.graph_replays < 1) {
-        std::cerr << "FAIL: unified mode did not capture/replay a CUDA graph\n";
-        return 1;
-    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
     std::cout << "test_nemochonk_engine_synthetic ALL PASSED\n";
     return 0;
 }

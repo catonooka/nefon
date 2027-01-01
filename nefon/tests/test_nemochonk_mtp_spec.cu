@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -86,40 +87,44 @@ int64_t wrong_token(int64_t token) {
 
 // Test 10.3: N-gram drafter hits on GPU engine and produces identical tokens with spec_accepted > 0.
 bool test_ngram_gpu(const std::string& path) {
-    NemoChonkEngine engine;
-    load_engine(engine, path, /*force_cpu=*/false);
-    if (engine.stats().vram_bytes == 0) {
-        std::cerr << "FAIL: ngram test expected GPU device path\n";
-        return false;
-    }
     std::atomic_bool cancel{false};
-    const std::vector<int64_t> history = {1, 2, 3, 4, 5, 6, 1, 2, 3};
-    if (engine.prefill(history, cancel) != 0) return false;
+    {
+        NemoChonkEngine engine;
+        load_engine(engine, path, /*force_cpu=*/false);
+        if (engine.stats().vram_bytes == 0) {
+            std::cerr << "FAIL: ngram test expected GPU device path\n";
+            return false;
+        }
+        const std::vector<int64_t> history = {1, 2, 3, 4, 5, 6, 1, 2, 3};
+        if (engine.prefill(history, cancel) != 0) return false;
 
-    const auto four = engine.lookup_ngram_draft(4, 4, 4);
-    const std::vector<int64_t> want_four = {5, 6, 1, 2};
-    if (four != want_four) {
-        std::cerr << "FAIL: 4-gram lookup\n";
-        return false;
-    }
-    if (engine.propose_draft_tokens(4, 4, nullptr) != want_four) {
-        std::cerr << "FAIL: automatic prompt-lookup draft\n";
-        return false;
+        const auto four = engine.lookup_ngram_draft(4, 4, 4);
+        const std::vector<int64_t> want_four = {5, 6, 1, 2};
+        if (four != want_four) {
+            std::cerr << "FAIL: 4-gram lookup\n";
+            return false;
+        }
+        if (engine.propose_draft_tokens(4, 4, nullptr) != want_four) {
+            std::cerr << "FAIL: automatic prompt-lookup draft\n";
+            return false;
+        }
     }
 
-    NemoChonkEngine fallback;
-    load_engine(fallback, path, /*force_cpu=*/false);
-    const std::vector<int64_t> history2 = {1, 2, 3, 4, 5, 7, 2, 3};
-    if (fallback.prefill(history2, cancel) != 0) return false;
-    if (!fallback.lookup_ngram_draft(4, 4, 4).empty()) {
-        std::cerr << "FAIL: 4-gram must not match a shorter suffix\n";
-        return false;
-    }
-    const auto three = fallback.lookup_ngram_draft(4, 4, 3);
-    const std::vector<int64_t> want_three = {5, 7, 2, 3};
-    if (three != want_three) {
-        std::cerr << "FAIL: 3-gram fallback\n";
-        return false;
+    {
+        NemoChonkEngine fallback;
+        load_engine(fallback, path, /*force_cpu=*/false);
+        const std::vector<int64_t> history2 = {1, 2, 3, 4, 5, 7, 2, 3};
+        if (fallback.prefill(history2, cancel) != 0) return false;
+        if (!fallback.lookup_ngram_draft(4, 4, 4).empty()) {
+            std::cerr << "FAIL: 4-gram must not match a shorter suffix\n";
+            return false;
+        }
+        const auto three = fallback.lookup_ngram_draft(4, 4, 3);
+        const std::vector<int64_t> want_three = {5, 7, 2, 3};
+        if (three != want_three) {
+            std::cerr << "FAIL: 3-gram fallback\n";
+            return false;
+        }
     }
 
     // Build a prompt that contains a repeated suffix matching the model's own
@@ -136,19 +141,22 @@ bool test_ngram_gpu(const std::string& path) {
     pattern_prompt.push_back(1);
     pattern_prompt.push_back(2);
 
-    NemoChonkEngine ref_eng, spec_eng;
-    load_engine(ref_eng, path, false);
-    load_engine(spec_eng, path, false);
-    if (ref_eng.prefill(pattern_prompt, cancel) != 0 ||
-        spec_eng.prefill(pattern_prompt, cancel) != 0) return false;
+    int true_next = -1;
+    {
+        NemoChonkEngine ref_eng, spec_eng;
+        load_engine(ref_eng, path, false);
+        load_engine(spec_eng, path, false);
+        if (ref_eng.prefill(pattern_prompt, cancel) != 0 ||
+            spec_eng.prefill(pattern_prompt, cancel) != 0) return false;
 
-    const auto ngram_draft = spec_eng.propose_draft_tokens(12, 4, nullptr);
-    if (ngram_draft.size() != 4) {
-        std::cerr << "FAIL: expected 4-token ngram match\n";
-        return false;
+        const auto ngram_draft = spec_eng.propose_draft_tokens(12, 4, nullptr);
+        if (ngram_draft.size() != 4) {
+            std::cerr << "FAIL: expected 4-token ngram match\n";
+            return false;
+        }
+        // Also verify with a prompt where ngram_draft[0] matches the true greedy token:
+        true_next = ref_eng.decode_greedy(12, cancel);
     }
-    // Also verify with a prompt where ngram_draft[0] matches the true greedy token:
-    const int true_next = ref_eng.decode_greedy(12, cancel);
     // Construct a fresh prompt embedding [1, 2, 12, true_next, ...] before suffix [1, 2].
     NemoChonkEngine hit_ref, hit_spec;
     load_engine(hit_ref, path, false);
@@ -619,24 +627,31 @@ bool test_stochastic_propose_skips_ngram_and_honors_min_p(const std::string& tru
 }  // namespace
 
 int main() {
-    const std::filesystem::path path =
-        "/home/hermes/.hermes/cache/scratch/nemochonk_mtp_spec.gguf";
+    const char* env_tmp = std::getenv("TMPDIR");
+    const std::filesystem::path tmp_dir =
+        (env_tmp && env_tmp[0] != '\0') ? std::filesystem::path(env_tmp)
+                                        : std::filesystem::temp_directory_path();
+    const std::filesystem::path path = tmp_dir / "nemochonk_mtp_spec.gguf";
     std::filesystem::create_directories(path.parent_path());
     nemochonk_synthetic::write_model(path);
-    const std::filesystem::path draft_path =
-        "/home/hermes/.hermes/cache/scratch/nemochonk_mtp_draft.gguf";
+    const std::filesystem::path draft_path = tmp_dir / "nemochonk_mtp_draft.gguf";
     nemochonk_synthetic::write_model(draft_path, true);
+    int rc = 0;
     try {
-        if (!test_ngram_gpu(path.string())) return 1;
-        if (!test_mtp_forward_gpu(draft_path.string())) return 1;
-        if (!test_lossless_spec_verify_equivalence(path.string(), draft_path.string())) return 1;
-        if (!test_engine_draft_api_gpu(path.string(), draft_path.string())) return 1;
-        if (!test_mtp_draft_kv_export_import_gpu(draft_path.string())) return 1;
-        if (!test_stochastic_propose_skips_ngram_and_honors_min_p(path.string(), draft_path.string())) return 1;
+        if (!test_ngram_gpu(path.string())) rc = 1;
+        else if (!test_mtp_forward_gpu(draft_path.string())) rc = 1;
+        else if (!test_lossless_spec_verify_equivalence(path.string(), draft_path.string())) rc = 1;
+        else if (!test_engine_draft_api_gpu(path.string(), draft_path.string())) rc = 1;
+        else if (!test_mtp_draft_kv_export_import_gpu(draft_path.string())) rc = 1;
+        else if (!test_stochastic_propose_skips_ngram_and_honors_min_p(path.string(), draft_path.string())) rc = 1;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
-        return 1;
+        rc = 1;
     }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(draft_path, ec);
+    if (rc != 0) return rc;
     std::cout << "test_nemochonk_mtp_spec ALL PASSED\n";
     return 0;
 }
