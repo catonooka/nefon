@@ -3211,9 +3211,13 @@ __global__ void k_tp4_apply_row_logit_bias(
         if (tk >= vo && tk < vo + lv) {
             logits_local[static_cast<size_t>(m) * lv + (tk - vo)] += b;
         }
-        // Co-suppress EOS (id=1) while holding </think> open (b < 0) to prevent premature ThinkLeakGuard bypass.
+        // Co-suppress EOS (id=1) strongly while holding </think> open (b < 0) so EOS can NEVER bypass </think> bias & trigger ThinkLeakGuard!
         if (b < 0.0f && 1 >= vo && 1 < vo + lv && tk != 1) {
-            logits_local[static_cast<size_t>(m) * lv + (1 - vo)] += b;
+            logits_local[static_cast<size_t>(m) * lv + (1 - vo)] -= 32.0f;
+        }
+        // Also suppress internal DeepSeek <｜safety｜> leakage token (128837) while holding </think> open
+        if (b < 0.0f && 128837 >= vo && 128837 < vo + lv && tk != 128837) {
+            logits_local[static_cast<size_t>(m) * lv + (128837 - vo)] -= 32.0f;
         }
     }
 }

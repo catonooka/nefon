@@ -62,9 +62,16 @@ struct Dsv41GenParams {
     std::function<bool(int32_t token_id)> on_token;
     const std::atomic<bool>* should_yield = nullptr; // optional: return finish_reason="yield" after current step (keeps KV intact)
     const std::atomic<bool>* clean_stop = nullptr;   // optional: set by on_token on clean DSML fast-stop (preserves prefix cache)
-    int think_budget_tokens = 0;                     // soft think-budget ceiling (auto 80% reserve when >=512)
+    int think_budget_tokens = 0;                     // soft think-budget ceiling (auto adaptive reserve when >=512)
     int reasoning_effort = 75;                       // 1..100 parsed reasoning effort
-    int min_think_tokens = 0;                        // soft </think> logit floor for xhigh/max deep/creative prompts
+    int min_think_tokens = 0;                        // hard </think> logit floor (visual forensics / explicit floor)
+    int soft_think_tokens = 0;                       // smooth decaying </think> counter-bias horizon (0 on T0/T1!)
+    float think_end_bias_init = 0.0f;                // initial counter-bias magnitude on </think> (positive)
+    int eos_anti_lazy_tokens = 0;                    // post-</think> gentle EOS damping horizon on T3 plans
+    float eos_bias_init = 0.0f;                      // initial counter-bias magnitude on EOS (positive)
+    int complexity_score = 25;                       // 0..100 auto-assessed task complexity
+    int complexity_tier = 1;                         // 0=Trivial, 1=Simple, 2=Standard, 3=DeepPlan/ComplexEng
+    bool relaxed_loop_guard = false;                 // relax hesitation/clause limits on T3 High/Max deep plans
     bool creative_post_think = false;                // auto creative T=0.70, min_p=0.045 AFTER </think> on poetry/music/story
     bool started_in_thinking = false;                // true if generation prompt ends inside <think>
     bool enable_loop_guard = true;                   // Dsv41LoopGuard (also gated by NEFON_DSV41_LOOP_GUARD!=0)

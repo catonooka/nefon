@@ -654,6 +654,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_whole_symbol_bloom PRIVATE nefon_core)
     add_test(NAME whole_symbol_bloom COMMAND test_whole_symbol_bloom)
 
+    add_executable(test_dsv41_adaptive_think tests/test_dsv41_adaptive_think.cpp)
+    target_link_libraries(test_dsv41_adaptive_think PRIVATE nefon_core)
+    add_test(NAME dsv41_adaptive_think COMMAND test_dsv41_adaptive_think)
+
     add_executable(test_fixed_frame_controller tests/test_fixed_frame_controller.cpp)
     target_link_libraries(test_fixed_frame_controller PRIVATE nefon_core)
     add_test(NAME fixed_frame_controller COMMAND test_fixed_frame_controller)

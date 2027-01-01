@@ -102,15 +102,19 @@ __global__ void k_dsv41_sidecar_moe_gate(
 ) {
     const int m = blockIdx.y;
     if (m >= M) return;
-    const bool drop_h3 = (K == 4) && (mask_head3_all || (m < 32 && (((mask_head3_row_bits >> m) & 1u) != 0u)));
-    const int K_eff = drop_h3 ? 3 : K;
+    const bool drop_h3 = (K >= 4) && (mask_head3_all || (m < 32 && (((mask_head3_row_bits >> m) & 1u) != 0u)));
     const half* xrow = x + static_cast<size_t>(m) * H;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     __shared__ float smem[8];
     __shared__ float s_logits[Dsv41SidecarSlot::kMaxMoeK];
 
-    for (int k = 0; k < K_eff; ++k) {
+    for (int k = 0; k < K; ++k) {
+        if (drop_h3 && k == 3) {
+            if (threadIdx.x == 0) s_logits[k] = -1e30f;
+            __syncthreads();
+            continue;
+        }
         const half* wrow = W + static_cast<size_t>(k) * H;
         float acc = 0.0f;
         if ((H & 7) == 0) {
@@ -147,20 +151,23 @@ __global__ void k_dsv41_sidecar_moe_gate(
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        float mx = s_logits[0];
-        for (int k = 1; k < K_eff; ++k) mx = fmaxf(mx, s_logits[k]);
+        float mx = -1e30f;
+        for (int k = 0; k < K; ++k) {
+            if (!(drop_h3 && k == 3)) mx = fmaxf(mx, s_logits[k]);
+        }
         float denom = 0.0f;
         float ex[Dsv41SidecarSlot::kMaxMoeK];
-        for (int k = 0; k < K_eff; ++k) {
-            ex[k] = expf(s_logits[k] - mx);
-            denom += ex[k];
+        for (int k = 0; k < K; ++k) {
+            if (drop_h3 && k == 3) {
+                ex[k] = 0.0f;
+            } else {
+                ex[k] = expf(s_logits[k] - mx);
+                denom += ex[k];
+            }
         }
         float inv_d = 1.0f / fmaxf(denom, 1e-12f);
-        for (int k = 0; k < K_eff; ++k) {
+        for (int k = 0; k < K; ++k) {
             g_out[static_cast<size_t>(m) * K + k] = ex[k] * inv_d;
-        }
-        for (int k = K_eff; k < K; ++k) {
-            g_out[static_cast<size_t>(m) * K + k] = 0.0f;
         }
     }
 }

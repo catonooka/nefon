@@ -1,4 +1,5 @@
 #include "dsv41_http_server.hpp"
+#include "dsv41_adaptive_think.hpp"
 #include "dsv41_loop_guard.hpp"
 #include "dsv41_dsml.hpp"
 #include "http_common.hpp"
@@ -85,11 +86,11 @@ bool match_stop_sequence(const std::string& text, const std::vector<std::string>
 }
 
 int budget_tokens_to_effort(int budget) {
-    if (budget <= 0) return 75;
+    if (budget <= 0) return 80;
     if (budget <= 2048) return 25;
-    if (budget <= 4096) return 50;
-    if (budget <= 8192) return 60;
-    if (budget <= 16384) return 75;
+    if (budget <= 4096) return 45;
+    if (budget <= 8192) return 65;
+    if (budget <= 16384) return 80;
     if (budget <= 32768) return 90;
     return 100;
 }
@@ -171,7 +172,7 @@ std::string extract_last_user_text_for_intent(const ojson& body, bool* out_last_
 }
 
 int parse_request_effort_pct(const ojson& body) {
-    int eff = 75;
+    int eff = 80;
     if (body.contains("thinking") && body["thinking"].is_object()) {
         const auto& th = body["thinking"];
         if (th.contains("budget_tokens") && th["budget_tokens"].is_number_integer()) {
@@ -210,116 +211,93 @@ bool detect_creative_intent(const std::string& raw) {
     return false;
 }
 
+std::string extract_last_tool_text_compact(const ojson& body) {
+    if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) return {};
+    const auto& last = body["messages"].back();
+    if (!last.is_object()) return {};
+    const std::string role = last.value("role", "");
+    std::string raw;
+    if (role == "tool") {
+        if (last.contains("content") && last["content"].is_string()) raw = last["content"].get<std::string>();
+    } else if (role == "user" && last.contains("content") && last["content"].is_array()) {
+        for (const auto& b : last["content"]) {
+            if (b.is_object() && b.value("type", "") == "tool_result") {
+                if (b.contains("content") && b["content"].is_string()) raw += b["content"].get<std::string>() + "\n";
+                else if (b.contains("text") && b["text"].is_string()) raw += b["text"].get<std::string>() + "\n";
+            }
+        }
+    }
+    if (raw.size() > 1024) raw.resize(1024);
+    return raw;
+}
+
+bool has_plan_mode_tool(const ojson& body) {
+    if (!body.contains("tools") || !body["tools"].is_array()) return false;
+    for (const auto& t : body["tools"]) {
+        if (!t.is_object()) continue;
+        std::string name;
+        if (t.contains("function") && t["function"].is_object() && t["function"].contains("name") && t["function"]["name"].is_string()) {
+            name = t["function"]["name"].get<std::string>();
+        } else if (t.contains("name") && t["name"].is_string()) {
+            name = t["name"].get<std::string>();
+        }
+        if (name == "exit_plan_mode" || name == "enter_plan_mode") return true;
+    }
+    return false;
+}
+
 void apply_v4_effort_and_creative_policy(
     const ojson& req_body, bool has_tools, bool has_images, bool has_explicit_temp, Dsv41GenParams& params
 ) {
     params.reasoning_effort = parse_request_effort_pct(req_body);
-    const std::string utxt = extract_last_user_text_for_intent(req_body);
-    const bool is_creative = detect_creative_intent(utxt);
-    std::string lo_u;
-    lo_u.reserve(utxt.size());
-    for (unsigned char c : utxt) lo_u.push_back(static_cast<char>(std::tolower(c)));
+    bool last_is_user = false;
+    const std::string utxt = extract_last_user_text_for_intent(req_body, &last_is_user);
+    const std::string last_tool_txt = last_is_user ? std::string() : extract_last_tool_text_compact(req_body);
+    const bool has_plan_tool = has_tools && has_plan_mode_tool(req_body);
 
-    auto has_any_cue = [&](const char* const* cues, size_t n) -> bool {
-        for (size_t i = 0; i < n; ++i) {
-            if (lo_u.find(cues[i]) != std::string::npos) return true;
-        }
-        return false;
-    };
-
-    static const char* const kStrict[] = {
-        "lục bát", "đường luật", "song thất", "thất ngôn", "sonnet",
-        "python", "webaudio", "web audio", "html", "javascript", ".wav", "wav ", "code", "script"
-    };
-    const bool is_strict_or_code = has_any_cue(kStrict, sizeof(kStrict) / sizeof(kStrict[0]));
-
-    static const char* const kSpatialOrGame[] = {
-        "3d", "three.js", "three.module", "webgl", "shader", "mesh", "aabb", "scene", "building",
-        "house", "bridge", "pagoda", "lighthouse", "physics", "gravity", "collision", "overhang",
-        "raylib", "ebiten", "g3n", "golang", "game", "kiến trúc", "không gian", "vật lý", "ngôi nhà",
-        "cầu ", "mái ", "tầng ", "lơ lửng", "xuyên khối", "typography", "font", "finalize", "hoàn thiện",
-        "polish", "rã rời", "hud"
-    };
-    const bool is_spatial_or_game = has_any_cue(kSpatialOrGame, sizeof(kSpatialOrGame) / sizeof(kSpatialOrGame[0]));
-
-    static const char* const kVisualCritique[] = {
-        "critic", "critique", "audit", "inspect", "defect", "review", "forensic", "structural",
-        "kiểm tra", "giám định", "soi", "đánh giá", "lỗi", "render", "screenshot", "3d", "ui", "hud"
-    };
-    const bool is_visual_critique = has_images && has_any_cue(kVisualCritique, sizeof(kVisualCritique) / sizeof(kVisualCritique[0]));
-
-    // Only apply tool-mode deep thinking when the latest message is an actual user request (never slow down tool-result echo turns)
-    const bool last_is_user = [&]() {
-        if (!req_body.contains("messages") || !req_body["messages"].is_array() || req_body["messages"].empty()) return false;
-        const auto& last = req_body["messages"].back();
-        return last.is_object() && last.value("role", "") == "user";
-    }();
-
-    static const bool no_creative_samp = []() {
-        const char* e = std::getenv("NEFON_DSV41_NO_CREATIVE_SAMPLER");
-        return (e && std::strcmp(e, "1") == 0);
-    }();
-    if (!no_creative_samp && !has_tools && !has_images && !has_explicit_temp && is_creative && !is_strict_or_code) {
-        params.creative_post_think = true;
+    int cx_override = -1;
+    if (req_body.contains("complexity_override") && req_body["complexity_override"].is_number_integer()) {
+        cx_override = std::clamp(req_body["complexity_override"].get<int>(), 0, 100);
+    }
+    bool adaptive_on = true;
+    if (const char* ae = std::getenv("NEFON_DSV41_ADAPTIVE_THINK"); ae && (std::strcmp(ae, "0") == 0 || std::strcmp(ae, "false") == 0)) {
+        adaptive_on = false;
+    }
+    if (req_body.contains("adaptive_thinking") && req_body["adaptive_thinking"].is_boolean()) {
+        adaptive_on = req_body["adaptive_thinking"].get<bool>();
     }
 
-    // Detect Vietnamese UTF-8 (Latin Extended Additional U+1EA0..U+1EF9: 0xE1 0xBA/0xBB) where 1 char ~ 0.9 BPE tok
-    const bool is_vi_utf8 = [&]() {
-        int vi_hits = 0;
-        for (size_t i = 0; i + 1 < utxt.size(); ++i) {
-            const unsigned char b0 = static_cast<unsigned char>(utxt[i]);
-            const unsigned char b1 = static_cast<unsigned char>(utxt[i + 1]);
-            if (b0 == 0xE1 && (b1 == 0xBA || b1 == 0xBB)) {
-                if (++vi_hits >= 3) return true;
-            }
-        }
-        return false;
-    }();
+    const Dsv41ComplexityAssessment cx = assess_complexity_text(
+        utxt, has_tools, has_images, last_is_user, last_tool_txt, has_plan_tool, cx_override);
+    params.complexity_score = cx.score;
+    params.complexity_tier = cx.tier;
 
-    static const bool no_min_think = []() {
-        const char* e = std::getenv("NEFON_DSV41_NO_MIN_THINK");
-        return (e && std::strcmp(e, "1") == 0);
-    }();
-    if (!no_min_think && params.started_in_thinking) {
-        if (!has_tools && !has_images && params.reasoning_effort >= 90) {
-            if (is_spatial_or_game || is_strict_or_code) {
-                // Proven V5 budget (500 min_think, 900 think_budget) avoids cutting G3/G10 planning early!
-                const int target = (params.reasoning_effort >= 100) ? 500 : 200;
-                params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
-            } else if (is_creative || utxt.size() >= 95) {
-                // Keep <= 520 BPE tokens so Dsv41LoopGuard never triggers premature ForceCloseThink
-                const int target = (params.reasoning_effort >= 100) ? 520 : 200;
-                params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
-            }
-        } else if (is_visual_critique && params.reasoning_effort >= 95) {
-            // V5 Visual-Structural Forensics Deep-Think at max effort (even with has_tools=true in dsh!);
-            // high-effort single-defect audits (G2/G9B) complete naturally without false-positive overthinking.
-            const int target = is_vi_utf8 ? 640 : 340;
-            params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
-        } else if (has_tools && last_is_user && !has_images && is_spatial_or_game && params.reasoning_effort >= 90 && utxt.size() >= 120) {
-            // V5 Architectural / 3D / Physics / Go-Game / Finalize Deep-Think inside dsh (zero slowdown on simple bash/read-file!)
-            const int target = (params.reasoning_effort >= 100) ? (is_vi_utf8 ? 700 : 380) : (is_vi_utf8 ? 420 : 240);
-            params.min_think_tokens = std::min(target, std::max(0, params.max_tokens / 4));
+    if (!adaptive_on) {
+        if (!has_tools && !has_images && !has_explicit_temp && cx.is_creative && !cx.is_strict_or_code) {
+            params.creative_post_think = true;
         }
+        return;
     }
 
-    static const bool no_think_res = []() {
-        const char* e = std::getenv("NEFON_DSV41_NO_THINK_RESERVE");
-        return (e && std::strcmp(e, "1") == 0);
-    }();
-    if (!no_think_res && params.started_in_thinking && params.think_budget_tokens == 0 && params.max_tokens >= 512) {
-        if (!has_tools && !has_images && params.reasoning_effort <= 50) {
-            // "minimal"=25, "low"=50 -> cap thinking tightly so low effort stays genuinely fast & elastic!
-            params.think_budget_tokens = 140;
-        } else if ((is_spatial_or_game || is_strict_or_code) && !has_images) {
-            // Reserve >= 80-89% of budget (e.g. >= 7,292 toks on 8K, >= 3,277 on 4K) so Three.js / Go / HTML NEVER truncate!
-            const int base_tb = std::min(900, std::max(512, params.max_tokens / 5));
-            params.think_budget_tokens = std::max(base_tb, params.min_think_tokens + 180);
-        } else if (is_creative && !has_tools && !has_images) {
-            params.think_budget_tokens = std::min(2200, std::max(512, (params.max_tokens * 3) / 5));
-        } else {
-            params.think_budget_tokens = std::min(4096, std::max(512, (params.max_tokens * 3) / 4));
-        }
+    const Dsv41AdaptivePolicyOut pol = resolve_adaptive_think_policy(
+        cx,
+        params.reasoning_effort,
+        params.started_in_thinking,
+        has_tools,
+        has_images,
+        has_explicit_temp,
+        params.max_tokens,
+        params.think_budget_tokens
+    );
+    params.creative_post_think = pol.creative_post_think;
+    params.min_think_tokens = pol.min_think_tokens;
+    params.soft_think_tokens = pol.soft_think_tokens;
+    params.think_end_bias_init = pol.think_end_bias_init;
+    params.eos_anti_lazy_tokens = pol.eos_anti_lazy_tokens;
+    params.eos_bias_init = pol.eos_bias_init;
+    params.relaxed_loop_guard = pol.relaxed_loop_guard;
+    if (params.think_budget_tokens == 0 && pol.think_budget_tokens > 0) {
+        params.think_budget_tokens = pol.think_budget_tokens;
     }
 }
 
@@ -1039,6 +1017,9 @@ struct Dsv41HttpServer::BatchJob {
     bool think_closed = true;
     int think_tok_count = 0;
     int post_think_tok_count = 0;
+    bool mid_think_escalated = false;
+    bool saw_dsml_post_think = false;
+    std::string mid_think_buf;
     Dsv41LoopGuard loop_guard;
     bool pending_force_think_close = false;
     bool spec_inited = false;
@@ -1197,7 +1178,8 @@ void Dsv41HttpServer::batch_loop() {
         job.post_think_tok_count = 0;
         job.pending_force_think_close = false;
         job.loop_guard.init(job.params.enable_loop_guard && Dsv41LoopGuard::default_enabled(),
-                            job.params.started_in_thinking, think_end_tok);
+                            job.params.started_in_thinking, think_end_tok,
+                            job.params.relaxed_loop_guard);
         const bool want_sfx = job.params.use_dspark && engine_.dspark_enabled() && allow_suffix;
         job.suffix.init(job.prompt_ids, want_sfx);
         for (size_t i = 0; i < job.res.gen_ids.size(); ++i) {
@@ -1285,6 +1267,13 @@ void Dsv41HttpServer::batch_loop() {
         } else if (!job->think_closed && job->params.min_think_tokens > 0 && think_end_tok >= 0 && think_end_tok < vocab) {
             std::vector<float> adj = logits;
             adj[think_end_tok] -= 32.0f;
+            if (eos_id >= 0 && eos_id < vocab) adj[eos_id] -= 32.0f;
+            tok0 = Dsv41Engine::sample_logits(adj.data(), vocab, t0, tp0, tk0, job->rng, mp0);
+        } else if (!job->think_closed && job->params.soft_think_tokens > 0 && job->params.think_end_bias_init > 0.0f &&
+                   think_end_tok >= 0 && think_end_tok < vocab) {
+            std::vector<float> adj = logits;
+            adj[think_end_tok] += compute_soft_think_end_bias(0, job->params.soft_think_tokens, job->params.think_end_bias_init);
+            if (eos_id >= 0 && eos_id < vocab) adj[eos_id] -= 32.0f;
             tok0 = Dsv41Engine::sample_logits(adj.data(), vocab, t0, tp0, tk0, job->rng, mp0);
         } else {
             tok0 = Dsv41Engine::sample_logits(logits.data(), vocab, t0, tp0, tk0, job->rng, mp0);
@@ -1372,6 +1361,9 @@ void Dsv41HttpServer::batch_loop() {
                     !cand->ov_pos.empty() ||
                     !cand->params.response_format_json.empty() ||
                     (cand->params.min_think_tokens > 0) ||
+                    (cand->params.soft_think_tokens > 0) ||
+                    (cand->params.eos_anti_lazy_tokens > 0) ||
+                    (cand->params.unbound_alpha > 0.0f) ||
                     cand->params.creative_post_think ||
                     (cand->params.started_in_thinking &&
                      (cand->params.reasoning_effort <= 25 || cand->params.reasoning_effort >= 75));
@@ -1390,6 +1382,8 @@ void Dsv41HttpServer::batch_loop() {
         if (solo_job) {
             try {
                 engine_.set_active_slot(0);
+                engine_.set_slot_unbound_alpha(0, solo_job->params.unbound_alpha);
+                engine_.set_slot_has_vision(0, !solo_job->ov_pos.empty());
                 Dsv41GenParams sp = solo_job->params;
                 sp.should_yield = &yield_flag_;
                 struct OvClear { Dsv41Engine& e; ~OvClear() { e.clear_embed_overrides(); } } ov_clr{engine_};
@@ -1767,25 +1761,45 @@ void Dsv41HttpServer::batch_loop() {
                 const float frac = static_cast<float>(job->think_tok_count) / static_cast<float>(job->params.min_think_tokens);
                 in.suppress_tok = think_end_tok;
                 in.suppress_bias = (frac < 0.85f) ? -32.0f : (-30.0f * (1.0f - (frac - 0.85f) / 0.15f) - 2.0f);
+            } else if (!job->think_closed && job->params.soft_think_tokens > 0 &&
+                       job->params.think_end_bias_init > 0.0f &&
+                       job->think_tok_count < job->params.soft_think_tokens &&
+                       !job->pending_force_think_close && !job->loop_guard.think_loop_triggered() &&
+                       think_end_tok >= 0) {
+                // Smooth complexity-adaptive </think> counter-bias (neutralizes v2 +1.18 premature-close bias on T2/T3; 0 on T0/T1!)
+                in.suppress_tok = think_end_tok;
+                in.suppress_bias = compute_soft_think_end_bias(
+                    job->think_tok_count, job->params.soft_think_tokens, job->params.think_end_bias_init);
             } else if (!job->think_closed && job->params.started_in_thinking &&
                        job->params.reasoning_effort <= 25 && job->params.min_think_tokens == 0 &&
+                       job->params.soft_think_tokens == 0 &&
                        job->params.think_budget_tokens > 0 && job->params.think_budget_tokens <= 300 &&
                        job->think_tok_count >= 140 && think_end_tok >= 0) {
                 const float ramp = std::min(1.0f, static_cast<float>(job->think_tok_count - 140) / 100.0f);
                 in.suppress_tok = think_end_tok;
                 in.suppress_bias = 2.0f + 10.0f * ramp;
-            } else if (job->think_closed && job->params.started_in_thinking &&
-                       (job->params.min_think_tokens > 0 || job->params.reasoning_effort >= 75) &&
-                       eos_id >= 0) {
-                // Prevent empty EOS right after </think> without forcing 24-tok continuation past short valid answers
-                // like "VERDICT: CLEAN" (4 toks), "FINAL: 2.00" (5 toks), or "\boxed{42}" (4 toks)!
+            } else if (!job->think_closed && eos_id >= 0) {
+                // ALWAYS block EOS while inside <think> (even past soft horizon or during pending_force_think_close)
+                // so speculative MTP can NEVER draft [</think>, EOS] in a single step and return a 0-word empty answer!
+                in.suppress_tok = eos_id;
+                in.suppress_bias = -32.0f;
+            } else if (job->think_closed && job->params.started_in_thinking && eos_id >= 0) {
+                // Prevent empty EOS right after </think> without forcing continuation past short valid answers!
                 const bool is_vis = engine_.slot_has_vision(s);
-                const int eos_grace = (!is_vis && job->params.min_think_tokens > 0 &&
-                                       job->params.reasoning_effort >= 100 && job->params.max_tokens >= 2048)
-                                      ? 16 : 3;
+                const int eos_grace = (!is_vis && (job->params.complexity_tier >= 2 || job->params.min_think_tokens > 0 || job->params.soft_think_tokens > 0) &&
+                                       job->params.reasoning_effort >= 65 && job->params.max_tokens >= 1024)
+                                      ? 16 : ((job->params.min_think_tokens > 0 || job->params.reasoning_effort >= 75) ? 4 : 0);
                 if (job->post_think_tok_count < eos_grace) {
                     in.suppress_tok = eos_id;
                     in.suppress_bias = -32.0f;
+                } else if (!is_vis && !job->saw_dsml_post_think && !job->dsml_tracker.in_param_value &&
+                           !job->loop_guard.tail_loop_triggered() &&
+                           job->params.eos_anti_lazy_tokens > 0 && job->params.eos_bias_init > 0.0f &&
+                           job->post_think_tok_count < job->params.eos_anti_lazy_tokens) {
+                    // Gentle decaying EOS anti-laziness bias on T3 planning/blueprint outputs (0 on T0/T1/T2 or tool calls!)
+                    in.suppress_tok = eos_id;
+                    in.suppress_bias = compute_eos_anti_lazy_bias(
+                        job->post_think_tok_count, job->params.eos_anti_lazy_tokens, job->params.eos_bias_init);
                 }
             }
             in.rng = &job->rng;
@@ -2023,9 +2037,14 @@ void Dsv41HttpServer::batch_loop() {
                     nxt = think_end_tok;
                     job->think_closed = true;
                     job->pending_force_think_close = false;
+                    job->loop_guard.mark_think_closed();
                 }
                 if (job->think_closed) {
                     ++job->post_think_tok_count;
+                    if (!job->saw_dsml_post_think && job->post_think_tok_count <= 256) {
+                        const std::string pc_ds = tok_.decode_token(nxt);
+                        if (pc_ds.find("DSML") != std::string::npos) job->saw_dsml_post_think = true;
+                    }
                 } else {
                     if (nxt == eos_id && think_end_tok >= 0 &&
                         static_cast<int>(job->res.gen_ids.size()) + 16 < job->params.max_tokens) {
@@ -2040,6 +2059,27 @@ void Dsv41HttpServer::batch_loop() {
                         job->loop_guard.mark_think_closed();
                     } else {
                         ++job->think_tok_count;
+                        // Mid-Think Dynamic Escalation (T2 -> T3 if model begins structured architectural/test planning!)
+                        if (!job->mid_think_escalated && job->params.complexity_tier == 2 &&
+                            job->params.reasoning_effort >= 75 && job->think_tok_count <= 96) {
+                            if (job->mid_think_buf.size() < 640) {
+                                job->mid_think_buf += tok_.decode_token(nxt);
+                            }
+                            if (job->think_tok_count >= 24 && count_mid_think_depth_cues(job->mid_think_buf) >= 2) {
+                                job->mid_think_escalated = true;
+                                job->params.complexity_tier = 3;
+                                job->params.soft_think_tokens = std::min(
+                                    std::max(job->params.soft_think_tokens, (job->params.soft_think_tokens * 3) / 2),
+                                    std::max(0, job->params.max_tokens / 4));
+                                job->params.think_end_bias_init = std::min(5.6f, job->params.think_end_bias_init + 1.0f);
+                                if (job->use_think_budget) {
+                                    const int cap_up = std::min(
+                                        (job->params.reasoning_effort >= 90) ? 12288 : 6144,
+                                        std::max(512, (job->params.max_tokens * 55) / 100));
+                                    job->params.think_budget_tokens = std::max(job->params.think_budget_tokens, cap_up);
+                                }
+                            }
+                        }
                         if (job->use_think_budget && ei + 1 == n_em && job->think_tok_count >= job->params.think_budget_tokens) {
                             const std::string pc = tok_.decode_token(nxt);
                             const bool boundary = (pc.find('\n') != std::string::npos || pc.find('.') != std::string::npos ||
@@ -4301,6 +4341,9 @@ void Dsv41HttpServer::run() {
                 {"timings", std::move(tmg)}
             };
             set_nefon_resp_headers(res, r, engine_.paged_kv_enabled(), req_id);
+            res.set_header("x-nefon-complexity-tier", "T" + std::to_string(params.complexity_tier));
+            res.set_header("x-nefon-complexity-score", std::to_string(params.complexity_score));
+            res.set_header("x-nefon-think-budget", std::to_string(params.think_budget_tokens));
             res.set_content(safe_dump(resp), "application/json");
             return;
         }
@@ -4310,6 +4353,9 @@ void Dsv41HttpServer::run() {
         res.set_header("X-Accel-Buffering", "no");
         res.set_header("x-nefon-paged-kv", engine_.paged_kv_enabled() ? "1" : "0");
         res.set_header("X-Nefon-Request-Id", req_id);
+        res.set_header("x-nefon-complexity-tier", "T" + std::to_string(params.complexity_tier));
+        res.set_header("x-nefon-complexity-score", std::to_string(params.complexity_score));
+        res.set_header("x-nefon-think-budget", std::to_string(params.think_budget_tokens));
         if (!ep.image_sources.empty()) {
             char vbuf[32];
             std::snprintf(vbuf, sizeof(vbuf), "%.1f", pv.visual_ms);

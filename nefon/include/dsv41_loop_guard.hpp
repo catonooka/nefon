@@ -160,10 +160,11 @@ public:
         return true;
     }
 
-    void init(bool enabled, bool started_in_thinking, int32_t think_end_tok) {
+    void init(bool enabled, bool started_in_thinking, int32_t think_end_tok, bool relaxed_deep_plan = false) {
         enabled_ = enabled;
         think_closed_ = !started_in_thinking;
         think_end_tok_ = think_end_tok;
+        relaxed_deep_plan_ = relaxed_deep_plan;
         think_toks_ = 0;
         post_toks_ = 0;
         think_loop_triggered_ = false;
@@ -271,6 +272,7 @@ private:
     bool enabled_ = false;
     bool think_closed_ = true;
     int32_t think_end_tok_ = -1;
+    bool relaxed_deep_plan_ = false;
     int think_toks_ = 0;
     int post_toks_ = 0;
     bool think_loop_triggered_ = false;
@@ -373,7 +375,8 @@ private:
             }
             clause_ring_.pop_front();
         }
-        return c >= kClauseLimit;
+        const int eff_clause_limit = relaxed_deep_plan_ ? (kClauseLimit + 2) : kClauseLimit;
+        return c >= eff_clause_limit;
     }
 
     bool observe_clauses(const std::string& piece) {
@@ -417,8 +420,10 @@ private:
         while (!hesitation_positions_.empty() && think_toks_ - hesitation_positions_.front() > kHesitationWindow) {
             hesitation_positions_.pop_front();
         }
-        return think_toks_ >= kHesitationMinThinkToks &&
-               static_cast<int>(hesitation_positions_.size()) >= kHesitationLimit;
+        const int eff_hes_min = relaxed_deep_plan_ ? (kHesitationMinThinkToks * 2) : kHesitationMinThinkToks;
+        const int eff_hes_lim = relaxed_deep_plan_ ? (kHesitationLimit * 2) : kHesitationLimit;
+        return think_toks_ >= eff_hes_min &&
+               static_cast<int>(hesitation_positions_.size()) >= eff_hes_lim;
     }
 
     void update_dsml_state(const std::string& piece) {

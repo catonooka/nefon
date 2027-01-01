@@ -76,8 +76,8 @@ struct Dsv41SidecarLayerDev {
 struct Dsv41SidecarSlot {
     static constexpr int kMaxLayers = 64;
     static constexpr int kMaxRank   = 128;
-    static constexpr int kMaxProjK  = 8;
-    static constexpr int kMaxMoeK   = 4;
+    static constexpr int kMaxProjK  = 16;
+    static constexpr int kMaxMoeK   = 6;
 
     bool loaded = false;
     std::string path;

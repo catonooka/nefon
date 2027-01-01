@@ -884,9 +884,9 @@ int Dsv41Tokenizer::parse_reasoning_effort(const std::string& s, bool* out_disab
         return 0;
     }
     if (lo == "minimal") return 25;
-    if (lo == "low") return 50;
-    if (lo == "medium") return 60;
-    if (lo == "high" || lo.empty()) return 75;
+    if (lo == "low") return 45;
+    if (lo == "medium") return 65;
+    if (lo == "high" || lo.empty()) return 80;
     if (lo == "xhigh") return 90;
     if (lo == "max") return 100;
     try {
