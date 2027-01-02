@@ -577,6 +577,68 @@ static void test_hc_mix_tiled_parity(cudaStream_t s) {
     cudaFree(d_fn); cudaFree(d_sc); cudaFree(d_bs); cudaFree(d_scr);
 }
 
+static void test_watermark_ephemeral_lru() {
+    Dsv41GpuExpertLru lru;
+    constexpr size_t kSlotB = 64 * 1024; // 64 KiB synthetic slot
+    lru.init(0, 16 * kSlotB, kSlotB);    // 16 base slots
+    CHECK_EQ(lru.base_capacity, 16, "base_capacity");
+
+    // Simulate b.h tail [6 MiB .. 10 MiB) with 80 KiB/row
+    uint8_t* d_ephem = nullptr;
+    constexpr size_t kKeepB = 6ULL << 20;
+    constexpr size_t kTailB = 4ULL << 20; // 64 ephemeral slots
+    constexpr size_t kRowB  = 80 * 1024;
+    CHECK_CUDA(cudaMalloc(&d_ephem, kTailB));
+    const int n_add = lru.add_ephemeral_region(0, d_ephem, kTailB, kKeepB, kRowB, 64, 0);
+    CHECK_EQ(n_add, 64, "added ephemeral slots");
+    lru.finalize_ephemeral_order();
+    // Sorted descending: slot 16 has highest safe_m (~127), slot 79 has lowest safe_m (76)
+    bool ev = false;
+    lru.restrict_ephemeral_for_m(64, &ev);
+    CHECK_EQ(lru.capacity, 80, "full decode capacity @ M=64");
+    CHECK_EQ(ev ? 1 : 0, 0, "no eviction on initial open");
+
+    // Populate all 80 slots (layers 0..1)
+    for (int i = 0; i < 80; ++i) {
+        const int sl = lru.acquire_slot(i / 40, i % 40);
+        if (sl < 0) { std::fprintf(stderr, "FAIL acquire_slot %d\n", i); std::exit(1); }
+    }
+    // Micro-prefill M=48 (<=64) -> MUST return false (0 evictions, full 80 capacity!)
+    const bool ch48 = lru.restrict_ephemeral_for_m(48, &ev);
+    CHECK_EQ(ch48 ? 1 : 0, 0, "M=48 zero-change fastpath");
+    CHECK_EQ(lru.capacity, 80, "M=48 keeps all 80 slots");
+
+    // Partial prefill M=100 -> slots with safe_m >= 100 survive; slots with safe_m < 100 evict!
+    const bool ch100 = lru.restrict_ephemeral_for_m(100, &ev);
+    CHECK_EQ(ch100 ? 1 : 0, 1, "M=100 shrinks watermark");
+    CHECK_EQ(ev ? 1 : 0, 1, "M=100 evicts overlapping tail");
+    const int cap100 = lru.capacity;
+    if (!(cap100 > 16 && cap100 < 80)) {
+        std::fprintf(stderr, "FAIL expected 16 < cap100(%d) < 80\n", cap100);
+        std::exit(1);
+    }
+    int hits_surv = 0;
+    for (int i = 0; i < 80; ++i) {
+        if (lru.touch_slot(i / 40, i % 40) >= 0) ++hits_surv;
+    }
+    CHECK_EQ(hits_surv, cap100, "100% of slots < cap100 survived intact");
+
+    // Re-expand back to decode M=16 -> 0 additional evictions, all cap100 experts still resident!
+    const bool ch16 = lru.restrict_ephemeral_for_m(16, &ev);
+    CHECK_EQ(ch16 ? 1 : 0, 1, "M=16 re-opens full capacity");
+    CHECK_EQ(ev ? 1 : 0, 0, "M=16 evicts nothing on expand");
+    CHECK_EQ(lru.capacity, 80, "M=16 capacity restored to 80");
+    int hits_after = 0;
+    for (int i = 0; i < 80; ++i) {
+        if (lru.touch_slot(i / 40, i % 40) >= 0) ++hits_after;
+    }
+    CHECK_EQ(hits_after, cap100, "surviving experts preserved across prefill->decode expand");
+
+    lru.release(0);
+    cudaFree(d_ephem);
+    std::printf("[PASS] test_watermark_ephemeral_lru (M<=64 0-evict, M=100 partial %d/80 kept, M=16 lossless expand)\n", cap100);
+}
+
 int main() {
     CHECK_CUDA(cudaSetDevice(0));
     cudaStream_t s = nullptr;
@@ -586,6 +648,7 @@ int main() {
     test_flat_moe_resolve_t32(s);
     test_ptr_patch_coalesce_order(s);
     test_hc_mix_tiled_parity(s);
+    test_watermark_ephemeral_lru();
     CHECK_CUDA(cudaStreamDestroy(s));
     std::printf("ALL C07 RAGGED KERNEL TESTS PASSED!\n");
     return 0;

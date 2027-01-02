@@ -1414,6 +1414,62 @@ void Dsv41Weights::load_tp4(const std::string& model_dir, const SafetensorsLoade
                     }
                 }
                 if (ok_read) {
+                    // V9-02: Auto-merge persisted live workload hot-expert profile (<session>.hot_live.txt)
+                    // with the static bilingual prior so vram_hit_rate starts warm (>=82%) at t=0s!
+                    std::string live_hp_path;
+                    bool allow_live_merge = true;
+                    if (const char* elp = std::getenv("NEFON_DSV41_HOT_LIVE_PROFILE"); elp && elp[0] != '\0') {
+                        if (elp[0] == '0' && elp[1] == '\0') allow_live_merge = false;
+                        else live_hp_path = elp;
+                    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+                        live_hp_path = std::string(home) + "/.cache/nefon/dsv41_session.bin.hot_live.txt";
+                    }
+                    if (allow_live_merge && !live_hp_path.empty() && live_hp_path != hp_path) {
+                        std::ifstream lf_in(live_hp_path);
+                        if (lf_in.good()) {
+                            std::vector<uint64_t> hlive(static_cast<size_t>(nl) * cfg_.n_routed_experts, 0);
+                            bool ok_live = true;
+                            uint64_t tot_live = 0;
+                            for (int li = 0; li < nl && ok_live; ++li) {
+                                for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                                    uint64_t v = 0;
+                                    if (!(lf_in >> v)) { ok_live = false; break; }
+                                    hlive[static_cast<size_t>(li) * cfg_.n_routed_experts + e] = v;
+                                    tot_live += v;
+                                }
+                            }
+                            if (ok_live && tot_live > 0) {
+                                double blend = 0.65;
+                                if (const char* eb = std::getenv("NEFON_DSV41_HOT_LIVE_BLEND"); eb && eb[0] != '\0') {
+                                    blend = std::clamp(std::atof(eb), 0.0, 1.0);
+                                }
+                                if (blend > 0.0) {
+                                    for (int li = 0; li < nl; ++li) {
+                                        uint64_t mx_s = 0, mx_l = 0;
+                                        for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                                            const size_t idx = static_cast<size_t>(li) * cfg_.n_routed_experts + e;
+                                            mx_s = std::max(mx_s, hcnt[idx]);
+                                            mx_l = std::max(mx_l, hlive[idx]);
+                                        }
+                                        if (mx_s > 0 && mx_l > 0) {
+                                            const double inv_s = 10000.0 / static_cast<double>(mx_s);
+                                            const double inv_l = 10000.0 / static_cast<double>(mx_l);
+                                            for (int e = 0; e < cfg_.n_routed_experts; ++e) {
+                                                const size_t idx = static_cast<size_t>(li) * cfg_.n_routed_experts + e;
+                                                const double ns = static_cast<double>(hcnt[idx]) * inv_s;
+                                                const double nl_v = static_cast<double>(hlive[idx]) * inv_l;
+                                                hcnt[idx] = static_cast<uint64_t>(std::llround((1.0 - blend) * ns + blend * nl_v));
+                                            }
+                                        }
+                                    }
+                                    if (opts.verbose) {
+                                        std::printf("[Dsv41Weights TP=4] Auto-merged live hot-expert profile from %s (blend=%.2f)\n",
+                                                    live_hp_path.c_str(), blend);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     struct Item { double gain; int li; int e; bool operator<(const Item& o) const { return gain < o.gain; } };
                     size_t picked_r[kTpRanks] = {};
                     for (int r = 0; r < ng; ++r) {

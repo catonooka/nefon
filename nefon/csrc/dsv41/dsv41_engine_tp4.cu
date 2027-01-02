@@ -654,20 +654,35 @@ void Dsv41Engine::init_tp4() {
         int ephem_added = 0;
         if (allow_ephem && base_cap >= 16) {
             auto& b = gb_[r];
-            auto add_tail = [&](void* base_p, size_t total_b, size_t keep_b) {
+            auto add_tail = [&](void* base_p, size_t total_b, size_t keep_b,
+                                size_t bytes_per_m, int fixed_safe_m = 64, int min_m_floor = 0) {
                 if (base_p && total_b > keep_b + max_slot_b) {
-                    ephem_added += ws_[r].lru.add_ephemeral_region(gpus[r], static_cast<uint8_t*>(base_p) + keep_b, total_b - keep_b);
+                    ephem_added += ws_[r].lru.add_ephemeral_region(
+                        gpus[r], static_cast<uint8_t*>(base_p) + keep_b, total_b - keep_b,
+                        keep_b, bytes_per_m, fixed_safe_m, min_m_floor);
                 }
             };
-            add_tail(b.h,                 static_cast<size_t>(T_act) * hc * H * sizeof(float), 6ULL << 20);
-            add_tail(ws_[r].exl3_scratch, ws_[r].exl3_scratch_bytes,                           36ULL << 20);
-            add_tail(b.x_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20);
-            add_tail(b.y_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20);
-            add_tail(b.x_f16,             static_cast<size_t>(T_act) * H * sizeof(half),       4ULL << 20);
-            add_tail(b.d_embed_in,        static_cast<size_t>(T_act) * H * sizeof(__nv_bfloat16), 4ULL << 20);
-            add_tail(b.qr,                static_cast<size_t>(T_act) * cfg.q_lora_rank * sizeof(float), 1ULL << 20);
-            add_tail(b.comp_scr,          static_cast<size_t>(T_act + 2) * 2 * cfg.head_dim * sizeof(float), 1ULL << 20);
-            add_tail(b.topk_idx,          static_cast<size_t>(T_act) * cfg.index_topk * sizeof(int32_t), 1ULL << 20);
+            add_tail(b.h,                 static_cast<size_t>(T_act) * hc * H * sizeof(float), 6ULL << 20,
+                     static_cast<size_t>(hc) * H * sizeof(float), 64, 0);
+            add_tail(ws_[r].exl3_scratch, ws_[r].exl3_scratch_bytes,                           36ULL << 20,
+                     0, 255, 0);
+            // Note: allreduce_large_host_f32 (M > 64) uses up to 2 * 512 = 1024 rows of b.x_f32 as d_stage_opt!
+            add_tail(b.x_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20,
+                     static_cast<size_t>(H) * sizeof(float), 64, 1024);
+            add_tail(b.y_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20,
+                     static_cast<size_t>(H) * sizeof(float), 64, 0);
+            add_tail(b.x_f16,             static_cast<size_t>(T_act) * H * sizeof(half),       4ULL << 20,
+                     static_cast<size_t>(H) * sizeof(half), 128, 0);
+            add_tail(b.d_embed_in,        static_cast<size_t>(T_act) * H * sizeof(__nv_bfloat16), 4ULL << 20,
+                     static_cast<size_t>(H) * sizeof(__nv_bfloat16), 64, 0);
+            add_tail(b.qr,                static_cast<size_t>(T_act) * cfg.q_lora_rank * sizeof(float), 1ULL << 20,
+                     static_cast<size_t>(cfg.q_lora_rank) * sizeof(float), 64, 0);
+            // comp_scr allocates (T_act + 2) rows; use +8 row safety cushion via min_m_floor=256
+            add_tail(b.comp_scr,          static_cast<size_t>(T_act + 2) * 2 * cfg.head_dim * sizeof(float), 1ULL << 20,
+                     static_cast<size_t>(2 * cfg.head_dim) * sizeof(float), 64, 256);
+            add_tail(b.topk_idx,          static_cast<size_t>(T_act) * cfg.index_topk * sizeof(int32_t), 1ULL << 20,
+                     static_cast<size_t>(cfg.index_topk) * sizeof(int32_t), 64, 0);
+            ws_[r].lru.finalize_ephemeral_order();
         }
         ws_[r].init_dev_moe();
         tp_graphs_[r] = std::make_unique<Tp4RankGraphs>();
@@ -2243,7 +2258,7 @@ void Dsv41Engine::rollback_spec_checkpoint_tp4(int keep_pos) {
 void Dsv41Engine::run_layer_range_tp4(
     int l_begin, int l_end_excl, int T, int pos0, bool capture_dspark_taps, bool need_cand_out
 ) {
-    if (T > 8) ensure_ephemeral_tp4(false);
+    ensure_ephemeral_for_m_tp4(T);
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
@@ -3541,7 +3556,7 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
 
 void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vector<float>& last_logits) {
     if (N <= 0) return;
-    if (N > 8) ensure_ephemeral_tp4(false);
+    ensure_ephemeral_for_m_tp4(std::min(N, opts_.prefill_chunk));
     if (kv_.pos + N > opts_.max_seq_len) {
         throw std::runtime_error("Dsv41Engine::prefill_causal_cone_tp4: sequence exceeds max_seq_len");
     }
@@ -3678,10 +3693,24 @@ void Dsv41Engine::prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vec
     }
 }
 
-void Dsv41Engine::ensure_ephemeral_tp4(bool enable) {
+void Dsv41Engine::ensure_ephemeral_for_m_tp4(int m_req) {
     if (!weights_.is_tp() || ws_.empty() || !ws_[0].dev_moe_ready) return;
     if (ws_[0].lru.total_capacity <= ws_[0].lru.base_capacity) return;
-    if (ws_[0].lru.ephemeral_enabled == enable) return;
+    const int eff_m = std::max(64, m_req);
+    bool any_cap_change = false;
+    for (int r = 0; r < 4; ++r) {
+        int nc = ws_[r].lru.base_capacity;
+        const int sm_sz = static_cast<int>(ws_[r].lru.slot_safe_m.size());
+        while (nc < ws_[r].lru.total_capacity) {
+            const int sm = (nc < sm_sz) ? ws_[r].lru.slot_safe_m[nc] : 64;
+            if (sm < eff_m) break;
+            ++nc;
+        }
+        if (nc != ws_[r].lru.capacity) { any_cap_change = true; break; }
+    }
+    if (!any_cap_change) return;
+
+    bool any_evicted = false;
     for (int r = 0; r < 4; ++r) {
         HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
         HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].compute_stream));
@@ -3689,13 +3718,21 @@ void Dsv41Engine::ensure_ephemeral_tp4(bool enable) {
         if (ws_[r].prefetch_stream) HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].prefetch_stream));
         ws_[r].pf_pending = false;
         ws_[r].ptr_patches.count = 0;
-        ws_[r].lru.set_ephemeral_enabled(enable);
+        bool ev_r = false;
+        ws_[r].lru.restrict_ephemeral_for_m(eff_m, &ev_r);
+        if (ev_r) any_evicted = true;
     }
-    sync_dev_moe_tables_tp4();
+    if (any_evicted) {
+        sync_dev_moe_tables_tp4();
+    }
+}
+
+void Dsv41Engine::ensure_ephemeral_tp4(bool enable) {
+    ensure_ephemeral_for_m_tp4(enable ? 64 : (1 << 29));
 }
 
 void Dsv41Engine::warm_cache_from_prefill_tp4(bool fresh_prompt) {
-    ensure_ephemeral_tp4(true);
+    ensure_ephemeral_for_m_tp4(64);
     if (!pf_hist_valid_ || !weights_.is_tp() || ws_.empty() || !ws_[0].dev_moe_ready || !ws_[0].d_pf_hist || !ws_[0].h_pf_hist) {
         pf_hist_valid_ = false;
         return;
@@ -3804,7 +3841,7 @@ void Dsv41Engine::forward_trunk_tp4(
     std::vector<float>* host_logits, int max_layer_excl, bool capture_dspark_taps
 ) {
     if (T <= 0) return;
-    ensure_ephemeral_tp4(T <= 8);
+    ensure_ephemeral_for_m_tp4(T);
     if (kv_.pos + T > opts_.max_seq_len) throw std::runtime_error("Dsv41Engine::forward_trunk_tp4: sequence exceeds max_seq_len");
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
@@ -3848,8 +3885,8 @@ void Dsv41Engine::forward_trunk_tp4(
 }
 
 void Dsv41Engine::dspark_seed_tp4(int p0, int n_rows, int tap_row_offset) {
-    if (n_rows > 8) ensure_ephemeral_tp4(false);
     if (!opts_.enable_dspark || weights_.num_mtp_layers() < 3 || n_rows <= 0) return;
+    if (n_rows > 128) ensure_ephemeral_for_m_tp4(n_rows);
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
     run_tp4_parallel([&](int r) {
@@ -4464,7 +4501,7 @@ void Dsv41Engine::extract_last_layer_states_tp4(
     const int E = cfg.n_routed_experts;
     const int topk = cfg.num_experts_per_tok;
     const int T = std::min(static_cast<int>(tokens.size()), opts_.prefill_chunk);
-    if (T > 8) ensure_ephemeral_tp4(false);
+    ensure_ephemeral_for_m_tp4(T);
 
     set_active_slot(0);
     const float prev_alpha = slot_unbound_alpha_[0];
@@ -4564,7 +4601,7 @@ void Dsv41Engine::decode_batch_tp4(
     int32_t* out_argmax, std::vector<float>* out_logits
 ) {
     if (B <= 0 || B > kMaxBatchSlots || !weights_.is_tp()) return;
-    ensure_ephemeral_tp4(true);
+    ensure_ephemeral_for_m_tp4(64);
     flush_engram_prefetch();
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
@@ -5192,7 +5229,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     double rp_rank_cold_ms[4] = {};
     uint64_t rp_cm0 = 0, rp_vh0 = 0, rp_lh0 = 0;
     if (rprof) get_moe_stats(rp_vh0, rp_lh0, rp_cm0);
-    ensure_ephemeral_tp4(true);
+    ensure_ephemeral_for_m_tp4(64);
     flush_engram_prefetch();
 
     const auto& cfg = weights_.config();
@@ -6523,8 +6560,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
     }
 
     flush_engram_prefetch();
-    const bool force_host_moe = (M_tot > 32);
-    if (M_tot > 8) ensure_ephemeral_tp4(false);
+    const bool force_host_moe = (M_tot > 64);
+    ensure_ephemeral_for_m_tp4(M_tot);
 
     // 1. Append tokens to each slot's history & submit unified Engram batch across all M_tot tokens
     eg_row_ids_host_.resize(static_cast<size_t>(M_tot) * 2 * 24);
@@ -7355,7 +7392,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                                       M_cur, H, hc, gb.f_pre, gb.f_post, gb.f_comb, s,
                                       reinterpret_cast<float*>(ws_[r].exl3_scratch));
             launch_dsv41_hc_pre_rmsnorm(gb.h, gb.a_pre, lw.ffn_norm, cfg.rms_norm_eps, M_cur, H, hc, nullptr, gb.x_f16, s);
-            const bool layer_pf_cpu = use_pf_cpu_cold && (M_cur > 32) && (M_cur <= pf_cpu_max_t) && (M_cur <= h_pf_cpu_cap_t_);
+            const bool layer_pf_cpu = force_host_moe && use_pf_cpu_cold && (M_cur > 64) && (M_cur <= pf_cpu_max_t) && (M_cur <= h_pf_cpu_cap_t_);
             if (layer_pf_cpu && r == 0) {
                 // Async D2H of gb.x_f16 on ws_[0].copy_stream overlaps 100% with moe_route + shared_w1/w3/w2!
                 HF_CUDA_CHECK(cudaEventRecord(ev_pf_x_ready_, s));
@@ -7570,7 +7607,7 @@ void Dsv41Engine::extract_l20_boundary_tp4(
     try {
         for (int p0 = 0; p0 < T; p0 += chunk) {
             const int tb = std::min(chunk, T - p0);
-            ensure_ephemeral_tp4(false);
+            ensure_ephemeral_for_m_tp4(tb);
             for (int r = 0; r < 4; ++r) {
                 orig_h[r] = gb_[r].h;
                 orig_pre[r] = gb_[r].pre;

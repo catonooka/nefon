@@ -572,6 +572,7 @@ private:
     void prefill_causal_cone_tp4(const int32_t* tokens, int N, std::vector<float>& last_logits);
     void warm_cache_from_prefill_tp4(bool fresh_prompt);
     void ensure_ephemeral_tp4(bool enable);
+    void ensure_ephemeral_for_m_tp4(int m_req);
     void compute_head_logits_tp4(int T_rows, bool need_all_logits, std::vector<float>& host_logits);
     void compute_head_argmax_tp4(int T_rows, bool need_all, std::vector<int32_t>& out_gids);
     // Exact sharded GPU threshold-filtered top-K sampler (returns false if any row exceeds per-rank candidate cap -> caller falls back to full logits).

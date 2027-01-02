@@ -41,6 +41,7 @@ struct Dsv41GpuExpertLru {
     int total_capacity = 0;
     bool ephemeral_enabled = false;
     std::vector<uint8_t*> slot_ptrs; // [total_capacity]: [0..base) in pool, [base..total) aliased decode-only scratch
+    std::vector<int32_t>  slot_safe_m; // [total_capacity]: max M for which slot's memory range is untouched
     int count = 0;
     int head = -1; // MRU
     int tail = -1; // LRU
@@ -71,9 +72,15 @@ struct Dsv41GpuExpertLru {
 
     void init(int dev, size_t total_bytes, size_t per_slot_bytes);
     void init_meta_only(int cap, bool enable_s3fifo);
-    // Append aliased decode-only VRAM region (caller retains ownership; must disable before prefill T > 8).
-    int add_ephemeral_region(int dev, void* ptr, size_t bytes);
-    // Toggle ephemeral slots; returns true if capacity changed and resident pointers were cleared (keeps freq_table/ghost).
+    // Append aliased decode/partial-prefill VRAM region with per-slot high-watermark M safety metadata.
+    int add_ephemeral_region(int dev, void* ptr, size_t bytes,
+                             size_t base_offset_b = 0, size_t bytes_per_m = 0,
+                             int fixed_safe_m = 64, int min_m_floor = 0);
+    // Sort ephemeral slots [base_capacity..total_capacity) in descending order of slot_safe_m once after init.
+    void finalize_ephemeral_order();
+    // Adjust active capacity to all slots with slot_safe_m >= max(64, m_req), preserving all surviving resident experts!
+    bool restrict_ephemeral_for_m(int m_req, bool* out_evicted_any = nullptr);
+    // Toggle ephemeral slots; returns true if capacity changed (delegates to restrict_ephemeral_for_m).
     bool set_ephemeral_enabled(bool enable);
     void release(int dev);
     void clear();

@@ -39,6 +39,7 @@ void Dsv41GpuExpertLru::init(int dev, size_t total_bytes, size_t per_slot_bytes)
     HF_CUDA_CHECK(cudaMalloc(&pool, static_cast<size_t>(capacity) * slot_bytes));
     slot_ptrs.resize(capacity);
     for (int s = 0; s < capacity; ++s) slot_ptrs[s] = pool + static_cast<size_t>(s) * slot_bytes;
+    slot_safe_m.assign(capacity, 1 << 30);
     prev.assign(capacity, -1);
     next.assign(capacity, -1);
     slot_key.assign(capacity, 0xFFFFFFFFu);
@@ -53,7 +54,11 @@ void Dsv41GpuExpertLru::init(int dev, size_t total_bytes, size_t per_slot_bytes)
     init_meta_only(capacity, en_s3);
 }
 
-int Dsv41GpuExpertLru::add_ephemeral_region(int dev, void* ptr, size_t bytes) {
+int Dsv41GpuExpertLru::add_ephemeral_region(
+    int dev, void* ptr, size_t bytes,
+    size_t base_offset_b, size_t bytes_per_m,
+    int fixed_safe_m, int min_m_floor
+) {
     if (!ptr || slot_bytes == 0 || bytes < slot_bytes || base_capacity <= 0) return 0;
     uintptr_t a = (reinterpret_cast<uintptr_t>(ptr) + 255ULL) & ~255ULL;
     const size_t pad = static_cast<size_t>(a - reinterpret_cast<uintptr_t>(ptr));
@@ -62,13 +67,27 @@ int Dsv41GpuExpertLru::add_ephemeral_region(int dev, void* ptr, size_t bytes) {
     const int n_add = static_cast<int>(avail / slot_bytes);
     if (n_add <= 0) return 0;
     HF_CUDA_CHECK(cudaSetDevice(dev));
+    if (static_cast<int>(slot_safe_m.size()) < total_capacity) {
+        slot_safe_m.resize(total_capacity, 1 << 30);
+    }
     const int old_tot = total_capacity;
     total_capacity += n_add;
     slot_ptrs.resize(total_capacity);
+    slot_safe_m.resize(total_capacity, fixed_safe_m);
     ready_events.resize(total_capacity, nullptr);
     done_events.resize(total_capacity, nullptr);
     for (int i = 0; i < n_add; ++i) {
         slot_ptrs[old_tot + i] = reinterpret_cast<uint8_t*>(a + static_cast<size_t>(i) * slot_bytes);
+        const size_t off_i = base_offset_b + pad + static_cast<size_t>(i) * slot_bytes;
+        int sm = fixed_safe_m;
+        if (bytes_per_m > 0) {
+            if (min_m_floor > 0 && off_i < static_cast<size_t>(min_m_floor) * bytes_per_m) {
+                sm = fixed_safe_m;
+            } else {
+                sm = std::max(fixed_safe_m, static_cast<int>(off_i / bytes_per_m));
+            }
+        }
+        slot_safe_m[old_tot + i] = sm;
         HF_CUDA_CHECK(cudaEventCreateWithFlags(&ready_events[old_tot + i], cudaEventDisableTiming));
         HF_CUDA_CHECK(cudaEventCreateWithFlags(&done_events[old_tot + i], cudaEventDisableTiming));
     }
@@ -81,22 +100,61 @@ int Dsv41GpuExpertLru::add_ephemeral_region(int dev, void* ptr, size_t bytes) {
     return n_add;
 }
 
-bool Dsv41GpuExpertLru::set_ephemeral_enabled(bool enable) {
+void Dsv41GpuExpertLru::finalize_ephemeral_order() {
+    if (total_capacity <= base_capacity + 1) return;
+    if (static_cast<int>(slot_safe_m.size()) < total_capacity) {
+        slot_safe_m.resize(total_capacity, 64);
+    }
+    struct EphemItem {
+        int32_t safe_m;
+        uint8_t* ptr;
+        cudaEvent_t ready_ev;
+        cudaEvent_t done_ev;
+    };
+    const int n_ep = total_capacity - base_capacity;
+    std::vector<EphemItem> items(static_cast<size_t>(n_ep));
+    for (int i = 0; i < n_ep; ++i) {
+        const int s = base_capacity + i;
+        items[static_cast<size_t>(i)] = {slot_safe_m[s], slot_ptrs[s], ready_events[s], done_events[s]};
+    }
+    std::stable_sort(items.begin(), items.end(), [](const EphemItem& a, const EphemItem& b) {
+        return a.safe_m > b.safe_m;
+    });
+    for (int i = 0; i < n_ep; ++i) {
+        const int s = base_capacity + i;
+        slot_safe_m[s]  = items[static_cast<size_t>(i)].safe_m;
+        slot_ptrs[s]    = items[static_cast<size_t>(i)].ptr;
+        ready_events[s] = items[static_cast<size_t>(i)].ready_ev;
+        done_events[s]  = items[static_cast<size_t>(i)].done_ev;
+    }
+}
+
+bool Dsv41GpuExpertLru::restrict_ephemeral_for_m(int m_req, bool* out_evicted_any) {
+    if (out_evicted_any) *out_evicted_any = false;
     if (total_capacity <= base_capacity) return false;
-    if (enable == ephemeral_enabled) return false;
-    ephemeral_enabled = enable;
-    const int new_cap = enable ? total_capacity : base_capacity;
+    const int eff_m = std::max(64, m_req);
+    int new_cap = base_capacity;
+    const int sm_sz = static_cast<int>(slot_safe_m.size());
+    while (new_cap < total_capacity) {
+        const int sm = (new_cap < sm_sz) ? slot_safe_m[new_cap] : 64;
+        if (sm < eff_m) break;
+        ++new_cap;
+    }
+    ephemeral_enabled = (new_cap > base_capacity);
+    if (new_cap == capacity) return false;
     capacity = new_cap;
 
-    // Preserve all valid resident base slots [0..base_capacity) so prefill<->decode toggles
-    // NEVER wipe the hot dynamic base cache! Only evict ephemeral slots >= base_capacity.
+    // Preserve all valid resident slots [0..new_cap) across BOTH base AND surviving high-watermark
+    // ephemeral regions; only evict slots >= new_cap that overlap [0..eff_m) workspace memory!
+    bool evicted_any = false;
     int max_kept = -1;
     for (int s = 0; s < total_capacity; ++s) {
         const uint32_t k = slot_key[s];
         if (k == 0xFFFFFFFFu) continue;
-        if (s < base_capacity) {
+        if (s < new_cap) {
             max_kept = s;
         } else {
+            evicted_any = true;
             const int l = static_cast<int>(k >> 16);
             const int e = static_cast<int>(k & 0xFFFFu);
             if (l >= 0 && l < kMaxLayers && e >= 0 && e < kMaxExperts) {
@@ -106,6 +164,7 @@ bool Dsv41GpuExpertLru::set_ephemeral_enabled(bool enable) {
             slot_freq[s] = 0;
         }
     }
+    if (out_evicted_any) *out_evicted_any = evicted_any;
 
     std::fill(prev.begin(), prev.end(), -1);
     std::fill(next.begin(), next.end(), -1);
@@ -114,12 +173,9 @@ bool Dsv41GpuExpertLru::set_ephemeral_enabled(bool enable) {
     m_head = m_tail = m_cnt = 0;
     s_cap = use_s3fifo ? std::min(capacity - 4, std::max(capacity >= 64 ? 16 : 8, capacity / 6)) : 0;
     m_cap = use_s3fifo ? (capacity - s_cap) : 0;
-    // Maintain strict high-water invariant: every s in [0..count) is tracked in q_s/q_m (or head..tail),
-    // and every s in [count..capacity) is completely empty so count++ never collides with a resident slot!
     count = max_kept + 1;
 
     if (use_s3fifo) {
-        // First put empty holes [0..count) at front of q_s so they are reclaimed immediately on next miss
         for (int s = 0; s < count; ++s) {
             if (slot_key[s] != 0xFFFFFFFFu) continue;
             if (s_cnt < s_cap) {
@@ -128,7 +184,6 @@ bool Dsv41GpuExpertLru::set_ephemeral_enabled(bool enable) {
                 q_m[m_tail] = s; m_tail = (m_tail + 1) % capacity; ++m_cnt;
             }
         }
-        // Then place all valid base slots into protected q_m (overflow to q_s)
         for (int s = 0; s < count; ++s) {
             if (slot_key[s] == 0xFFFFFFFFu) continue;
             if (m_cnt < m_cap) {
@@ -139,7 +194,6 @@ bool Dsv41GpuExpertLru::set_ephemeral_enabled(bool enable) {
             }
         }
     } else {
-        // Valid slots near MRU head, empty holes near LRU tail so holes are evicted first
         for (int s = 0; s < count; ++s) {
             if (slot_key[s] != 0xFFFFFFFFu) continue;
             prev[s] = -1; next[s] = head;
@@ -158,8 +212,17 @@ bool Dsv41GpuExpertLru::set_ephemeral_enabled(bool enable) {
     return true;
 }
 
+bool Dsv41GpuExpertLru::set_ephemeral_enabled(bool enable) {
+    return restrict_ephemeral_for_m(enable ? 64 : (1 << 29), nullptr);
+}
+
 void Dsv41GpuExpertLru::init_meta_only(int cap, bool enable_s3fifo) {
     capacity = std::max(0, cap);
+    if (base_capacity <= 0) base_capacity = capacity;
+    if (total_capacity < capacity) total_capacity = capacity;
+    if (static_cast<int>(slot_safe_m.size()) < total_capacity) {
+        slot_safe_m.assign(total_capacity, 1 << 30);
+    }
     prev.assign(capacity, -1);
     next.assign(capacity, -1);
     slot_key.assign(capacity, 0xFFFFFFFFu);
@@ -200,6 +263,7 @@ void Dsv41GpuExpertLru::release(int dev) {
     ghost_head = ghost_cnt = 0; freq_bumps = 0;
     slot_bytes = 0;
     slot_ptrs.clear();
+    slot_safe_m.clear();
     base_capacity = total_capacity = capacity = count = 0;
     ephemeral_enabled = false;
     head = tail = -1;
