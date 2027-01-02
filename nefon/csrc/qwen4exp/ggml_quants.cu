@@ -3403,8 +3403,17 @@ void quantize_f32_to_q8_block32_kernel(
 __device__ __forceinline__ int32_t q8_dp4a_s8(int32_t a, int32_t b, int32_t c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
-#elif __has_builtin(__builtin_amdgcn_sudot4)
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__has_builtin)
+#  if __has_builtin(__builtin_amdgcn_sudot4)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#  else
+    int32_t s = c;
+    s += int32_t(int8_t(a & 0xFF)) * int32_t(int8_t(b & 0xFF));
+    s += int32_t(int8_t((a >> 8) & 0xFF)) * int32_t(int8_t((b >> 8) & 0xFF));
+    s += int32_t(int8_t((a >> 16) & 0xFF)) * int32_t(int8_t((b >> 16) & 0xFF));
+    s += int32_t(int8_t((a >> 24) & 0xFF)) * int32_t(int8_t((b >> 24) & 0xFF));
+    return s;
+#  endif
 #else
     int32_t s = c;
     s += int32_t(int8_t(a & 0xFF)) * int32_t(int8_t(b & 0xFF));

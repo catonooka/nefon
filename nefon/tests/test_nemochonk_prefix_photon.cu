@@ -2,7 +2,11 @@
 #include "nemochonk_synthetic_gguf.hpp"
 
 #include <cuda_runtime.h>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -47,12 +51,20 @@ fs::path scratch_base_dir() {
     return fs::temp_directory_path();
 }
 
+int current_pid() {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return static_cast<int>(::getpid());
+#endif
+}
+
 struct Fixture {
     fs::path root;
     fs::path model;
 
     Fixture() {
-        root = scratch_base_dir() / ("nemochonk_prefix_photon_tmp_" + std::to_string(::getpid()));
+        root = scratch_base_dir() / ("nemochonk_prefix_photon_tmp_" + std::to_string(current_pid()));
         fs::remove_all(root);
         fs::create_directories(root);
         model = root / "synthetic.gguf";

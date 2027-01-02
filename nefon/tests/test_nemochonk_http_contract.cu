@@ -9,7 +9,11 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <unordered_set>
 
 #include "gguf_loader.hpp"
@@ -29,11 +33,19 @@ void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+int current_pid() {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return static_cast<int>(::getpid());
+#endif
+}
+
 std::filesystem::path scratch_root() {
     const char* tmp = std::getenv("TMPDIR");
     const std::filesystem::path base =
         (tmp && tmp[0] != '\0') ? std::filesystem::path(tmp) : std::filesystem::temp_directory_path();
-    return base / ("nefon_nemochonk_http_contract_" + std::to_string(::getpid()));
+    return base / ("nefon_nemochonk_http_contract_" + std::to_string(current_pid()));
 }
 
 void write_acl_file(const std::filesystem::path& path) {
