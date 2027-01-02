@@ -301,6 +301,7 @@ struct Dsv41DeviceWorkspace {
     bool             pf_pending = false;
     bool             moe_done_recorded = false;
     bool             dev_moe_ready = false;
+    bool             moe_miss_mapped = false;
     Dsv41PtrPatchBatch ptr_patches{};
 
     void init_dev_moe();
@@ -545,8 +546,9 @@ void launch_dsv41_finish_pos(
     int page_row0 = 0
 );
 
-// V9-07: Direct read-only o_attn [n_tokens, nh_r, 512] -> inv-RoPE(64) + block-32 FP8_E4M3 -> o_f16.
-// Computes GA102 1:64-rate FP64 sincos ONCE per token-CTA instead of nh_r times and skips dead FP32 DRAM writeback (0-ULP exact!).
+// V9-07 / V9-09: Direct read-only o_attn [n_tokens, nh_r, 512] -> inv-RoPE(64) + block-32 FP8_E4M3 -> o_f16.
+// When slice_major_8h == true, writes 8-head slice-major [nh_r/8, slice_token_stride, 4096] directly (and zero-pads [n_tokens..slice_token_stride)),
+// eliminating k_tp4_untangle_o_f16, k_tp4_pad_rows_f16, and cudaMemcpy2DAsync across decode & prefill!
 void launch_dsv41_o_attn_finish_pos_f16(
     const float* d_o_attn_f32,
     int n_tokens, int nh_r, int head_dim, int rd,
@@ -554,7 +556,9 @@ void launch_dsv41_o_attn_finish_pos_f16(
     const int32_t* d_pos_ids,
     int pos0,
     half* d_out_f16,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool slice_major_8h = false,
+    int slice_token_stride = 0
 );
 
 void launch_dsv41_indexer_topk_pos(

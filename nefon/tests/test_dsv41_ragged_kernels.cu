@@ -783,6 +783,36 @@ static void test_engram_rank1_and_fast_rope_bitexact(cudaStream_t s) {
             CHECK_EQ(static_cast<int>(mm_q), 0, "multi-head shared-sincos q RoPE-64 0-ULP bit-exact");
             CHECK_EQ(static_cast<int>(mm_o), 0, "o_attn_finish_pos_f16 0-ULP bit-exact");
 
+            // V9-09: Verify slice_major_8h=true + tail Row-0 duplication (t_stride = T + 3, og_r = nh_r / 8 = 3)
+            const int t_stride = T + 3;
+            const size_t n_pad = static_cast<size_t>(t_stride) * nh_r * D;
+            half* d_of16_slice = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_of16_slice, n_pad * sizeof(half)));
+            CHECK_CUDA(cudaMemsetAsync(d_of16_slice, 0x5A, n_pad * sizeof(half), s));
+            launch_dsv41_o_attn_finish_pos_f16(
+                d_o_in, T, nh_r, D, 64,
+                reinterpret_cast<const float*>(d_rope), d_pos, 0, d_of16_slice, s,
+                /*slice_major_8h=*/true, t_stride);
+            CHECK_CUDA(cudaStreamSynchronize(s));
+            std::vector<uint16_t> o_slice(n_pad);
+            CHECK_CUDA(cudaMemcpy(o_slice.data(), d_of16_slice, n_pad * 2, cudaMemcpyDeviceToHost));
+            size_t mm_sl = 0;
+            for (int g = 0; g < (nh_r >> 3); ++g) {
+                for (int t = 0; t < t_stride; ++t) {
+                    const int t_eff = (t < T) ? t : 0;
+                    for (int hl = 0; hl < 8; ++hl) {
+                        const int h = g * 8 + hl;
+                        for (int d = 0; d < D; ++d) {
+                            const uint16_t got = o_slice[((static_cast<size_t>(g) * t_stride + t) * 8 + hl) * D + d];
+                            const uint16_t exp = o_ref[static_cast<size_t>(t_eff * nh_r + h) * D + d];
+                            if (got != exp) ++mm_sl;
+                        }
+                    }
+                }
+            }
+            CHECK_EQ(static_cast<int>(mm_sl), 0, "o_attn_finish_pos_f16 slice_major_8h + row0-dup 0-ULP bit-exact");
+            cudaFree(d_of16_slice);
+
             cudaFree(d_q_ref); cudaFree(d_q_fast); cudaFree(d_o_in); cudaFree(d_o_ref_x);
             cudaFree(d_of16_ref); cudaFree(d_of16_fast); cudaFree(d_pos);
         }

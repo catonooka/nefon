@@ -68,7 +68,7 @@ inline int exl3_k2_from_bits(int bits) {
     return (bits == 15 || bits == 25 || bits == 35) ? (bits / 5) : (bits * 2);
 }
 
-inline void had128_inplace(float* v) {
+inline void had128_inplace_scalar(float* v) {
     for (int w = 1; w < 128; w <<= 1) {
         for (int b = 0; b < 128; b += 2 * w) {
             for (int i = 0; i < w; ++i) {
@@ -80,12 +80,87 @@ inline void had128_inplace(float* v) {
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+// 0-ULP bit-exact AVX2 128-point Walsh-Hadamard transform across 16 YMM vectors.
+DSV41_AVX2 inline void had128_inplace_avx2(float* v) {
+    __m256 r[16];
+    #pragma GCC unroll 16
+    for (int i = 0; i < 16; ++i) {
+        __m256 x = _mm256_loadu_ps(v + i * 8);
+        // w = 1
+        __m256 a1 = _mm256_moveldup_ps(x);
+        __m256 c1 = _mm256_movehdup_ps(x);
+        x = _mm256_blend_ps(_mm256_add_ps(a1, c1), _mm256_sub_ps(a1, c1), 0xAA);
+        // w = 2
+        __m256 a2 = _mm256_permute_ps(x, _MM_SHUFFLE(1, 0, 1, 0));
+        __m256 c2 = _mm256_permute_ps(x, _MM_SHUFFLE(3, 2, 3, 2));
+        x = _mm256_blend_ps(_mm256_add_ps(a2, c2), _mm256_sub_ps(a2, c2), 0xCC);
+        // w = 4
+        __m128 a4 = _mm256_castps256_ps128(x);
+        __m128 c4 = _mm256_extractf128_ps(x, 1);
+        r[i] = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_add_ps(a4, c4)), _mm_sub_ps(a4, c4), 1);
+    }
+    // w = 8
+    #pragma GCC unroll 8
+    for (int b = 0; b < 16; b += 2) {
+        const __m256 a = r[b], c = r[b + 1];
+        r[b] = _mm256_add_ps(a, c);
+        r[b + 1] = _mm256_sub_ps(a, c);
+    }
+    // w = 16
+    #pragma GCC unroll 4
+    for (int b = 0; b < 16; b += 4) {
+        #pragma GCC unroll 2
+        for (int i = 0; i < 2; ++i) {
+            const __m256 a = r[b + i], c = r[b + 2 + i];
+            r[b + i] = _mm256_add_ps(a, c);
+            r[b + 2 + i] = _mm256_sub_ps(a, c);
+        }
+    }
+    // w = 32
+    #pragma GCC unroll 2
+    for (int b = 0; b < 16; b += 8) {
+        #pragma GCC unroll 4
+        for (int i = 0; i < 4; ++i) {
+            const __m256 a = r[b + i], c = r[b + 4 + i];
+            r[b + i] = _mm256_add_ps(a, c);
+            r[b + 4 + i] = _mm256_sub_ps(a, c);
+        }
+    }
+    // w = 64
+    #pragma GCC unroll 8
+    for (int i = 0; i < 8; ++i) {
+        const __m256 a = r[i], c = r[8 + i];
+        _mm256_storeu_ps(v + i * 8, _mm256_add_ps(a, c));
+        _mm256_storeu_ps(v + (8 + i) * 8, _mm256_sub_ps(a, c));
+    }
+}
+#endif
+
+inline void had128_inplace(float* v) {
+#if defined(__x86_64__) || defined(_M_X64)
+    had128_inplace_avx2(v);
+#else
+    had128_inplace_scalar(v);
+#endif
+}
+
 inline void permute_rows16(const float* xt16, float* xp32) {
+#if defined(__x86_64__) || defined(_M_X64)
+    // For q in 0..3 (r0 = 2*q): [xt[r0], xt[r0+1], xt[r0+8], xt[r0+9]] repeated across both 128-bit lanes!
+    for (int q = 0; q < 4; ++q) {
+        const int r0 = 2 * q;
+        const __m128 lo = _mm_castpd_ps(_mm_loadl_pd(_mm_undefined_pd(), reinterpret_cast<const double*>(xt16 + r0)));
+        const __m128 pair = _mm_castpd_ps(_mm_loadh_pd(_mm_castps_pd(lo), reinterpret_cast<const double*>(xt16 + r0 + 8)));
+        _mm256_storeu_ps(xp32 + q * 8, _mm256_insertf128_ps(_mm256_castps128_ps256(pair), pair, 1));
+    }
+#else
     for (int q = 0; q < 4; ++q) {
         const int r0 = 2 * q;
         const int rows[8] = { r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9 };
         for (int l = 0; l < 8; ++l) xp32[q * 8 + l] = xt16[rows[l]];
     }
+#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -306,14 +381,184 @@ DSV41_AVX2 void gemv_block_k2(
     }
 }
 
+// V9-11: Zero-spill register-resident AVX2 GEMV specialization for M == 1 (keeps all 8 YMM accumulators
+// a0..a7 + 4 X vectors x0..x3 in registers across the entire K-loop -> eliminates 40,960 stack loads/stores per block, 0-ULP!).
+template <int K2>
+DSV41_AVX2 void gemv_block_k2_m1(
+    const uint8_t* __restrict__ tr, int K_dim, int N_dim, int blk,
+    const float* __restrict__ xp0, float sumx0, float* __restrict__ oi
+) {
+    constexpr int TB = ShuffleTables<K2>::TILE_BYTES;
+    const auto& T = []() -> const ShuffleTables<K2>& {
+        if constexpr (K2 == 5) return kShuffleTab5;
+        else return kShuffleTab6;
+    }();
+    const AvxConsts K = load_avx_consts();
+    const int tiles_k = K_dim >> 4;
+    const int tiles_n = N_dim >> 4;
+    const size_t row_stride = static_cast<size_t>(tiles_n) * TB;
+    const uint8_t* p_base = tr + static_cast<size_t>(blk) * 8 * TB;
+    const __m256 v_kinv = _mm256_set1_ps(kCodebookInv);
+    const __m256 v_fix  = _mm256_set1_ps(kCodebookAff * sumx0);
+
+    for (int t = 0; t < 8; ++t) {
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+        __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+        const uint8_t* pt = p_base + static_cast<size_t>(t) * TB;
+        const float* xptr = xp0;
+        for (int tk = 0; tk < tiles_k; ++tk, pt += row_stride, xptr += 32) {
+            if (tk + 8 < tiles_k) {
+                const char* pf = reinterpret_cast<const char*>(pt + 8 * row_stride);
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf + 64, _MM_HINT_T0);
+            }
+            const __m256 x0 = _mm256_loadu_ps(xptr + 0);
+            const __m256 x1 = _mm256_loadu_ps(xptr + 8);
+            const __m256 x2 = _mm256_loadu_ps(xptr + 16);
+            const __m256 x3 = _mm256_loadu_ps(xptr + 24);
+
+            a0 = _mm256_fmadd_ps(decode8_k2<K2,  0>(pt, T, K), x0, a0);
+            a0 = _mm256_fmadd_ps(decode8_k2<K2,  1>(pt, T, K), x1, a0);
+            a0 = _mm256_fmadd_ps(decode8_k2<K2,  2>(pt, T, K), x2, a0);
+            a0 = _mm256_fmadd_ps(decode8_k2<K2,  3>(pt, T, K), x3, a0);
+
+            a1 = _mm256_fmadd_ps(decode8_k2<K2,  4>(pt, T, K), x0, a1);
+            a1 = _mm256_fmadd_ps(decode8_k2<K2,  5>(pt, T, K), x1, a1);
+            a1 = _mm256_fmadd_ps(decode8_k2<K2,  6>(pt, T, K), x2, a1);
+            a1 = _mm256_fmadd_ps(decode8_k2<K2,  7>(pt, T, K), x3, a1);
+
+            a2 = _mm256_fmadd_ps(decode8_k2<K2,  8>(pt, T, K), x0, a2);
+            a2 = _mm256_fmadd_ps(decode8_k2<K2,  9>(pt, T, K), x1, a2);
+            a2 = _mm256_fmadd_ps(decode8_k2<K2, 10>(pt, T, K), x2, a2);
+            a2 = _mm256_fmadd_ps(decode8_k2<K2, 11>(pt, T, K), x3, a2);
+
+            a3 = _mm256_fmadd_ps(decode8_k2<K2, 12>(pt, T, K), x0, a3);
+            a3 = _mm256_fmadd_ps(decode8_k2<K2, 13>(pt, T, K), x1, a3);
+            a3 = _mm256_fmadd_ps(decode8_k2<K2, 14>(pt, T, K), x2, a3);
+            a3 = _mm256_fmadd_ps(decode8_k2<K2, 15>(pt, T, K), x3, a3);
+
+            a4 = _mm256_fmadd_ps(decode8_k2<K2, 16>(pt, T, K), x0, a4);
+            a4 = _mm256_fmadd_ps(decode8_k2<K2, 17>(pt, T, K), x1, a4);
+            a4 = _mm256_fmadd_ps(decode8_k2<K2, 18>(pt, T, K), x2, a4);
+            a4 = _mm256_fmadd_ps(decode8_k2<K2, 19>(pt, T, K), x3, a4);
+
+            a5 = _mm256_fmadd_ps(decode8_k2<K2, 20>(pt, T, K), x0, a5);
+            a5 = _mm256_fmadd_ps(decode8_k2<K2, 21>(pt, T, K), x1, a5);
+            a5 = _mm256_fmadd_ps(decode8_k2<K2, 22>(pt, T, K), x2, a5);
+            a5 = _mm256_fmadd_ps(decode8_k2<K2, 23>(pt, T, K), x3, a5);
+
+            a6 = _mm256_fmadd_ps(decode8_k2<K2, 24>(pt, T, K), x0, a6);
+            a6 = _mm256_fmadd_ps(decode8_k2<K2, 25>(pt, T, K), x1, a6);
+            a6 = _mm256_fmadd_ps(decode8_k2<K2, 26>(pt, T, K), x2, a6);
+            a6 = _mm256_fmadd_ps(decode8_k2<K2, 27>(pt, T, K), x3, a6);
+
+            a7 = _mm256_fmadd_ps(decode8_k2<K2, 28>(pt, T, K), x0, a7);
+            a7 = _mm256_fmadd_ps(decode8_k2<K2, 29>(pt, T, K), x1, a7);
+            a7 = _mm256_fmadd_ps(decode8_k2<K2, 30>(pt, T, K), x2, a7);
+            a7 = _mm256_fmadd_ps(decode8_k2<K2, 31>(pt, T, K), x3, a7);
+        }
+        // Exact tree-order ((v0+v1)+(v2+v3)) and ((v4+v5)+(v6+v7)) horizontal reduction in registers!
+        const __m256 s0123 = _mm256_hadd_ps(_mm256_hadd_ps(a0, a1), _mm256_hadd_ps(a2, a3));
+        const __m256 s4567 = _mm256_hadd_ps(_mm256_hadd_ps(a4, a5), _mm256_hadd_ps(a6, a7));
+        const __m256 lo8 = _mm256_permute2f128_ps(s0123, s4567, 0x20);
+        const __m256 hi8 = _mm256_permute2f128_ps(s0123, s4567, 0x31);
+        _mm256_storeu_ps(oi + t * 16 + 0, _mm256_fmadd_ps(v_kinv, lo8, v_fix));
+        _mm256_storeu_ps(oi + t * 16 + 8, _mm256_fmadd_ps(v_kinv, hi8, v_fix));
+    }
+}
+
+// V9-11: Zero-spill register-resident AVX2 GEMV specialization for M == 2 (2 halves of 4x2 = 8 YMM accumulators).
+template <int K2>
+DSV41_AVX2 void gemv_block_k2_m2(
+    const uint8_t* __restrict__ tr, int K_dim, int N_dim, int blk,
+    const float* const* xp, const float* sumx, float* __restrict__ out_m128
+) {
+    constexpr int TB = ShuffleTables<K2>::TILE_BYTES;
+    const auto& T = []() -> const ShuffleTables<K2>& {
+        if constexpr (K2 == 5) return kShuffleTab5;
+        else return kShuffleTab6;
+    }();
+    const AvxConsts K = load_avx_consts();
+    const int tiles_k = K_dim >> 4;
+    const int tiles_n = N_dim >> 4;
+    const size_t row_stride = static_cast<size_t>(tiles_n) * TB;
+    const uint8_t* p_base = tr + static_cast<size_t>(blk) * 8 * TB;
+    const __m128 v_kinv = _mm_set1_ps(kCodebookInv);
+    const __m128 v_fix0 = _mm_set1_ps(kCodebookAff * sumx[0]);
+    const __m128 v_fix1 = _mm_set1_ps(kCodebookAff * sumx[1]);
+    float* o0 = out_m128;
+    float* o1 = out_m128 + 128;
+
+    for (int t = 0; t < 8; ++t) {
+        const uint8_t* pt0 = p_base + static_cast<size_t>(t) * TB;
+        // Half 0: C = 0..3 (8 YMM accumulators)
+        {
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+            __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+            __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+            const uint8_t* pt = pt0;
+            const float* xp_a = xp[0];
+            const float* xp_b = xp[1];
+            for (int tk = 0; tk < tiles_k; ++tk, pt += row_stride, xp_a += 32, xp_b += 32) {
+                if (tk + 8 < tiles_k) {
+                    const char* pf = reinterpret_cast<const char*>(pt + 8 * row_stride);
+                    _mm_prefetch(pf, _MM_HINT_T0);
+                    _mm_prefetch(pf + 64, _MM_HINT_T0);
+                }
+                #define DSV41_M2_STEP(acc0, acc1, G, Q) do { \
+                    const __m256 wv = decode8_k2<K2, (G)>(pt, T, K); \
+                    (acc0) = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xp_a + (Q) * 8), (acc0)); \
+                    (acc1) = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xp_b + (Q) * 8), (acc1)); \
+                } while (0)
+                DSV41_M2_STEP(a00, a01,  0, 0); DSV41_M2_STEP(a00, a01,  1, 1); DSV41_M2_STEP(a00, a01,  2, 2); DSV41_M2_STEP(a00, a01,  3, 3);
+                DSV41_M2_STEP(a10, a11,  4, 0); DSV41_M2_STEP(a10, a11,  5, 1); DSV41_M2_STEP(a10, a11,  6, 2); DSV41_M2_STEP(a10, a11,  7, 3);
+                DSV41_M2_STEP(a20, a21,  8, 0); DSV41_M2_STEP(a20, a21,  9, 1); DSV41_M2_STEP(a20, a21, 10, 2); DSV41_M2_STEP(a20, a21, 11, 3);
+                DSV41_M2_STEP(a30, a31, 12, 0); DSV41_M2_STEP(a30, a31, 13, 1); DSV41_M2_STEP(a30, a31, 14, 2); DSV41_M2_STEP(a30, a31, 15, 3);
+            }
+            const __m256 r0 = _mm256_hadd_ps(_mm256_hadd_ps(a00, a10), _mm256_hadd_ps(a20, a30));
+            const __m256 r1 = _mm256_hadd_ps(_mm256_hadd_ps(a01, a11), _mm256_hadd_ps(a21, a31));
+            _mm_storeu_ps(o0 + t * 16 + 0, _mm_fmadd_ps(v_kinv, _mm256_castps256_ps128(r0), v_fix0));
+            _mm_storeu_ps(o0 + t * 16 + 8, _mm_fmadd_ps(v_kinv, _mm256_extractf128_ps(r0, 1), v_fix0));
+            _mm_storeu_ps(o1 + t * 16 + 0, _mm_fmadd_ps(v_kinv, _mm256_castps256_ps128(r1), v_fix1));
+            _mm_storeu_ps(o1 + t * 16 + 8, _mm_fmadd_ps(v_kinv, _mm256_extractf128_ps(r1, 1), v_fix1));
+        }
+        // Half 1: C = 4..7 (8 YMM accumulators, 100% L2-hot trellis tile!)
+        {
+            __m256 a40 = _mm256_setzero_ps(), a41 = _mm256_setzero_ps();
+            __m256 a50 = _mm256_setzero_ps(), a51 = _mm256_setzero_ps();
+            __m256 a60 = _mm256_setzero_ps(), a61 = _mm256_setzero_ps();
+            __m256 a70 = _mm256_setzero_ps(), a71 = _mm256_setzero_ps();
+            const uint8_t* pt = pt0;
+            const float* xp_a = xp[0];
+            const float* xp_b = xp[1];
+            for (int tk = 0; tk < tiles_k; ++tk, pt += row_stride, xp_a += 32, xp_b += 32) {
+                DSV41_M2_STEP(a40, a41, 16, 0); DSV41_M2_STEP(a40, a41, 17, 1); DSV41_M2_STEP(a40, a41, 18, 2); DSV41_M2_STEP(a40, a41, 19, 3);
+                DSV41_M2_STEP(a50, a51, 20, 0); DSV41_M2_STEP(a50, a51, 21, 1); DSV41_M2_STEP(a50, a51, 22, 2); DSV41_M2_STEP(a50, a51, 23, 3);
+                DSV41_M2_STEP(a60, a61, 24, 0); DSV41_M2_STEP(a60, a61, 25, 1); DSV41_M2_STEP(a60, a61, 26, 2); DSV41_M2_STEP(a60, a61, 27, 3);
+                DSV41_M2_STEP(a70, a71, 28, 0); DSV41_M2_STEP(a70, a71, 29, 1); DSV41_M2_STEP(a70, a71, 30, 2); DSV41_M2_STEP(a70, a71, 31, 3);
+                #undef DSV41_M2_STEP
+            }
+            const __m256 r0 = _mm256_hadd_ps(_mm256_hadd_ps(a40, a50), _mm256_hadd_ps(a60, a70));
+            const __m256 r1 = _mm256_hadd_ps(_mm256_hadd_ps(a41, a51), _mm256_hadd_ps(a61, a71));
+            _mm_storeu_ps(o0 + t * 16 + 4,  _mm_fmadd_ps(v_kinv, _mm256_castps256_ps128(r0), v_fix0));
+            _mm_storeu_ps(o0 + t * 16 + 12, _mm_fmadd_ps(v_kinv, _mm256_extractf128_ps(r0, 1), v_fix0));
+            _mm_storeu_ps(o1 + t * 16 + 4,  _mm_fmadd_ps(v_kinv, _mm256_castps256_ps128(r1), v_fix1));
+            _mm_storeu_ps(o1 + t * 16 + 12, _mm_fmadd_ps(v_kinv, _mm256_extractf128_ps(r1, 1), v_fix1));
+        }
+    }
+}
+
 template <int K2>
 DSV41_AVX2 void gemv_block_k2_m(
     int M, const uint8_t* tr, int K_dim, int N_dim, int blk,
     const float* const* xp, const float* sumx, float* out_m128
 ) {
     switch (M) {
-        case 1: gemv_block_k2<K2, 1>(tr, K_dim, N_dim, blk, xp, sumx, out_m128); break;
-        case 2: gemv_block_k2<K2, 2>(tr, K_dim, N_dim, blk, xp, sumx, out_m128); break;
+        case 1: gemv_block_k2_m1<K2>(tr, K_dim, N_dim, blk, xp[0], sumx[0], out_m128); break;
+        case 2: gemv_block_k2_m2<K2>(tr, K_dim, N_dim, blk, xp, sumx, out_m128); break;
         case 3: gemv_block_k2<K2, 3>(tr, K_dim, N_dim, blk, xp, sumx, out_m128); break;
         case 4: gemv_block_k2<K2, 4>(tr, K_dim, N_dim, blk, xp, sumx, out_m128); break;
         case 5: gemv_block_k2<K2, 5>(tr, K_dim, N_dim, blk, xp, sumx, out_m128); break;
@@ -616,115 +861,133 @@ void Dsv41CpuExl3Pool::execute_batch_worker(int /*tid*/) {
     phase_done_[0].fetch_add(1, std::memory_order_acq_rel);
     while (phase_done_[0].load(std::memory_order_acquire) < nw) cpu_pause();
 
-    // Phase 1: w1 and w3 split into independent units (12 units per 768-wide expert -> 100% 12-core util even at 1 expert!)
-    const int u1_total = static_cast<int>(p1_units_.size());
-    while (true) {
-        const int u = phase_next_[1].fetch_add(1, std::memory_order_relaxed);
-        if (u >= u1_total) break;
-        const auto& pu = p1_units_[u];
-        const int j = pu.task_idx;
-        const int blk = pu.blk;
-        const int is_w3 = pu.is_w3;
-        const auto& Tsk = tasks_[j];
-        const int M = Tsk.M;
-        const int inter = task_inter_[j];
-        const size_t s0 = task_slot_off_[j];
-        Exl3Linear w1, w3, w2;
-        Tsk.lw->expert_layout.build_views(Tsk.lw->expert_host_ptrs[Tsk.expert_id], w1, w3, w2);
-        const Exl3Linear& wm = is_w3 ? w3 : w1;
-        const float* xp_base = (is_w3 ? xu_ : xg_).data();
-        const float* sum_base = (is_w3 ? su_ : sg_).data() + s0;
-        const float* xps[kMaxM];
-        for (int i = 0; i < M; ++i) xps[i] = xp_base + (s0 + i) * XH;
-
-        alignas(32) float ytmp[kMaxM * 128];
-        run_gemv_block(wm, blk, M, xps, sum_base, ytmp);
-        float* dst_mat = (is_w3 ? yu_ : yg_).data() + task_gu_off_[j];
-        for (int i = 0; i < M; ++i) {
-            float* yi = ytmp + static_cast<size_t>(i) * 128;
-            out_block_dispatch(yi, wm.svh + blk * 128);
-            std::memcpy(dst_mat + static_cast<size_t>(i) * inter + blk * 128, yi, 128 * sizeof(float));
-        }
-    }
-    phase_done_[1].fetch_add(1, std::memory_order_acq_rel);
-    while (phase_done_[1].load(std::memory_order_acquire) < nw) cpu_pause();
-
-    // Phase 2: clamp SwiGLU + prep w2 permuted input
+    // V9-11: Adaptive Phase 1+2 fusion:
+    // - When u1b_total >= nw (>=2 cold shards -> >=12 blocks): fuse w1(blk) + w3(blk) + SwiGLU + w2_prep(blk)
+    //   directly in L1D cache, eliminating yg_/yu_ memory traffic and the cross-CCX phase_done_[1] barrier!
+    // - When u1b_total < nw (single cold shard -> 6 blocks): split w1 & w3 across 2*6=12 cores for 2x lower latency!
     const int u1b_total = static_cast<int>(p1b_units_.size());
-    while (true) {
-        const int u = phase_next_[2].fetch_add(1, std::memory_order_relaxed);
-        if (u >= u1b_total) break;
-        const auto& pu = p1b_units_[u];
-        const int j = pu.task_idx;
-        const int blk = pu.blk;
-        const auto& Tsk = tasks_[j];
-        const int M = Tsk.M;
-        const int inter = task_inter_[j];
-        const int BI = inter >> 7;
-        const size_t XI = static_cast<size_t>(inter) * 2;
-        Exl3Linear w1, w3, w2;
-        Tsk.lw->expert_layout.build_views(Tsk.lw->expert_host_ptrs[Tsk.expert_id], w1, w3, w2);
-        const float lim = batch_swiglu_limit_;
-        const float* g_mat = yg_.data() + task_gu_off_[j];
-        const float* u_mat = yu_.data() + task_gu_off_[j];
-        for (int i = 0; i < M; ++i) {
-            const float* g = g_mat + static_cast<size_t>(i) * inter + blk * 128;
-            const float* up = u_mat + static_cast<size_t>(i) * inter + blk * 128;
-            alignas(32) float a[128], xt[128];
-            for (int r = 0; r < 128; ++r) {
-                const float gv = std::min(g[r], lim);
-                const float uv = std::max(-lim, std::min(lim, up[r]));
-                const float sv = gv / (1.0f + std::exp(-gv));
-                a[r] = round_fp16_fast(sv * uv);
+    if (u1b_total >= nw) {
+        while (true) {
+            const int u = phase_next_[2].fetch_add(1, std::memory_order_relaxed);
+            if (u >= u1b_total) break;
+            const auto& pu = p1b_units_[u];
+            const int j = pu.task_idx;
+            const int blk = pu.blk;
+            const auto& Tsk = tasks_[j];
+            const int M = Tsk.M;
+            const int inter = task_inter_[j];
+            const int BI = inter >> 7;
+            const size_t XI = static_cast<size_t>(inter) * 2;
+            const size_t s0 = task_slot_off_[j];
+            Exl3Linear w1, w3, w2;
+            Tsk.lw->expert_layout.build_views(Tsk.lw->expert_host_ptrs[Tsk.expert_id], w1, w3, w2);
+
+            const float* xpg[kMaxM];
+            const float* xpu[kMaxM];
+            for (int i = 0; i < M; ++i) {
+                xpg[i] = xg_.data() + (s0 + i) * XH;
+                xpu[i] = xu_.data() + (s0 + i) * XH;
             }
-            prep_block_dispatch_f32(a, w2.suh + blk * 128, xt);
-            float* xp = xd_.data() + task_xd_off_[j] + static_cast<size_t>(i) * XI;
-            float sum = 0.0f;
-            for (int r = 0; r < 128; ++r) sum += xt[r];
-            for (int tt = 0; tt < 8; ++tt) permute_rows16(xt + tt * 16, xp + (static_cast<size_t>(blk) * 8 + tt) * 32);
-            sd_[task_sd_off_[j] + static_cast<size_t>(i) * BI + blk] = sum;
+            alignas(32) float yg_loc[kMaxM * 128];
+            alignas(32) float yu_loc[kMaxM * 128];
+            run_gemv_block(w1, blk, M, xpg, sg_.data() + s0, yg_loc);
+            run_gemv_block(w3, blk, M, xpu, su_.data() + s0, yu_loc);
+
+            const float lim = batch_swiglu_limit_;
+            for (int i = 0; i < M; ++i) {
+                float* g  = yg_loc + static_cast<size_t>(i) * 128;
+                float* up = yu_loc + static_cast<size_t>(i) * 128;
+                out_block_dispatch(g,  w1.svh + blk * 128);
+                out_block_dispatch(up, w3.svh + blk * 128);
+                alignas(32) float a[128], xt[128];
+                for (int r = 0; r < 128; ++r) {
+                    const float gv = std::min(g[r], lim);
+                    const float uv = std::max(-lim, std::min(lim, up[r]));
+                    const float sv = gv / (1.0f + std::exp(-gv));
+                    a[r] = round_fp16_fast(sv * uv);
+                }
+                prep_block_dispatch_f32(a, w2.suh + blk * 128, xt);
+                float* xp = xd_.data() + task_xd_off_[j] + static_cast<size_t>(i) * XI;
+                float sum = 0.0f;
+                for (int r = 0; r < 128; ++r) sum += xt[r];
+                for (int tt = 0; tt < 8; ++tt) permute_rows16(xt + tt * 16, xp + (static_cast<size_t>(blk) * 8 + tt) * 32);
+                sd_[task_sd_off_[j] + static_cast<size_t>(i) * BI + blk] = sum;
+            }
+        }
+    } else {
+        const int u1_total = static_cast<int>(p1_units_.size());
+        while (true) {
+            const int u = phase_next_[1].fetch_add(1, std::memory_order_relaxed);
+            if (u >= u1_total) break;
+            const auto& pu = p1_units_[u];
+            const int j = pu.task_idx;
+            const int blk = pu.blk;
+            const int is_w3 = pu.is_w3;
+            const auto& Tsk = tasks_[j];
+            const int M = Tsk.M;
+            const int inter = task_inter_[j];
+            const size_t s0 = task_slot_off_[j];
+            Exl3Linear w1, w3, w2;
+            Tsk.lw->expert_layout.build_views(Tsk.lw->expert_host_ptrs[Tsk.expert_id], w1, w3, w2);
+            const Exl3Linear& wm = is_w3 ? w3 : w1;
+            const float* xp_base = (is_w3 ? xu_ : xg_).data();
+            const float* sum_base = (is_w3 ? su_ : sg_).data() + s0;
+            const float* xps[kMaxM];
+            for (int i = 0; i < M; ++i) xps[i] = xp_base + (s0 + i) * XH;
+
+            alignas(32) float ytmp[kMaxM * 128];
+            run_gemv_block(wm, blk, M, xps, sum_base, ytmp);
+            float* dst_mat = (is_w3 ? yu_ : yg_).data() + task_gu_off_[j];
+            for (int i = 0; i < M; ++i) {
+                float* yi = ytmp + static_cast<size_t>(i) * 128;
+                out_block_dispatch(yi, wm.svh + blk * 128);
+                std::memcpy(dst_mat + static_cast<size_t>(i) * inter + blk * 128, yi, 128 * sizeof(float));
+            }
+        }
+        phase_done_[1].fetch_add(1, std::memory_order_acq_rel);
+        while (phase_done_[1].load(std::memory_order_acquire) < nw) cpu_pause();
+
+        while (true) {
+            const int u = phase_next_[2].fetch_add(1, std::memory_order_relaxed);
+            if (u >= u1b_total) break;
+            const auto& pu = p1b_units_[u];
+            const int j = pu.task_idx;
+            const int blk = pu.blk;
+            const auto& Tsk = tasks_[j];
+            const int M = Tsk.M;
+            const int inter = task_inter_[j];
+            const int BI = inter >> 7;
+            const size_t XI = static_cast<size_t>(inter) * 2;
+            Exl3Linear w1, w3, w2;
+            Tsk.lw->expert_layout.build_views(Tsk.lw->expert_host_ptrs[Tsk.expert_id], w1, w3, w2);
+            const float lim = batch_swiglu_limit_;
+            const float* g_mat = yg_.data() + task_gu_off_[j];
+            const float* u_mat = yu_.data() + task_gu_off_[j];
+            for (int i = 0; i < M; ++i) {
+                const float* g = g_mat + static_cast<size_t>(i) * inter + blk * 128;
+                const float* up = u_mat + static_cast<size_t>(i) * inter + blk * 128;
+                alignas(32) float a[128], xt[128];
+                for (int r = 0; r < 128; ++r) {
+                    const float gv = std::min(g[r], lim);
+                    const float uv = std::max(-lim, std::min(lim, up[r]));
+                    const float sv = gv / (1.0f + std::exp(-gv));
+                    a[r] = round_fp16_fast(sv * uv);
+                }
+                prep_block_dispatch_f32(a, w2.suh + blk * 128, xt);
+                float* xp = xd_.data() + task_xd_off_[j] + static_cast<size_t>(i) * XI;
+                float sum = 0.0f;
+                for (int r = 0; r < 128; ++r) sum += xt[r];
+                for (int tt = 0; tt < 8; ++tt) permute_rows16(xt + tt * 16, xp + (static_cast<size_t>(blk) * 8 + tt) * 32);
+                sd_[task_sd_off_[j] + static_cast<size_t>(i) * BI + blk] = sum;
+            }
         }
     }
     phase_done_[2].fetch_add(1, std::memory_order_acq_rel);
     while (phase_done_[2].load(std::memory_order_acquire) < nw) cpu_pause();
 
-    // Phase 3: w2 block GEMV -> out WHT128 -> yd_
-    const int u2_total = n_tasks * BH;
-    while (true) {
-        const int u = phase_next_[3].fetch_add(1, std::memory_order_relaxed);
-        if (u >= u2_total) break;
-        const int j = u / BH;
-        const int blk = u % BH;
-        const auto& Tsk = tasks_[j];
-        const int M = Tsk.M;
-        const int inter = task_inter_[j];
-        const int BI = inter >> 7;
-        const size_t s0 = task_slot_off_[j];
-        const size_t XI = static_cast<size_t>(inter) * 2;
-        Exl3Linear w1, w3, w2;
-        Tsk.lw->expert_layout.build_views(Tsk.lw->expert_host_ptrs[Tsk.expert_id], w1, w3, w2);
-
-        const float* xpd[kMaxM];
-        float sumd[kMaxM];
-        for (int i = 0; i < M; ++i) {
-            xpd[i] = xd_.data() + task_xd_off_[j] + static_cast<size_t>(i) * XI;
-            float s = 0.0f;
-            const float* sb = sd_.data() + task_sd_off_[j] + static_cast<size_t>(i) * BI;
-            for (int b = 0; b < BI; ++b) s += sb[b];
-            sumd[i] = s;
-        }
-        alignas(32) float y[kMaxM * 128];
-        run_gemv_block(w2, blk, M, xpd, sumd, y);
-        for (int i = 0; i < M; ++i) {
-            float* yi = y + static_cast<size_t>(i) * 128;
-            out_block_dispatch(yi, w2.svh + blk * 128);
-            std::memcpy(yd_.data() + (s0 + i) * H + blk * 128, yi, 128 * sizeof(float));
-        }
-    }
-    phase_done_[3].fetch_add(1, std::memory_order_acq_rel);
-    while (phase_done_[3].load(std::memory_order_acquire) < nw) cpu_pause();
-
-    // Phase 4: Race-free column-block weighted accumulate into batch_y_out_f32_[T, H]
+    // V9-11: Fused Phase 3 + Phase 4 over BH = 40 independent 128-col output blocks:
+    // Each worker claims column block `blk`, runs w2(blk) + out WHT128 in L1D stack scratch across j=0..n_tasks-1,
+    // and accumulates directly into batch_y_out_f32_ (0 yd_ buffer traffic, 0 phase_done_[3] barrier, 0-ULP deterministic!).
     while (true) {
         const int blk = phase_next_[4].fetch_add(1, std::memory_order_relaxed);
         if (blk >= BH) break;
@@ -734,13 +997,31 @@ void Dsv41CpuExl3Pool::execute_batch_worker(int /*tid*/) {
                 std::memset(batch_y_out_f32_ + static_cast<size_t>(t) * H + col0, 0, 128 * sizeof(float));
             }
         }
+        alignas(32) float y[kMaxM * 128];
         for (int j = 0; j < n_tasks; ++j) {
             const auto& Tsk = tasks_[j];
-            const size_t s0 = task_slot_off_[j];
-            for (int i = 0; i < Tsk.M; ++i) {
-                const float* src = yd_.data() + (s0 + i) * H + col0;
+            const int M = Tsk.M;
+            const int inter = task_inter_[j];
+            const int BI = inter >> 7;
+            const size_t XI = static_cast<size_t>(inter) * 2;
+            Exl3Linear w1, w3, w2;
+            Tsk.lw->expert_layout.build_views(Tsk.lw->expert_host_ptrs[Tsk.expert_id], w1, w3, w2);
+
+            const float* xpd[kMaxM];
+            float sumd[kMaxM];
+            for (int i = 0; i < M; ++i) {
+                xpd[i] = xd_.data() + task_xd_off_[j] + static_cast<size_t>(i) * XI;
+                float s = 0.0f;
+                const float* sb = sd_.data() + task_sd_off_[j] + static_cast<size_t>(i) * BI;
+                for (int b = 0; b < BI; ++b) s += sb[b];
+                sumd[i] = s;
+            }
+            run_gemv_block(w2, blk, M, xpd, sumd, y);
+            for (int i = 0; i < M; ++i) {
+                float* yi = y + static_cast<size_t>(i) * 128;
+                out_block_dispatch(yi, w2.svh + blk * 128);
                 float* dst = batch_y_out_f32_ + static_cast<size_t>(Tsk.rows[i]) * H + col0;
-                weighted_add_128(dst, src, Tsk.wts[i]);
+                weighted_add_128(dst, yi, Tsk.wts[i]);
             }
         }
     }

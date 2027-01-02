@@ -93,6 +93,13 @@ __global__ void exl3_multi_bpw_kernel(
         hf::dq8_mul1_3bit_shfl_mma_a(tp[lane < 24 ? lane : 0], m3, s0, s1, s2, s3);
         if (s0 != a0 || s1 != a1 || s2 != a2 || s3 != a3) atomicAdd(mismatch_dequant, 1);
     }
+    if constexpr (BITS == 5) {
+        uint32_t s0, s1, s2, s3;
+        const uint32_t w_lo = tp[lane];
+        const uint32_t w_hi = (lane < 8) ? tp[32 + lane] : 0u;
+        hf::dq8_mul1_5bit_shfl_mma_a(w_lo, w_hi, m5, s0, s1, s2, s3);
+        if (s0 != a0 || s1 != a1 || s2 != a2 || s3 != a3) atomicAdd(mismatch_dequant, 1);
+    }
 
     // Scatter into the m16n8k16 Operand-A layout:
     //   a0 -> (n, k), a1 -> (n+8, k), a2 -> (n, k+8), a3 -> (n+8, k+8)

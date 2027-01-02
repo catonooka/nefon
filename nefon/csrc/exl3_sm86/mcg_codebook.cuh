@@ -107,21 +107,20 @@ struct Dq3DirectLaneMeta {
 };
 
 // Precomputed lane metadata for K=5 bit extraction (hoisted outside K-loop).
+// Across both 4-state halves (51 bits total), every lane spans at most 3 consecutive u32 words (u0, u1, u2)!
 struct Dq5LaneMeta {
-    uint32_t idx0[2], idx2[2], sh[2];
+    uint32_t u0_idx, u1_idx, u2_idx, sh0, sh1;
+    bool h1_use_u01;
     __device__ __forceinline__ explicit Dq5LaneMeta(int lane_id) {
         constexpr int WORDS = 40;
-        const int t_offset = lane_id << 3;
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int b0 = (t_offset + 4 * h + 257) * 5 - 16;
-            const int b2 = b0 + 3 * 5 + 16;
-            const int i0 = b0 >> 5;
-            const int i2 = (b2 - 1) >> 5;
-            idx0[h] = static_cast<uint32_t>(i0 % WORDS);
-            idx2[h] = static_cast<uint32_t>(i2 % WORDS);
-            sh[h] = static_cast<uint32_t>((i2 + 1) * 32 - b2);
-        }
+        const int b0 = (lane_id * 8 + 257) * 5 - 16; // 40 * lane_id + 1269
+        const int k  = b0 >> 5;
+        u0_idx = static_cast<uint32_t>(k % WORDS);
+        u1_idx = (u0_idx + 1u < 40u) ? (u0_idx + 1u) : 0u;
+        u2_idx = (u1_idx + 1u < 40u) ? (u1_idx + 1u) : 0u;
+        sh0 = static_cast<uint32_t>((12 - 8 * (lane_id & 3)) & 31);
+        sh1 = static_cast<uint32_t>(24 - 8 * (lane_id & 3));
+        h1_use_u01 = ((lane_id & 2) != 0);
     }
 };
 
@@ -384,33 +383,57 @@ __device__ __forceinline__ void dq8_mul1_3bit_mma_a(
     dq8_mul1_3bit_reg_mma_a(tile_u32, m, a0, a1, a2, a3);
 }
 
-__device__ __forceinline__ uint32_t dq5_fshift(uint32_t b, uint32_t a, uint32_t shift) {
-    return static_cast<uint32_t>(((static_cast<uint64_t>(a) << 32) | b) >> shift);
+// ---- K=5 (40 u32 / 160 B per tile): 0-ULP 32-bit funnel-shift + coalesced warp-shuffle ----
+__device__ __forceinline__ void dq8_mul1_5bit_unpack_u012(
+    uint32_t u0, uint32_t u1, uint32_t u2,
+    const Dq5LaneMeta& m,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const uint32_t c0 = __funnelshift_r(u1, u0, m.sh0);
+    const uint32_t c1 = __funnelshift_r(m.h1_use_u01 ? u1 : u2, m.h1_use_u01 ? u0 : u1, m.sh1);
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    w3 = c0 & 0xFFFFu;
+    HF_BFE16_IMM(w2, c0, 5);
+    HF_BFE16_IMM(w1, c0, 10);
+    w0 = (c0 >> 15) & 0xFFFFu;
+    w7 = c1 & 0xFFFFu;
+    HF_BFE16_IMM(w6, c1, 5);
+    HF_BFE16_IMM(w5, c1, 10);
+    w4 = (c1 >> 15) & 0xFFFFu;
+    const half2 f00 = decode_mul1_2(w0, w1);
+    const half2 f01 = decode_mul1_2(w2, w3);
+    const half2 f10 = decode_mul1_2(w4, w5);
+    const half2 f11 = decode_mul1_2(w6, w7);
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
 }
 
-// ---- K=5 (40 u32 / 160 B per tile): Dq5LaneMeta + 2x2 direct loads ----
 __device__ __forceinline__ void dq8_mul1_5bit_mma_a(
     const uint32_t* __restrict__ tile_ptr,
     const Dq5LaneMeta& m,
     uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
 ) {
-    uint32_t w[8];
-    #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const uint32_t lo = __ldg(tile_ptr + m.idx0[h]);
-        const uint32_t hi = __ldg(tile_ptr + m.idx2[h]);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i)
-            w[h * 4 + i] = dq5_fshift(hi, lo, m.sh[h] + (3 - i) * 5) & 0xFFFFu;
-    }
-    const half2 f00 = decode_mul1_2(w[0], w[1]);
-    const half2 f01 = decode_mul1_2(w[2], w[3]);
-    const half2 f10 = decode_mul1_2(w[4], w[5]);
-    const half2 f11 = decode_mul1_2(w[6], w[7]);
-    a0 = *reinterpret_cast<const uint32_t*>(&f00);
-    a1 = *reinterpret_cast<const uint32_t*>(&f10);
-    a2 = *reinterpret_cast<const uint32_t*>(&f01);
-    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+    const uint32_t u0 = __ldg(tile_ptr + m.u0_idx);
+    const uint32_t u1 = __ldg(tile_ptr + m.u1_idx);
+    const uint32_t u2 = m.h1_use_u01 ? 0u : __ldg(tile_ptr + m.u2_idx);
+    dq8_mul1_5bit_unpack_u012(u0, u1, u2, m, a0, a1, a2, a3);
+}
+
+// Coalesced 128B + 32B (160B exact tile) warp-shuffle K=5 decode (0 scattered LDGs, 0 64-bit shifts!).
+__device__ __forceinline__ void dq8_mul1_5bit_shfl_mma_a(
+    uint32_t w_lo, // tile_ptr[lane_id]
+    uint32_t w_hi, // (lane_id < 8) ? tile_ptr[32 + lane_id] : 0u
+    const Dq5LaneMeta& m,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    auto fetch40 = [&](uint32_t idx) -> uint32_t {
+        const uint32_t lo_v = __shfl_sync(0xFFFFFFFFu, w_lo, idx & 31u);
+        const uint32_t hi_v = __shfl_sync(0xFFFFFFFFu, w_hi, idx & 7u);
+        return (idx < 32u) ? lo_v : hi_v;
+    };
+    dq8_mul1_5bit_unpack_u012(fetch40(m.u0_idx), fetch40(m.u1_idx), fetch40(m.u2_idx), m, a0, a1, a2, a3);
 }
 
 // ---- K=8 (64 u32 / 256 B per tile): 1x coalesced uint2 load + 1x warp shuffle ----

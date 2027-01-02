@@ -114,13 +114,6 @@ __global__ void k_tp4_pad_rows_f32(float* __restrict__ buf, int M_tot, int M_pad
     buf[static_cast<size_t>(m) * row_elems + i] = buf[i];
 }
 
-__global__ void k_tp4_pad_rows_f16(half* __restrict__ buf, int M_tot, int M_pad, int row_elems) {
-    const int m = M_tot + blockIdx.y;
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (m >= M_pad || i >= row_elems) return;
-    buf[static_cast<size_t>(m) * row_elems + i] = buf[i];
-}
-
 __global__ void k_tp4_gather_bf16_rows_to_f16(
     const __nv_bfloat16* __restrict__ w1, const int32_t* __restrict__ d_toks,
     half* __restrict__ out, int B, int rank
@@ -2748,42 +2741,18 @@ void Dsv41Engine::run_layer_range_tp4(
                 }
                 launch_dsv41_o_attn_finish_pos_f16(
                     b.o_attn, tb, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
-                    fc, nullptr, sub_pos0, b.o_f16, s);
+                    fc, nullptr, sub_pos0, b.o_f16, s, /*slice_major_8h=*/true, tb);
 
-                if (!g_ok && tb == 1) {
+                if (!g_ok) {
                     Exl3GroupOp wop;
                     wop.count = og_r; wop.K = 4096; wop.N = cfg.o_lora_rank; wop.bits = lw.wo_a[0].bits;
+                    wop.out_row_stride = og_r * cfg.o_lora_rank;
                     for (int g = 0; g < og_r; ++g) {
                         wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
-                        wop.x[g] = b.o_f16 + static_cast<size_t>(g) * 4096;
-                        wop.y_f16[g] = b.wo_parts + static_cast<size_t>(g) * cfg.o_lora_rank;
-                    }
-                    launch_exl3_group_linear(wop, ws_[r].exl3_scratch, 1, s);
-                    launch_exl3_linear(b.wo_parts, ws_[r].exl3_scratch, lw.wo_b, b.y_f32 + static_cast<size_t>(t0) * H, nullptr, 1, s);
-                } else if (!g_ok && tb <= 8) {
-                    k_tp4_untangle_o_f16<<<dim3((4096 + 255) / 256, tb, og_r), 256, 0, s>>>(b.o_f16, b.wo_cat, tb, og_r, 4096);
-                    Exl3GroupOp wop;
-                    wop.count = og_r; wop.K = 4096; wop.N = cfg.o_lora_rank; wop.bits = lw.wo_a[0].bits;
-                    for (int g = 0; g < og_r; ++g) {
-                        wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
-                        wop.x[g] = b.wo_cat + static_cast<size_t>(g) * tb * 4096;
-                        wop.y_f16[g] = b.wo_parts + static_cast<size_t>(g) * tb * cfg.o_lora_rank;
+                        wop.x[g] = b.o_f16 + static_cast<size_t>(g) * tb * 4096;
+                        wop.y_f16[g] = b.wo_cat + static_cast<size_t>(g) * cfg.o_lora_rank;
                     }
                     launch_exl3_group_linear(wop, ws_[r].exl3_scratch, tb, s);
-                    k_tp4_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, tb, og_r), 256, 0, s>>>(
-                        b.wo_parts, b.wo_cat, og_r, tb, cfg.o_lora_rank);
-                    launch_exl3_linear(b.wo_cat, ws_[r].exl3_scratch, lw.wo_b, b.y_f32 + static_cast<size_t>(t0) * H, nullptr, tb, s);
-                } else if (!g_ok) {
-                    for (int g = 0; g < og_r; ++g) {
-                        HF_CUDA_CHECK(cudaMemcpy2DAsync(
-                            b.wo_cat, 4096 * sizeof(half),
-                            b.o_f16 + static_cast<size_t>(g) * 4096, og_r * 4096 * sizeof(half),
-                            4096 * sizeof(half), tb, cudaMemcpyDeviceToDevice, s));
-                        launch_exl3_linear(b.wo_cat, ws_[r].exl3_scratch, lw.wo_a[g], nullptr,
-                                           b.wo_parts + static_cast<size_t>(g) * tb * cfg.o_lora_rank, tb, s);
-                    }
-                    k_tp4_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, tb, og_r), 256, 0, s>>>(
-                        b.wo_parts, b.wo_cat, og_r, tb, cfg.o_lora_rank);
                     launch_exl3_linear(b.wo_cat, ws_[r].exl3_scratch, lw.wo_b, b.y_f32 + static_cast<size_t>(t0) * H, nullptr, tb, s);
                 }
             }
@@ -2802,26 +2771,14 @@ void Dsv41Engine::run_layer_range_tp4(
                 tp4_run_graph_slot(sl.exec, sl.state, true, s, [&]() {
                     Exl3GroupOp wop;
                     wop.count = og_r; wop.K = 4096; wop.N = cfg.o_lora_rank; wop.bits = lw.wo_a[0].bits;
-                    if (T == 1) {
-                        for (int g = 0; g < og_r; ++g) {
-                            wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
-                            wop.x[g] = b.o_f16 + static_cast<size_t>(g) * 4096;
-                            wop.y_f16[g] = b.wo_parts + static_cast<size_t>(g) * cfg.o_lora_rank;
-                        }
-                        launch_exl3_group_linear(wop, ws_[r].exl3_scratch, 1, s);
-                        launch_exl3_linear(b.wo_parts, ws_[r].exl3_scratch, lw.wo_b, b.y_f32, nullptr, 1, s);
-                    } else {
-                        k_tp4_untangle_o_f16<<<dim3((4096 + 255) / 256, T, og_r), 256, 0, s>>>(b.o_f16, b.wo_cat, T, og_r, 4096);
-                        for (int g = 0; g < og_r; ++g) {
-                            wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
-                            wop.x[g] = b.wo_cat + static_cast<size_t>(g) * T * 4096;
-                            wop.y_f16[g] = b.wo_parts + static_cast<size_t>(g) * T * cfg.o_lora_rank;
-                        }
-                        launch_exl3_group_linear(wop, ws_[r].exl3_scratch, T, s);
-                        k_tp4_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, T, og_r), 256, 0, s>>>(
-                            b.wo_parts, b.wo_cat, og_r, T, cfg.o_lora_rank);
-                        launch_exl3_linear(b.wo_cat, ws_[r].exl3_scratch, lw.wo_b, b.y_f32, nullptr, T, s);
+                    wop.out_row_stride = og_r * cfg.o_lora_rank;
+                    for (int g = 0; g < og_r; ++g) {
+                        wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
+                        wop.x[g] = b.o_f16 + static_cast<size_t>(g) * T * 4096;
+                        wop.y_f16[g] = b.wo_cat + static_cast<size_t>(g) * cfg.o_lora_rank;
                     }
+                    launch_exl3_group_linear(wop, ws_[r].exl3_scratch, T, s);
+                    launch_exl3_linear(b.wo_cat, ws_[r].exl3_scratch, lw.wo_b, b.y_f32, nullptr, T, s);
                     tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.h, b.a_post, b.a_comb, T, hc, s);
                 });
             } else if (T <= Dsv41Tp4Comm::kMaxTokensFast) {
@@ -4016,21 +3973,19 @@ void Dsv41Engine::dspark_draft_tp4(
 
             launch_dsv41_o_attn_finish_pos_f16(
                 b.o_attn, T, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
-                fc, nullptr, p0, b.o_f16, s);
+                fc, nullptr, p0, b.o_f16, s, /*slice_major_8h=*/true, T);
 
             const bool ds_g = ds_pre_g && dsv41_moe_dev_eligible(ws_[r], mw, true, T, cfg.dspark_num_experts_per_tok);
             auto emit_ds_post = [&]() {
-                k_tp4_untangle_o_f16<<<dim3((4096 + 255) / 256, T, og_r), 256, 0, s>>>(b.o_f16, b.wo_cat, T, og_r, 4096);
                 Exl3GroupOp mwop;
                 mwop.count = og_r; mwop.K = 4096; mwop.N = cfg.o_lora_rank; mwop.bits = mw.wo_a[0].bits;
+                mwop.out_row_stride = og_r * cfg.o_lora_rank;
                 for (int g = 0; g < og_r; ++g) {
                     mwop.trellis[g] = mw.wo_a[g].trellis; mwop.suh[g] = mw.wo_a[g].suh; mwop.svh[g] = mw.wo_a[g].svh;
-                    mwop.x[g] = b.wo_cat + static_cast<size_t>(g) * T * 4096;
-                    mwop.y_f16[g] = b.wo_parts + static_cast<size_t>(g) * T * cfg.o_lora_rank;
+                    mwop.x[g] = b.o_f16 + static_cast<size_t>(g) * T * 4096;
+                    mwop.y_f16[g] = b.wo_cat + static_cast<size_t>(g) * cfg.o_lora_rank;
                 }
                 launch_exl3_group_linear(mwop, ws_[r].exl3_scratch, T, s);
-                k_tp4_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, T, og_r), 256, 0, s>>>(
-                    b.wo_parts, b.wo_cat, og_r, T, cfg.o_lora_rank);
                 launch_exl3_linear(b.wo_cat, ws_[r].exl3_scratch, mw.wo_b, b.y_f32, nullptr, T, s);
                 tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.d_ds_h, b.a_post, b.a_comb, T, hc, s);
 
@@ -4215,21 +4170,19 @@ void Dsv41Engine::dspark_draft_tree_tp4(
                 b.o_attn, /*ring_mode=*/false, /*bidir_end=*/n_ring + T, s);
             launch_dsv41_o_attn_finish_pos_f16(
                 b.o_attn, T, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
-                fc, nullptr, p0, b.o_f16, s);
+                fc, nullptr, p0, b.o_f16, s, /*slice_major_8h=*/true, T);
 
             const bool ds_g = ds_pre_g && dsv41_moe_dev_eligible(ws_[r], mw, true, T, cfg.dspark_num_experts_per_tok);
             auto emit_ds_post = [&]() {
-                k_tp4_untangle_o_f16<<<dim3((4096 + 255) / 256, T, og_r), 256, 0, s>>>(b.o_f16, b.wo_cat, T, og_r, 4096);
                 Exl3GroupOp mwop;
                 mwop.count = og_r; mwop.K = 4096; mwop.N = cfg.o_lora_rank; mwop.bits = mw.wo_a[0].bits;
+                mwop.out_row_stride = og_r * cfg.o_lora_rank;
                 for (int g = 0; g < og_r; ++g) {
                     mwop.trellis[g] = mw.wo_a[g].trellis; mwop.suh[g] = mw.wo_a[g].suh; mwop.svh[g] = mw.wo_a[g].svh;
-                    mwop.x[g] = b.wo_cat + static_cast<size_t>(g) * T * 4096;
-                    mwop.y_f16[g] = b.wo_parts + static_cast<size_t>(g) * T * cfg.o_lora_rank;
+                    mwop.x[g] = b.o_f16 + static_cast<size_t>(g) * T * 4096;
+                    mwop.y_f16[g] = b.wo_cat + static_cast<size_t>(g) * cfg.o_lora_rank;
                 }
                 launch_exl3_group_linear(mwop, ws_[r].exl3_scratch, T, s);
-                k_tp4_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, T, og_r), 256, 0, s>>>(
-                    b.wo_parts, b.wo_cat, og_r, T, cfg.o_lora_rank);
                 launch_exl3_linear(b.wo_cat, ws_[r].exl3_scratch, mw.wo_b, b.y_f32, nullptr, T, s);
                 tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.d_ds_h, b.a_post, b.a_comb, T, hc, s);
                 launch_dsv41_hc_mix_split(b.d_ds_h, mw.hc_ffn_fn, mw.hc_ffn_scale, mw.hc_ffn_base,
@@ -5105,20 +5058,19 @@ void Dsv41Engine::dspark_draft_batch_tp4(
                 launch_dsv41_finish(o_b, nullptr, 0.0f, T_ds * nh_r, cfg.head_dim, cfg.qk_rope_head_dim, fc, p0, nh_r, 1, true,
                                     Dsv41QuantMode::NONE, nullptr, s);
             }
-            launch_dsv41_finish(gb.o_attn, nullptr, 0.0f, M_ds * og_r, 4096, 0, nullptr, 0, 1, 1, false,
-                                Dsv41QuantMode::FP8_E4M3, gb.o_f16, s);
+            launch_dsv41_o_attn_finish_pos_f16(
+                gb.o_attn, M_ds, nh_r, cfg.head_dim, 0, nullptr, nullptr, 0, gb.o_f16, s,
+                /*slice_major_8h=*/true, M_ds);
 
-            k_tp4_untangle_o_f16<<<dim3((4096 + 255) / 256, M_ds, og_r), 256, 0, s>>>(gb.o_f16, gb.wo_cat, M_ds, og_r, 4096);
             Exl3GroupOp mwop;
             mwop.count = og_r; mwop.K = 4096; mwop.N = cfg.o_lora_rank; mwop.bits = mw.wo_a[0].bits;
+            mwop.out_row_stride = og_r * cfg.o_lora_rank;
             for (int g = 0; g < og_r; ++g) {
                 mwop.trellis[g] = mw.wo_a[g].trellis; mwop.suh[g] = mw.wo_a[g].suh; mwop.svh[g] = mw.wo_a[g].svh;
-                mwop.x[g] = gb.wo_cat + static_cast<size_t>(g) * M_ds * 4096;
-                mwop.y_f16[g] = gb.wo_parts + static_cast<size_t>(g) * M_ds * cfg.o_lora_rank;
+                mwop.x[g] = gb.o_f16 + static_cast<size_t>(g) * M_ds * 4096;
+                mwop.y_f16[g] = gb.wo_cat + static_cast<size_t>(g) * cfg.o_lora_rank;
             }
             launch_exl3_group_linear(mwop, ws_[r].exl3_scratch, M_ds, s);
-            k_tp4_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, M_ds, og_r), 256, 0, s>>>(
-                gb.wo_parts, gb.wo_cat, og_r, M_ds, cfg.o_lora_rank);
             launch_exl3_linear(gb.wo_cat, ws_[r].exl3_scratch, mw.wo_b, gb.y_f32, nullptr, M_ds, s);
             tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.d_ds_h, gb.a_post, gb.a_comb, M_ds, hc, s);
 
@@ -5936,7 +5888,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             }
             launch_dsv41_o_attn_finish_pos_f16(
                 gb.o_attn, M_tot, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
-                fc, gb.d_ragged_meta->row_pos, 0, gb.o_f16, s);
+                fc, gb.d_ragged_meta->row_pos, 0, gb.o_f16, s, /*slice_major_8h=*/true, M_pad);
             if (is_tree_step) {
                 HF_CUDA_CHECK(cudaMemcpyAsync(
                     gb.d_tree_kv_save + static_cast<size_t>(li) * 8 * cfg.head_dim,
@@ -5944,34 +5896,19 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             } else {
                 launch_dsv41_ragged_write_ring(gb.kv, gb.d_ragged_meta, li, M_tot, cfg.head_dim, cfg.sliding_window, s);
             }
-            if (M_pad > M_tot) {
-                k_tp4_pad_rows_f16<<<dim3((og_r * 4096 + 255) / 256, M_pad - M_tot), 256, 0, s>>>(gb.o_f16, M_tot, M_pad, og_r * 4096);
-            }
 
-            // 5. Shared CUDA-Graphed attn_post + AllReduce (M_pad rows)
+            // 5. Shared CUDA-Graphed attn_post + AllReduce (M_pad rows, zero untangle/transpose/pad!)
             auto emit_attn_post = [&]() {
                 Exl3GroupOp wop;
                 wop.count = og_r; wop.K = 4096; wop.N = cfg.o_lora_rank; wop.bits = lw.wo_a[0].bits;
-                if (M_pad == 1) {
-                    for (int g = 0; g < og_r; ++g) {
-                        wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
-                        wop.x[g] = gb.o_f16 + static_cast<size_t>(g) * 4096;
-                        wop.y_f16[g] = gb.wo_parts + static_cast<size_t>(g) * cfg.o_lora_rank;
-                    }
-                    launch_exl3_group_linear(wop, ws_[r].exl3_scratch, 1, s);
-                    launch_exl3_linear(gb.wo_parts, ws_[r].exl3_scratch, lw.wo_b, gb.y_f32, nullptr, 1, s);
-                } else {
-                    k_tp4_untangle_o_f16<<<dim3((4096 + 255) / 256, M_pad, og_r), 256, 0, s>>>(gb.o_f16, gb.wo_cat, M_pad, og_r, 4096);
-                    for (int g = 0; g < og_r; ++g) {
-                        wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
-                        wop.x[g] = gb.wo_cat + static_cast<size_t>(g) * M_pad * 4096;
-                        wop.y_f16[g] = gb.wo_parts + static_cast<size_t>(g) * M_pad * cfg.o_lora_rank;
-                    }
-                    launch_exl3_group_linear(wop, ws_[r].exl3_scratch, M_pad, s);
-                    k_tp4_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, M_pad, og_r), 256, 0, s>>>(
-                        gb.wo_parts, gb.wo_cat, og_r, M_pad, cfg.o_lora_rank);
-                    launch_exl3_linear(gb.wo_cat, ws_[r].exl3_scratch, lw.wo_b, gb.y_f32, nullptr, M_pad, s);
+                wop.out_row_stride = og_r * cfg.o_lora_rank;
+                for (int g = 0; g < og_r; ++g) {
+                    wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
+                    wop.x[g] = gb.o_f16 + static_cast<size_t>(g) * M_pad * 4096;
+                    wop.y_f16[g] = gb.wo_cat + static_cast<size_t>(g) * cfg.o_lora_rank;
                 }
+                launch_exl3_group_linear(wop, ws_[r].exl3_scratch, M_pad, s);
+                launch_exl3_linear(gb.wo_cat, ws_[r].exl3_scratch, lw.wo_b, gb.y_f32, nullptr, M_pad, s);
                 tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.a_post, gb.a_comb, M_pad, hc, s);
             };
             if (g_ok) {
@@ -5983,10 +5920,8 @@ void Dsv41Engine::decode_ragged_spec_tp4(
 
             // 6. Shared CUDA-Graphed Flat-CSR Dev MoE + async cold drain + AllReduce (M_pad rows)
             if (ws_[r].dev_moe_ready) {
-                if (ws_[r].pf_pending) {
-                    HF_CUDA_CHECK(cudaStreamWaitEvent(s, ws_[r].ev_pf_ready, 0));
-                    ws_[r].pf_pending = false;
-                }
+                // Flush d_expert_ptrs updates BEFORE moe_pre so resolve_moe_dev sees prefetched LRU slots,
+                // while deferring ev_pf_ready DMA wait until right before moe_buckets dereferences the weights!
                 ws_[r].flush_ptr_patches(s);
             }
             bool sidecar_baked_d = false;
@@ -6012,6 +5947,10 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                         launch_dsv41_moe_dev_shared(ws_[r], lw, gb.x_f16, M_pad, inter_r, cfg.swiglu_limit, gb.y_f32, s);
                     }
                 });
+                if (ws_[r].pf_pending) {
+                    HF_CUDA_CHECK(cudaStreamWaitEvent(s, ws_[r].ev_pf_ready, 0));
+                    ws_[r].pf_pending = false;
+                }
                 if (has_any_routed) {
                     const bool layer_cpu_cold = use_cpu_cold_step && (cpu_cold_ratio > 0.0) &&
                         dsv41_moe_dev_eligible(ws_[0], weights_.tp_layer(0, li), false, M_pad, cfg.num_experts_per_tok) &&
@@ -6019,10 +5958,9 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                         dsv41_moe_dev_eligible(ws_[2], weights_.tp_layer(2, li), false, M_pad, cfg.num_experts_per_tok) &&
                         dsv41_moe_dev_eligible(ws_[3], weights_.tp_layer(3, li), false, M_pad, cfg.num_experts_per_tok);
                     HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_resolve, s));
-                    HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_resolve, 0));
-                    HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_moe_miss, ws_[r].d_moe_miss, sizeof(Dsv41DevMoeMiss), cudaMemcpyDeviceToHost, ws_[r].copy_stream));
-                    if (r == 0 && layer_cpu_cold) {
-                        HF_CUDA_CHECK(cudaMemcpyAsync(h_x_cpu_f16_, gb.x_f16, static_cast<size_t>(M_pad) * H * sizeof(half), cudaMemcpyDeviceToHost, ws_[0].copy_stream));
+                    if (!ws_[r].moe_miss_mapped) {
+                        HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_resolve, 0));
+                        HF_CUDA_CHECK(cudaMemcpyAsync(ws_[r].h_moe_miss, ws_[r].d_moe_miss, sizeof(Dsv41DevMoeMiss), cudaMemcpyDeviceToHost, ws_[r].copy_stream));
                     }
                     const bool bake_sc_d = core_sidecar_.loaded && !(any_unbound_dec && unbound_sidecar_.loaded) && (vl_row_mask == 0u);
                     auto& sl_bk = tp_graphs_[r]->moe_buckets[li][graph_bi][bake_sc_d ? 1 : 0];
@@ -6037,7 +5975,11 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                     sidecar_baked_d = bake_sc_d;
                     const auto tc0 = rprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     if (layer_cpu_cold) {
-                        HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].copy_stream));
+                        if (ws_[r].moe_miss_mapped) {
+                            HF_CUDA_CHECK(cudaEventSynchronize(ws_[r].ev_resolve));
+                        } else {
+                            HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].copy_stream));
+                        }
                         const int want_phase = li + 1;
                         if (cold_bar.arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == 4) {
                             cold_bar.arrived.store(0, std::memory_order_relaxed);
@@ -6065,7 +6007,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                                                        ((lay_rr.inter_features & 127) == 0));
                                     rank_ok[rr] = b_ok;
                                 }
-                                const double cpu_bw = 29.0 * (std::min(cpu_exl3_pool_.num_threads(), 16) / 12.0) * cpu_cold_ratio;
+                                const double cpu_bw = 25.0 * (std::min(cpu_exl3_pool_.num_threads(), 16) / 12.0) * cpu_cold_ratio;
                                 double cpu_est = 0.04; // dispatch + H2D + add overhead
                                 auto calc_makespan = [&](double ce) {
                                     double mx = ce;
@@ -6108,7 +6050,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                                         }
                                     }
                                     if (best_r < 0 || best_ci < 0) break;
-                                    const double m_scale = (best_mc == 1) ? 1.0 : (best_mc == 2 ? 1.22 : (0.65 + 0.25 * best_mc));
+                                    const double m_scale = (best_mc == 1) ? 1.0 : (best_mc == 2 ? 1.15 : (0.65 + 0.25 * best_mc));
                                     const double t_cpu = (mb_r[best_r] / std::max(1.0, cpu_bw)) * m_scale;
                                     if (cpu_est + t_cpu >= init_makespan) break;
                                     picked[best_r][best_ci] = 1;
@@ -6122,6 +6064,14 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                                     }
                                 }
                                 if (best_nt > 0 && best_makespan < init_makespan - 0.015) {
+                                    // Demand-only x_f16 D2H on rank 0 (saves ~35 wasted PCIe D2Hs per step on zero-CPU-offload layers!)
+                                    if (r != 0) HF_CUDA_CHECK(cudaSetDevice(ws_[0].device_id));
+                                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                                        h_x_cpu_f16_, gb_[0].x_f16,
+                                        static_cast<size_t>(M_pad) * H * sizeof(half),
+                                        cudaMemcpyDeviceToHost, ws_[0].copy_stream));
+                                    HF_CUDA_CHECK(cudaStreamSynchronize(ws_[0].copy_stream));
+                                    if (r != 0) HF_CUDA_CHECK(cudaSetDevice(ws_[r].device_id));
                                     Tp4ColdShardTask tasks[64];
                                     for (int pi = 0; pi < best_nt; ++pi) {
                                         const int rr = picks[pi].rr;
@@ -6171,7 +6121,11 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                             }
                         }
                     } else {
-                        launch_dsv41_moe_dev_drain_cold(ws_[r], lw, gb.x_f16, H, inter_r, cfg.swiglu_limit, gb.y_f32, s);
+                        if (ws_[r].moe_miss_mapped) {
+                            HF_CUDA_CHECK(cudaEventSynchronize(ws_[r].ev_resolve));
+                        }
+                        launch_dsv41_moe_dev_drain_cold(ws_[r], lw, gb.x_f16, H, inter_r, cfg.swiglu_limit, gb.y_f32, s,
+                                                        nullptr, ws_[r].moe_miss_mapped);
                     }
                     if (rprof) {
                         HF_CUDA_CHECK(cudaStreamSynchronize(s));
@@ -7411,45 +7365,19 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
 
                     launch_dsv41_o_attn_finish_pos_f16(
                         gb.o_attn, tb, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
-                        fc, nullptr, sub_pos0, gb.o_f16, s);
+                        fc, nullptr, sub_pos0, gb.o_f16, s, /*slice_major_8h=*/true, tb);
 
                     float* y_dst = gb.y_f32 + static_cast<size_t>(off + t0) * H;
-                    if (tb == 1) {
-                        Exl3GroupOp wop;
-                        wop.count = og_r; wop.K = 4096; wop.N = cfg.o_lora_rank; wop.bits = lw.wo_a[0].bits;
-                        for (int g = 0; g < og_r; ++g) {
-                            wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
-                            wop.x[g] = gb.o_f16 + static_cast<size_t>(g) * 4096;
-                            wop.y_f16[g] = gb.wo_parts + static_cast<size_t>(g) * cfg.o_lora_rank;
-                        }
-                        launch_exl3_group_linear(wop, ws_[r].exl3_scratch, 1, s);
-                        launch_exl3_linear(gb.wo_parts, ws_[r].exl3_scratch, lw.wo_b, y_dst, nullptr, 1, s);
-                    } else if (tb <= 8) {
-                        k_tp4_untangle_o_f16<<<dim3((4096 + 255) / 256, tb, og_r), 256, 0, s>>>(gb.o_f16, gb.wo_cat, tb, og_r, 4096);
-                        Exl3GroupOp wop;
-                        wop.count = og_r; wop.K = 4096; wop.N = cfg.o_lora_rank; wop.bits = lw.wo_a[0].bits;
-                        for (int g = 0; g < og_r; ++g) {
-                            wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
-                            wop.x[g] = gb.wo_cat + static_cast<size_t>(g) * tb * 4096;
-                            wop.y_f16[g] = gb.wo_parts + static_cast<size_t>(g) * tb * cfg.o_lora_rank;
-                        }
-                        launch_exl3_group_linear(wop, ws_[r].exl3_scratch, tb, s);
-                        k_tp4_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, tb, og_r), 256, 0, s>>>(
-                            gb.wo_parts, gb.wo_cat, og_r, tb, cfg.o_lora_rank);
-                        launch_exl3_linear(gb.wo_cat, ws_[r].exl3_scratch, lw.wo_b, y_dst, nullptr, tb, s);
-                    } else {
-                        for (int g = 0; g < og_r; ++g) {
-                            HF_CUDA_CHECK(cudaMemcpy2DAsync(
-                                gb.wo_cat, 4096 * sizeof(half),
-                                gb.o_f16 + static_cast<size_t>(g) * 4096, og_r * 4096 * sizeof(half),
-                                4096 * sizeof(half), tb, cudaMemcpyDeviceToDevice, s));
-                            launch_exl3_linear(gb.wo_cat, ws_[r].exl3_scratch, lw.wo_a[g], nullptr,
-                                               gb.wo_parts + static_cast<size_t>(g) * tb * cfg.o_lora_rank, tb, s);
-                        }
-                        k_tp4_transpose_slices_f16<<<dim3((cfg.o_lora_rank + 255) / 256, tb, og_r), 256, 0, s>>>(
-                            gb.wo_parts, gb.wo_cat, og_r, tb, cfg.o_lora_rank);
-                        launch_exl3_linear(gb.wo_cat, ws_[r].exl3_scratch, lw.wo_b, y_dst, nullptr, tb, s);
+                    Exl3GroupOp wop;
+                    wop.count = og_r; wop.K = 4096; wop.N = cfg.o_lora_rank; wop.bits = lw.wo_a[0].bits;
+                    wop.out_row_stride = og_r * cfg.o_lora_rank;
+                    for (int g = 0; g < og_r; ++g) {
+                        wop.trellis[g] = lw.wo_a[g].trellis; wop.suh[g] = lw.wo_a[g].suh; wop.svh[g] = lw.wo_a[g].svh;
+                        wop.x[g] = gb.o_f16 + static_cast<size_t>(g) * tb * 4096;
+                        wop.y_f16[g] = gb.wo_cat + static_cast<size_t>(g) * cfg.o_lora_rank;
                     }
+                    launch_exl3_group_linear(wop, ws_[r].exl3_scratch, tb, s);
+                    launch_exl3_linear(gb.wo_cat, ws_[r].exl3_scratch, lw.wo_b, y_dst, nullptr, tb, s);
                 }
 
                 // Write last min(len, 128) KV rows into this request's sliding ring

@@ -3,6 +3,7 @@
 #include "dsv41_weights.cuh"
 #include "kernel_contract.cuh"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -431,6 +432,41 @@ int main() {
         cudaFree(d_sh_blob); cudaFree(d_x); cudaFree(d_idx); cudaFree(d_wts);
         cudaFree(d_out_gpu); cudaFree(d_out_hyb);
         ws.release();
+    }
+
+    // 5. Cold-DRAM throughput benchmark (64 distinct 768-wide 3bpw experts = 272 MiB > 64 MiB L3 cache!)
+    {
+        constexpr int n_exp = 64;
+        const auto lay = Dsv41ExpertBlobLayout::make(H, 768, 3, 3, 3);
+        std::vector<std::vector<uint8_t>> blobs(n_exp);
+        Dsv41DenseLayerWeights lw;
+        lw.layer_id = 0;
+        lw.num_experts = n_exp;
+        lw.expert_layout = lay;
+        lw.expert_host_ptrs.resize(n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            blobs[e] = make_random_expert_blob(lay, 2000 + e);
+            lw.expert_host_ptrs[e] = blobs[e].data();
+        }
+        std::vector<float> y_bench(static_cast<size_t>(T) * H, 0.0f);
+        for (int batch_sz : {1, 2, 4}) {
+            // Warmup threads
+            Tp4ColdShardTask wtask = { &lw, 0, 1, {0}, {0.5f} };
+            pool.run_tp4_cold_shards(&wtask, 1, h_x_f16.data(), T, H, kLim, y_bench.data(), false);
+            const int iters = n_exp / batch_sz;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) {
+                Tp4ColdShardTask btasks[4] = {};
+                for (int b = 0; b < batch_sz; ++b) {
+                    btasks[b] = { &lw, (it * batch_sz + b) % n_exp, 1, {b % T}, {0.5f} };
+                }
+                pool.run_tp4_cold_shards(btasks, batch_sz, h_x_f16.data(), T, H, kLim, y_bench.data(), false);
+            }
+            const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const double tot_mib = (static_cast<double>(iters * batch_sz) * lay.total_bytes) / (1024.0 * 1024.0);
+            std::printf("  [bench] CPU cold pool (%d threads, batch=%d, M=1, 768-wide 3bpw): %.2f MiB/ms (%.3f ms/shard)\n",
+                        pool.num_threads(), batch_sz, tot_mib / dt_ms, dt_ms / (iters * batch_sz));
+        }
     }
 
     pool.shutdown();

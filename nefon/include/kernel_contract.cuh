@@ -188,7 +188,8 @@ void launch_exl3_linear(
     float* y_f32,
     half* y_f16,
     int M,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int out_row_stride = 0
 );
 
 // Regime B (M >= 32) Smem-staged 142-TFLOPS EXL3 mul1 Prefill GEMM with fused WHT-128 + svh epilogue.
@@ -202,7 +203,8 @@ void launch_exl3_linear_prefill(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    bool input_prerotated = false
+    bool input_prerotated = false,
+    int out_row_stride = 0
 );
 
 // Dequantize a 128-aligned row chunk `[n_offset .. n_offset + chunk_n)` of an EXL3 linear
@@ -277,6 +279,8 @@ struct Exl3MultiProj6 {
     half*       fuse_silu_mul_out = nullptr;
     // Optional SwiGLU clamp limit (0.0 = disabled; >0 = clamp g<=lim, |u|<=lim matching DSV41 swiglu_limit):
     float       fuse_silu_clamp   = 0.0f;
+    // Optional fused down_proj suh * SwiGLU -> WHT-128 pre-rotation right inside the reduce epilogue (0-ULP!):
+    const half* fuse_down_suh     = nullptr;
 };
 
 void launch_exl3_multi_linear_6bit(
@@ -303,6 +307,7 @@ struct Exl3GroupOp {
     int K = 0;
     int N = 0;
     int bits = 0;
+    int out_row_stride = 0; // 0 => contiguous N; >0 => strided output row pitch (e.g. og_r * N for zero-transpose wo_a!)
     const uint16_t* trellis[kMaxBatch] = {};
     const half*     suh[kMaxBatch]     = {};
     const half*     svh[kMaxBatch]     = {};

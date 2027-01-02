@@ -52,7 +52,8 @@ void exl3_prefill_gemm_142t_kernel(
     float* __restrict__ y_f32,            // [M, N] if OUT_FP32 (or [split_k, M, N] raw pre-WHT partials if SPLIT_K)
     half* __restrict__ y_f16,             // [M, N] if !OUT_FP32
     int M, int K, int N,
-    bool is_mcg = false
+    bool is_mcg = false,
+    int out_row_stride = 0
 ) {
     static_assert(BM == 64, "BM must be 64");
     constexpr int BN = 128;
@@ -406,6 +407,37 @@ void exl3_prefill_gemm_142t_kernel(
             } else {
                 dequant_4tiles_generic();
             }
+        } else if constexpr (K_BITS == 5) {
+            if (!is_mcg) {
+                const Dq5LaneMeta m5(lane_id);
+                const uint32_t* tp_lo = tp + lane_id;
+                const uint32_t* tp_hi = tp + 32 + lane_id;
+                uint32_t blo[4] = {
+                    __ldg(tp_lo + 0 * kt_stride_u32),
+                    __ldg(tp_lo + 1 * kt_stride_u32),
+                    __ldg(tp_lo + 2 * kt_stride_u32),
+                    __ldg(tp_lo + 3 * kt_stride_u32)
+                };
+                uint32_t bhi[4] = {
+                    (lane_id < 8) ? __ldg(tp_hi + 0 * kt_stride_u32) : 0u,
+                    (lane_id < 8) ? __ldg(tp_hi + 1 * kt_stride_u32) : 0u,
+                    (lane_id < 8) ? __ldg(tp_hi + 2 * kt_stride_u32) : 0u,
+                    (lane_id < 8) ? __ldg(tp_hi + 3 * kt_stride_u32) : 0u
+                };
+                #pragma unroll
+                for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_5bit_shfl_mma_a(blo[kt_loc], bhi[kt_loc], m5, a0, a1, a2, a3);
+                    const int bk0 = kt_loc * 16 + k_loc0;
+                    const int bk1 = kt_loc * 16 + k_loc1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = a1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
+                }
+            } else {
+                dequant_4tiles_generic();
+            }
         } else if constexpr (K_BITS == 3) {
             if (!is_mcg) {
                 const Dq3LaneMeta m3(lane_id);
@@ -564,7 +596,8 @@ void exl3_prefill_gemm_142t_kernel(
             float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
             wht128_warp_f32(v0, v1, v2, v3, lane_id);
             v0 *= sv0; v1 *= sv1; v2 *= sv2; v3 *= sv3;
-            const size_t dst_off = static_cast<size_t>(g_r) * N + bn + col4;
+            const size_t out_stride = (out_row_stride > 0) ? static_cast<size_t>(out_row_stride) : static_cast<size_t>(N);
+            const size_t dst_off = static_cast<size_t>(g_r) * out_stride + bn + col4;
             if constexpr (OUT_FP32) {
                 *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
             } else {
@@ -587,7 +620,8 @@ void exl3_splitk_reduce_wht128_kernel(
     const half* __restrict__ svh,       // [N]
     float* __restrict__ y_f32,
     half* __restrict__ y_f16,
-    int M, int N, int split_k
+    int M, int N, int split_k,
+    int out_row_stride = 0
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -608,15 +642,17 @@ void exl3_splitk_reduce_wht128_kernel(
     const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
     v0 *= __low2float(s0); v1 *= __high2float(s0);
     v2 *= __low2float(s1); v3 *= __high2float(s1);
+    const size_t out_stride = (out_row_stride > 0) ? static_cast<size_t>(out_row_stride) : static_cast<size_t>(N);
+    const size_t dst_off = static_cast<size_t>(row) * out_stride + n0;
     if constexpr (OUT_FP32) {
-        *reinterpret_cast<float4*>(y_f32 + off0) = make_float4(v0, v1, v2, v3);
+        *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
     } else {
         uint2 o;
         half2 h0 = __floats2half2_rn(v0, v1);
         half2 h1 = __floats2half2_rn(v2, v3);
         o.x = *reinterpret_cast<const uint32_t*>(&h0);
         o.y = *reinterpret_cast<const uint32_t*>(&h1);
-        *reinterpret_cast<uint2*>(y_f16 + off0) = o;
+        *reinterpret_cast<uint2*>(y_f16 + dst_off) = o;
     }
 }
 
@@ -1059,6 +1095,37 @@ void exl3_dequant_wht_svh_f16_kernel(
         } else {
             dequant_4tiles_sb_generic();
         }
+    } else if constexpr (K_BITS == 5) {
+        if (!is_mcg) {
+            const Dq5LaneMeta m5(lane_id);
+            const uint32_t* tp_lo = tp + lane_id;
+            const uint32_t* tp_hi = tp + 32 + lane_id;
+            uint32_t blo[4] = {
+                __ldg(tp_lo + 0 * kt_stride_u32),
+                __ldg(tp_lo + 1 * kt_stride_u32),
+                __ldg(tp_lo + 2 * kt_stride_u32),
+                __ldg(tp_lo + 3 * kt_stride_u32)
+            };
+            uint32_t bhi[4] = {
+                (lane_id < 8) ? __ldg(tp_hi + 0 * kt_stride_u32) : 0u,
+                (lane_id < 8) ? __ldg(tp_hi + 1 * kt_stride_u32) : 0u,
+                (lane_id < 8) ? __ldg(tp_hi + 2 * kt_stride_u32) : 0u,
+                (lane_id < 8) ? __ldg(tp_hi + 3 * kt_stride_u32) : 0u
+            };
+            #pragma unroll
+            for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_5bit_shfl_mma_a(blo[kt_loc], bhi[kt_loc], m5, a0, a1, a2, a3);
+                const int bk0 = kt_loc * 16 + k_loc0;
+                const int bk1 = kt_loc * 16 + k_loc1;
+                *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
+                *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = a1;
+                *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
+                *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
+            }
+        } else {
+            dequant_4tiles_sb_generic();
+        }
     } else if constexpr (K_BITS == 3) {
         if (!is_mcg) {
             const Dq3LaneMeta m3(lane_id);
@@ -1205,7 +1272,8 @@ void exl3_wht128_svh_f32_epilogue_kernel(
     float* __restrict__ y_f32,
     half* __restrict__ y_f16,
     int M,
-    int N
+    int N,
+    int out_row_stride = 0
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1225,15 +1293,17 @@ void exl3_wht128_svh_f32_epilogue_kernel(
     v2 *= __low2float(s1);
     v3 *= __high2float(s1);
 
+    const size_t out_stride = (out_row_stride > 0) ? static_cast<size_t>(out_row_stride) : static_cast<size_t>(N);
+    const size_t dst_off = static_cast<size_t>(row) * out_stride + n0;
     if constexpr (OUT_FP32) {
-        *reinterpret_cast<float4*>(y_f32 + static_cast<size_t>(row) * N + n0) = make_float4(v0, v1, v2, v3);
+        *reinterpret_cast<float4*>(y_f32 + dst_off) = make_float4(v0, v1, v2, v3);
     } else {
         uint2 out_h;
         half2 h0 = __floats2half2_rn(v0, v1);
         half2 h1 = __floats2half2_rn(v2, v3);
         out_h.x = *reinterpret_cast<const uint32_t*>(&h0);
         out_h.y = *reinterpret_cast<const uint32_t*>(&h1);
-        *reinterpret_cast<uint2*>(y_f16 + static_cast<size_t>(row) * N + n0) = out_h;
+        *reinterpret_cast<uint2*>(y_f16 + dst_off) = out_h;
     }
 }
 
@@ -1258,7 +1328,8 @@ void launch_exl3_linear_prefill(
     half* y_f16,
     int M,
     cudaStream_t stream,
-    bool input_prerotated
+    bool input_prerotated,
+    int out_row_stride
 ) {
     static const bool cublas_explicit = (std::getenv("HF_EXL3_CUBLAS") != nullptr);
     static const int cublas_mode = []() {
@@ -1266,11 +1337,13 @@ void launch_exl3_linear_prefill(
         return s ? std::atoi(s) : 3; // Default 3 = 0-ULP bit-exact raw-W + FP32-accum cuBLAS + FP32-WHT128 epilogue!
     }();
     const bool out_fp32 = (y_f32 != nullptr && y_f16 == nullptr);
+    const int dst_stride = (out_row_stride > 0) ? out_row_stride : w.out_features;
+    const bool strided_out = (dst_stride != w.out_features);
     const size_t x_bytes = static_cast<size_t>(M) * w.in_features * sizeof(half);
     const size_t w_bytes = static_cast<size_t>(w.out_features) * w.in_features * sizeof(half);
     const size_t ytmp_bytes = (cublas_mode == 2 && out_fp32)
         ? (static_cast<size_t>(M) * w.out_features * sizeof(half))
-        : ((cublas_mode == 3 && !out_fp32) ? (static_cast<size_t>(M) * w.out_features * sizeof(float)) : 0);
+        : ((cublas_mode == 3 && (!out_fp32 || strided_out)) ? (static_cast<size_t>(M) * w.out_features * sizeof(float)) : 0);
     const size_t scratch_lim = (!out_fp32 && w.out_features > 4096) ? (128ULL << 20)
                              : ((M > 1024 && w.out_features > 512) ? (96ULL << 20)
                              : ((w.out_features <= 512 && w.in_features <= 2048) ? (32ULL << 20) : (64ULL << 20)));
@@ -1304,7 +1377,7 @@ void launch_exl3_linear_prefill(
 
         if (cublas_mode == 3) {
             // Mode 3 (Bit-Exact Lossless): raw FP16 W_raw -> FP32-accum cuBLAS -> FP32 WHT128 + svh!
-            float* y_rot_f32 = out_fp32 ? y_f32
+            float* y_rot_f32 = (out_fp32 && !strided_out) ? y_f32
                 : sb.alloc_typed<float>(static_cast<size_t>(M) * w.out_features);
             exl3_dispatch_bits(w.bits, [&]<int KB>() {
                 exl3_dequant_wht_svh_f16_kernel<KB, false><<<dq_grid, 256, 0, stream>>>(
@@ -1324,10 +1397,10 @@ void launch_exl3_linear_prefill(
             dim3 epi_grid(w.out_features >> 7, (M + 7) / 8);
             if (out_fp32) {
                 exl3_wht128_svh_f32_epilogue_kernel<true><<<epi_grid, 256, 0, stream>>>(
-                    y_rot_f32, w.svh, y_f32, nullptr, M, w.out_features);
+                    y_rot_f32, w.svh, y_f32, nullptr, M, w.out_features, out_row_stride);
             } else {
                 exl3_wht128_svh_f32_epilogue_kernel<false><<<epi_grid, 256, 0, stream>>>(
-                    y_rot_f32, w.svh, nullptr, y_f16, M, w.out_features);
+                    y_rot_f32, w.svh, nullptr, y_f16, M, w.out_features, out_row_stride);
             }
             HF_CUDA_CHECK(cudaPeekAtLastError());
             return;
@@ -1340,7 +1413,7 @@ void launch_exl3_linear_prefill(
         });
 
         cublasSetStream(cb_handle, stream);
-        if (cublas_mode == 2) {
+        if (cublas_mode == 2 && !strided_out) {
             const half alpha_h = __float2half(1.0f), beta_h = __float2half(0.0f);
             half* dst_h = out_fp32 ? y_tmp : y_f16;
             cublasGemmEx(
@@ -1367,7 +1440,7 @@ void launch_exl3_linear_prefill(
                 x_rot, CUDA_R_16F, w.in_features,
                 &beta,
                 out_fp32 ? static_cast<void*>(y_f32) : static_cast<void*>(y_f16),
-                out_fp32 ? CUDA_R_32F : CUDA_R_16F, w.out_features,
+                out_fp32 ? CUDA_R_32F : CUDA_R_16F, dst_stride,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         }
         HF_CUDA_CHECK(cudaPeekAtLastError());
@@ -1444,19 +1517,19 @@ void launch_exl3_linear_prefill(
 #if !defined(__HIP_PLATFORM_AMD__)
         if (split_k > 1) {
             exl3_prefill_gemm_142t_kernel<KB, 64, true, true><<<grid, 256, 0, stream>>>(
-                x_rot, w.trellis, w.svh, sk_partials, nullptr, M, w.in_features, w.out_features, w.is_mcg());
+                x_rot, w.trellis, w.svh, sk_partials, nullptr, M, w.in_features, w.out_features, w.is_mcg(), 0);
             dim3 rgrid(n_blocks, (M + 7) / 8);
             if (out_fp32) exl3_splitk_reduce_wht128_kernel<true><<<rgrid, 256, 0, stream>>>(
-                sk_partials, w.svh, y_f32, nullptr, M, w.out_features, split_k);
+                sk_partials, w.svh, y_f32, nullptr, M, w.out_features, split_k, out_row_stride);
             else          exl3_splitk_reduce_wht128_kernel<false><<<rgrid, 256, 0, stream>>>(
-                sk_partials, w.svh, nullptr, y_f16, M, w.out_features, split_k);
+                sk_partials, w.svh, nullptr, y_f16, M, w.out_features, split_k, out_row_stride);
             return;
         }
 #endif
         if (out_fp32) exl3_prefill_gemm_142t_kernel<KB, 64, true, false><<<grid, 256, 0, stream>>>(
-            x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features, w.is_mcg());
+            x_rot, w.trellis, w.svh, y_f32, nullptr, M, w.in_features, w.out_features, w.is_mcg(), out_row_stride);
         else          exl3_prefill_gemm_142t_kernel<KB, 64, false, false><<<grid, 256, 0, stream>>>(
-            x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features, w.is_mcg());
+            x_rot, w.trellis, w.svh, nullptr, y_f16, M, w.in_features, w.out_features, w.is_mcg(), out_row_stride);
     });
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }

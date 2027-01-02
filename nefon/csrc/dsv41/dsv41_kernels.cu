@@ -532,6 +532,32 @@ int Dsv41GpuExpertLru::acquire_slot_evict_skip(int layer_id, int expert_id, int 
     return s;
 }
 
+static void configure_exl3_scratch_l2_persist(void* exl3_scratch, size_t scratch_bytes, cudaStream_t stream) {
+#if !defined(__HIP_PLATFORM_AMD__)
+    static const bool disable_l2p = (std::getenv("NEFON_DSV41_NO_L2_PERSIST") && std::getenv("NEFON_DSV41_NO_L2_PERSIST")[0] == '1');
+    if (disable_l2p || !exl3_scratch || !stream || scratch_bytes < (3ULL << 20)) return;
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    if (prop.persistingL2CacheMaxSize <= 0) return;
+    const size_t win_bytes = std::min<size_t>(2560ULL << 10, static_cast<size_t>(prop.persistingL2CacheMaxSize));
+    (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, win_bytes);
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr  = exl3_scratch;
+    attr.accessPolicyWindow.num_bytes = win_bytes;
+    attr.accessPolicyWindow.hitRatio  = 1.0f;
+    attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp  = cudaAccessPropertyStreaming;
+    (void)cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+    (void)cudaGetLastError();
+#else
+    (void)exl3_scratch; (void)scratch_bytes; (void)stream;
+#endif
+}
+
 void Dsv41DeviceWorkspace::init(int dev, size_t expert_slot_bytes, int max_moe_tokens) {
     release();
     device_id = dev;
@@ -550,6 +576,7 @@ void Dsv41DeviceWorkspace::init(int dev, size_t expert_slot_bytes, int max_moe_t
     HF_CUBLAS_CHECK(cublasSetStream(cublas, compute_stream));
     set_exl3_prefill_cublas(dev, cublas);
     HF_CUDA_CHECK(cudaMalloc(&exl3_scratch, exl3_scratch_bytes));
+    configure_exl3_scratch_l2_persist(exl3_scratch, exl3_scratch_bytes, compute_stream);
     cold_stage_slot_bytes = expert_slot_bytes;
     for (int s = 0; s < kMaxStageSlots; ++s) {
         if (expert_slot_bytes > 0) {
@@ -592,6 +619,7 @@ void Dsv41DeviceWorkspace::init_engine(int dev, int max_moe_tokens, int slice_mo
     HF_CUBLAS_CHECK(cublasSetStream(cublas, compute_stream));
     set_exl3_prefill_cublas(dev, cublas);
     HF_CUDA_CHECK(cudaMalloc(&exl3_scratch, exl3_scratch_bytes));
+    configure_exl3_scratch_l2_persist(exl3_scratch, exl3_scratch_bytes, compute_stream);
     cold_stage_slot_bytes = 0;
     for (int s = 0; s < kMaxStageSlots; ++s) {
         HF_CUDA_CHECK(cudaEventCreateWithFlags(&cold_stage_events[s], cudaEventDisableTiming));
@@ -671,8 +699,20 @@ void Dsv41DeviceWorkspace::init_dev_moe() {
     HF_CUDA_CHECK(cudaMemset(d_expert_hits,      0, kTot * sizeof(uint32_t)));
     HF_CUDA_CHECK(cudaMemset(d_mtp_expert_ptrs,  0, 4ULL * Dsv41GpuExpertLru::kMaxExperts * sizeof(const uint8_t*)));
     HF_CUDA_CHECK(cudaMalloc(&d_moe_plan, sizeof(Dsv41DevMoePlan)));
-    HF_CUDA_CHECK(cudaMalloc(&d_moe_miss, sizeof(Dsv41DevMoeMiss)));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_moe_miss, sizeof(Dsv41DevMoeMiss), cudaHostAllocPortable));
+    // Keep d_moe_miss in fast L2 VRAM (tid==0 in k_dsv41_resolve_moe_dev emits ~60 scalar 4B stores on compute_stream;
+    // async copy_stream DMA overlaps 100% with moe_buckets without stalling compute_stream on PCIe root-complex writes).
+    static const bool force_mapped_miss = (std::getenv("NEFON_DSV41_MAPPED_MISS") && std::getenv("NEFON_DSV41_MAPPED_MISS")[0] == '1');
+    if (force_mapped_miss &&
+        cudaHostAlloc(&h_moe_miss, sizeof(Dsv41DevMoeMiss), cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+        cudaHostGetDevicePointer(&d_moe_miss, h_moe_miss, 0) == cudaSuccess) {
+        moe_miss_mapped = true;
+    } else {
+        (void)cudaGetLastError();
+        if (h_moe_miss) { cudaFreeHost(h_moe_miss); h_moe_miss = nullptr; }
+        moe_miss_mapped = false;
+        HF_CUDA_CHECK(cudaMalloc(&d_moe_miss, sizeof(Dsv41DevMoeMiss)));
+        HF_CUDA_CHECK(cudaHostAlloc(&h_moe_miss, sizeof(Dsv41DevMoeMiss), cudaHostAllocPortable));
+    }
     HF_CUDA_CHECK(cudaMalloc(&d_pg_idx, Dsv41DevMoePlan::kMaxRoutes * sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_pg_w,   Dsv41DevMoePlan::kMaxRoutes * sizeof(float)));
     HF_CUDA_CHECK(cudaHostAlloc(&h_pg_idx, Dsv41DevMoePlan::kMaxRoutes * sizeof(int32_t), cudaHostAllocPortable));
@@ -747,7 +787,8 @@ void Dsv41DeviceWorkspace::release() {
         if (d_pg_w)            { cudaFree(d_pg_w);              d_pg_w = nullptr; }
         if (d_pg_idx)          { cudaFree(d_pg_idx);            d_pg_idx = nullptr; }
         if (h_moe_miss)        { cudaFreeHost(h_moe_miss);      h_moe_miss = nullptr; }
-        if (d_moe_miss)        { cudaFree(d_moe_miss);          d_moe_miss = nullptr; }
+        if (d_moe_miss)        { if (!moe_miss_mapped) cudaFree(d_moe_miss); d_moe_miss = nullptr; }
+        moe_miss_mapped = false;
         if (d_moe_plan)        { cudaFree(d_moe_plan);          d_moe_plan = nullptr; }
         if (d_mtp_expert_ptrs) { cudaFree(d_mtp_expert_ptrs);   d_mtp_expert_ptrs = nullptr; }
         if (d_expert_hits)     { cudaFree(d_expert_hits);       d_expert_hits = nullptr; }
@@ -2010,7 +2051,9 @@ void k_dsv41_rope64_inplace_multi(
     }
 }
 
-// V9-07b: Direct read-only o_attn [n_tokens, nh_r, 512] -> inv-RoPE(64) + block-32 FP8_E4M3 -> o_f16 (0-ULP exact, -40% DRAM!).
+// V9-07b / V9-09: Direct read-only o_attn [n_tokens, nh_r, 512] -> inv-RoPE(64) + block-32 FP8_E4M3 -> o_f16 (0-ULP exact, -40% DRAM!).
+// Supports direct 8-head slice-major output [nh_r/8, t_stride, 4096] + fused tail-row Row-0 duplication [n_tokens..t_stride)
+// so CUDA-graphed M_pad tail rows stay 100% identical to Row 0 across all 40 layers (0 phantom cold-expert activations!).
 __global__ __launch_bounds__(256)
 void k_dsv41_o_attn_finish_f16(
     const float* __restrict__ x,        // [n_tokens, nh_r, 512] read-only!
@@ -2018,11 +2061,14 @@ void k_dsv41_o_attn_finish_f16(
     const float2* __restrict__ cos_sin, // 32 FP64 inverse frequencies
     const int32_t* __restrict__ d_pos_ids,
     int pos0,
-    half* __restrict__ out_f16          // [n_tokens, nh_r, 512]
+    half* __restrict__ out_f16,         // [n_tokens, nh_r, 512] or [nh_r/8, t_stride, 4096]
+    bool slice_major_8h,
+    int t_stride
 ) {
     const int h0 = blockIdx.x * h_per_cta;
     const int t  = blockIdx.y;
-    if (t >= n_tokens || h0 >= nh_r) return;
+    if (t >= t_stride || h0 >= nh_r) return;
+    const int t_eff = (t < n_tokens) ? t : 0;
     const int h1 = min(nh_r, h0 + h_per_cta);
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -2032,7 +2078,7 @@ void k_dsv41_o_attn_finish_f16(
     __shared__ float s_sin[32];
     if (tid < 32) {
         if (cos_sin != nullptr) {
-            const int pos = (d_pos_ids != nullptr) ? d_pos_ids[t] : (pos0 + t);
+            const int pos = (d_pos_ids != nullptr) ? d_pos_ids[t_eff] : (pos0 + t_eff);
             const double* freqs = reinterpret_cast<const double*>(cos_sin);
             double sn_d = 0.0, cs_d = 1.0;
             sincos(static_cast<double>(pos) * freqs[tid], &sn_d, &cs_d);
@@ -2046,9 +2092,10 @@ void k_dsv41_o_attn_finish_f16(
     __syncthreads();
 
     for (int h = h0; h < h1; ++h) {
-        const size_t base = static_cast<size_t>(t * nh_r + h) * 512;
-        const float* xv = x + base;
-        half* ov = out_f16 + base;
+        const float* xv = x + static_cast<size_t>(t_eff * nh_r + h) * 512;
+        half* ov = slice_major_8h
+            ? (out_f16 + ((static_cast<size_t>(h >> 3) * t_stride + t) * 8 + (h & 7)) * 512)
+            : (out_f16 + static_cast<size_t>(t * nh_r + h) * 512);
 
         #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
@@ -2081,16 +2128,21 @@ void launch_dsv41_o_attn_finish_pos_f16(
     const int32_t* d_pos_ids,
     int pos0,
     half* d_out_f16,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool slice_major_8h,
+    int slice_token_stride
 ) {
     if (n_tokens <= 0 || nh_r <= 0) return;
+    const bool use_slice_8h = slice_major_8h && ((nh_r & 7) == 0);
+    const int t_stride = (use_slice_8h && slice_token_stride > n_tokens) ? slice_token_stride : n_tokens;
     static const bool no_fast_o = (std::getenv("NEFON_DSV41_NO_FAST_FINISH") && std::getenv("NEFON_DSV41_NO_FAST_FINISH")[0] == '1');
-    if (!no_fast_o && head_dim == 512 && rd == 64 && d_out_f16 != nullptr) {
-        const int h_per_cta = (n_tokens >= 82) ? nh_r : std::max(1, std::min(nh_r, (n_tokens * nh_r + 81) / 82));
-        dim3 grid((nh_r + h_per_cta - 1) / h_per_cta, n_tokens);
+    if ((!no_fast_o || use_slice_8h) && head_dim == 512 && (rd == 64 || d_cos_sin == nullptr) && d_out_f16 != nullptr) {
+        const int h_per_cta = (t_stride >= 82) ? nh_r : std::max(1, std::min(nh_r, (t_stride * nh_r + 81) / 82));
+        dim3 grid((nh_r + h_per_cta - 1) / h_per_cta, t_stride);
         k_dsv41_o_attn_finish_f16<<<grid, 256, 0, stream>>>(
             d_o_attn_f32, n_tokens, nh_r, h_per_cta,
-            reinterpret_cast<const float2*>(d_cos_sin), d_pos_ids, pos0, d_out_f16);
+            reinterpret_cast<const float2*>(d_cos_sin), d_pos_ids, pos0, d_out_f16,
+            use_slice_8h, t_stride);
         HF_CUDA_CHECK(cudaPeekAtLastError());
         return;
     }
@@ -5820,6 +5872,7 @@ void launch_dsv41_moe_dev_shared(
     cudaStream_t stream
 ) {
     bool fused_swiglu = false;
+    bool fused_down_rot = false;
     if (lw.shared_w1.bits == lw.shared_w3.bits &&
         (lw.shared_w1.bits == 3 || lw.shared_w1.bits == 4 || lw.shared_w1.bits == 5 || lw.shared_w1.bits == 6) &&
         (lw.shared_w1.out_features & 127) == 0 && (lw.shared_w3.out_features & 127) == 0) {
@@ -5830,7 +5883,9 @@ void launch_dsv41_moe_dev_shared(
         if (T <= 8 && lw.shared_w1.out_features == inter && lw.shared_w3.out_features == inter) {
             mp.fuse_silu_mul_out = ws.moe_inter_h;
             mp.fuse_silu_clamp   = swiglu_limit;
+            mp.fuse_down_suh     = ((inter & 127) == 0 && lw.shared_w2.in_features == inter) ? lw.shared_w2.suh : nullptr;
             fused_swiglu = true;
+            fused_down_rot = (mp.fuse_down_suh != nullptr);
         }
         launch_exl3_multi_linear_kbit(d_x_f16, ws.exl3_scratch, mp, T, lw.shared_w1.bits, stream);
     } else if (lw.shared_w1.bits == lw.shared_w3.bits) {
@@ -5849,7 +5904,11 @@ void launch_dsv41_moe_dev_shared(
         k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(T) * inter + 255) / 256), 256, 0, stream>>>(
             ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(T) * inter);
     }
-    launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, lw.shared_w2, d_out_f32, nullptr, T, stream);
+    if (fused_down_rot) {
+        launch_exl3_linear_prerotated(ws.moe_inter_h, ws.exl3_scratch, lw.shared_w2, d_out_f32, nullptr, T, stream);
+    } else {
+        launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, lw.shared_w2, d_out_f32, nullptr, T, stream);
+    }
 }
 
 void launch_dsv41_moe_dev_resolve(
@@ -6030,14 +6089,16 @@ void launch_dsv41_moe_dev_drain_cold(
             }
             static const bool cold_fused_swiglu = !(std::getenv("NEFON_DSV41_COLD_FUSED_SWIGLU") && std::getenv("NEFON_DSV41_COLD_FUSED_SWIGLU")[0] == '0');
             if (cold_fused_swiglu && mc <= 8 && (inter & 127) == 0 && (H & 127) == 0 &&
-                w1.bits == w3.bits && (b1 == 3 || b1 == 4 || b1 == 5 || b1 == 6)) {
+                w1.bits == w3.bits && (b1 == 25 || b1 == 3 || b1 == 4 || b1 == 5 || b1 == 6)) {
                 Exl3MultiProj6 mp{};
                 mp.count = 2;
                 mp.w[0] = &w1; mp.y_f32[0] = ws.moe_gate;
                 mp.w[1] = &w3; mp.y_f32[1] = ws.moe_up;
                 mp.fuse_silu_mul_out = ws.moe_inter_h;
                 mp.fuse_silu_clamp   = swiglu_limit;
+                mp.fuse_down_suh     = w2.suh;
                 launch_exl3_multi_linear_kbit(xm, ws.exl3_scratch, mp, mc, b1, stream);
+                launch_exl3_linear_prerotated(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
             } else {
                 Exl3GroupOp g13;
                 g13.count = 2; g13.K = H; g13.N = inter; g13.bits = b1;
@@ -6046,8 +6107,8 @@ void launch_dsv41_moe_dev_drain_cold(
                 launch_exl3_group_linear(g13, ws.exl3_scratch, mc, stream);
                 k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(mc) * inter + 255) / 256), 256, 0, stream>>>(
                     ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(mc) * inter);
+                launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
             }
-            launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
             if (mc == 1) {
                 k_dsv41_scatter_weighted_add_m1<<<(H + 255) / 256, 256, 0, stream>>>(
                     ws.moe_y_exp, d_out_f32 + static_cast<size_t>(ws.h_moe_miss->miss_rows[off0]) * H,
@@ -6104,22 +6165,8 @@ void launch_dsv41_moe_forward_dev(
         ws.flush_ptr_patches(stream);
     }
 
-    // 1. Shared experts (grouped w1+w3)
-    if (lw.shared_w1.bits == lw.shared_w3.bits) {
-        Exl3GroupOp sop;
-        sop.count = 2; sop.K = lw.shared_w1.in_features; sop.N = lw.shared_w1.out_features; sop.bits = lw.shared_w1.bits;
-        sop.trellis[0] = lw.shared_w1.trellis; sop.suh[0] = lw.shared_w1.suh; sop.svh[0] = lw.shared_w1.svh;
-        sop.x[0] = d_x_f16; sop.y_f32[0] = ws.moe_gate;
-        sop.trellis[1] = lw.shared_w3.trellis; sop.suh[1] = lw.shared_w3.suh; sop.svh[1] = lw.shared_w3.svh;
-        sop.x[1] = d_x_f16; sop.y_f32[1] = ws.moe_up;
-        launch_exl3_group_linear(sop, ws.exl3_scratch, T, stream);
-    } else {
-        launch_exl3_linear(d_x_f16, ws.exl3_scratch, lw.shared_w1, ws.moe_gate, nullptr, T, stream);
-        launch_exl3_linear(d_x_f16, ws.exl3_scratch, lw.shared_w3, ws.moe_up,   nullptr, T, stream);
-    }
-    k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(T) * inter + 255) / 256), 256, 0, stream>>>(
-        ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(T) * inter);
-    launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, lw.shared_w2, d_out_f32, nullptr, T, stream);
+    // 1. Shared experts (fused w1+w3+SwiGLU+w2.suh+WHT128 via launch_dsv41_moe_dev_shared!)
+    launch_dsv41_moe_dev_shared(ws, lw, d_x_f16, T, inter, swiglu_limit, d_out_f32, stream);
 
     if (!has_any_routed) {
         if (!is_mtp) {
@@ -6152,8 +6199,10 @@ void launch_dsv41_moe_forward_dev(
 
     if (!is_mtp) {
         HF_CUDA_CHECK(cudaEventRecord(ws.ev_resolve, stream));
-        HF_CUDA_CHECK(cudaStreamWaitEvent(ws.copy_stream, ws.ev_resolve, 0));
-        HF_CUDA_CHECK(cudaMemcpyAsync(ws.h_moe_miss, ws.d_moe_miss, sizeof(Dsv41DevMoeMiss), cudaMemcpyDeviceToHost, ws.copy_stream));
+        if (!ws.moe_miss_mapped) {
+            HF_CUDA_CHECK(cudaStreamWaitEvent(ws.copy_stream, ws.ev_resolve, 0));
+            HF_CUDA_CHECK(cudaMemcpyAsync(ws.h_moe_miss, ws.d_moe_miss, sizeof(Dsv41DevMoeMiss), cudaMemcpyDeviceToHost, ws.copy_stream));
+        }
     }
 
     // 3. Immediately launch ALL resident buckets (M=1, 2, 4, 8) without waiting for host!
@@ -6165,8 +6214,12 @@ void launch_dsv41_moe_forward_dev(
         return; // ZERO host sync!
     }
 
-    // 4. Sync tiny miss packet (already landed while GPU executed Shared + resident buckets!)
-    HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
+    // 4. Sync tiny miss packet (already landed via zero-copy mapped host write while GPU executed Shared + resident buckets!)
+    if (ws.moe_miss_mapped) {
+        HF_CUDA_CHECK(cudaEventSynchronize(ws.ev_resolve));
+    } else {
+        HF_CUDA_CHECK(cudaStreamSynchronize(ws.copy_stream));
+    }
     ws.stat_vram_hits     += ws.h_moe_miss->n_vram_hit;
     ws.stat_lru_hits      += ws.h_moe_miss->n_lru_hit;
     ws.stat_ghost_skipped += static_cast<uint64_t>(ws.h_moe_miss->ghost_skipped);
@@ -6230,14 +6283,16 @@ void launch_dsv41_moe_forward_dev(
             }
             static const bool cold_fused_swiglu = !(std::getenv("NEFON_DSV41_COLD_FUSED_SWIGLU") && std::getenv("NEFON_DSV41_COLD_FUSED_SWIGLU")[0] == '0');
             if (cold_fused_swiglu && mc <= 8 && (inter & 127) == 0 && (H & 127) == 0 &&
-                w1.bits == w3.bits && (b1 == 3 || b1 == 4 || b1 == 5 || b1 == 6)) {
+                w1.bits == w3.bits && (b1 == 25 || b1 == 3 || b1 == 4 || b1 == 5 || b1 == 6)) {
                 Exl3MultiProj6 mp{};
                 mp.count = 2;
                 mp.w[0] = &w1; mp.y_f32[0] = ws.moe_gate;
                 mp.w[1] = &w3; mp.y_f32[1] = ws.moe_up;
                 mp.fuse_silu_mul_out = ws.moe_inter_h;
                 mp.fuse_silu_clamp   = swiglu_limit;
+                mp.fuse_down_suh     = w2.suh;
                 launch_exl3_multi_linear_kbit(xm, ws.exl3_scratch, mp, mc, b1, stream);
+                launch_exl3_linear_prerotated(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
             } else {
                 Exl3GroupOp g13;
                 g13.count = 2; g13.K = H; g13.N = inter; g13.bits = b1;
@@ -6246,8 +6301,8 @@ void launch_dsv41_moe_forward_dev(
                 launch_exl3_group_linear(g13, ws.exl3_scratch, mc, stream);
                 k_dsv41_swiglu_clamp<<<static_cast<unsigned>((static_cast<size_t>(mc) * inter + 255) / 256), 256, 0, stream>>>(
                     ws.moe_gate, ws.moe_up, swiglu_limit, ws.moe_inter_h, static_cast<size_t>(mc) * inter);
+                launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
             }
-            launch_exl3_linear(ws.moe_inter_h, ws.exl3_scratch, w2, ws.moe_y_exp, nullptr, mc, stream);
             if (mc == 1) {
                 k_dsv41_scatter_weighted_add_m1<<<(H + 255) / 256, 256, 0, stream>>>(
                     ws.moe_y_exp, d_out_f32 + static_cast<size_t>(ws.h_moe_miss->miss_rows[off0]) * H,
