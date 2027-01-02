@@ -345,6 +345,30 @@ public:
             }
         }
 
+        // Lazy O(1) tail demotion: decay untouched stale LRU tails from classes 1..7
+        // down to their true decayed class so old prompts' experts don't stay frozen.
+        if (cfg_.crf_halflife > 0.0f) {
+            for (int c = 1; c < kMoeCacheClasses; ++c) {
+                for (int k = 0; k < 4; ++k) {
+                    if (lru_[c].empty()) break;
+                    const int tail = lru_[c].back();
+                    if (tail < 0 || !in_use_[tail]) break;
+                    const int l = owner_layer_[tail];
+                    const int e = owner_expert_[tail];
+                    if (l < 0 || e < 0) break;
+                    const size_t le = static_cast<size_t>(l) * cfg_.num_experts + e;
+                    const int dt = tick_ - last_step_[le];
+                    if (dt <= 0) break;
+                    const float eff_crf = crf_[le] * std::exp2(-static_cast<float>(dt) / cfg_.crf_halflife);
+                    const int eff_cls = moe_crf_to_class(eff_crf);
+                    if (eff_cls >= c) break;
+                    crf_[le] = eff_crf;
+                    last_step_[le] = tick_;
+                    rebucket_back(tail, eff_cls);
+                }
+            }
+        }
+
         ++tick_;
     }
 
@@ -471,6 +495,12 @@ private:
     void rebucket(int slot, int cls) {
         remove_from_lru(slot);
         lru_[cls].insert(lru_[cls].begin(), slot);  // MRU at front
+    }
+
+    // Move a decayed stale slot to the LRU end (back) of its demoted class.
+    void rebucket_back(int slot, int cls) {
+        remove_from_lru(slot);
+        lru_[cls].push_back(slot);
     }
 
     void remove_from_lru(int slot) {
@@ -679,7 +709,8 @@ public:
     void stream_prefill_layer(int layer_id,
                               const int32_t* h_unique_experts, int n_unique,
                               const PrefillWaveCallback& cb,
-                              cudaStream_t compute_stream);
+                              cudaStream_t compute_stream,
+                              const int32_t* pre_h_map = nullptr);
 
     // Accessors for downstream kernels & tests.
     const int32_t* d_map() const { return d_map_; }
@@ -730,6 +761,7 @@ private:
     int32_t* d_tick_      = nullptr;  // current step counter
     int32_t* d_borrow_begin_ = nullptr;
     int32_t* d_borrow_end_   = nullptr;
+    int32_t* d_free_count_   = nullptr;  // O(1) fast-path guard for free-slot scan
     // 8-class LRU as per-class doubly-linked lists over slots.
     int32_t* d_lru_next_  = nullptr;
     int32_t* d_lru_prev_  = nullptr;
@@ -775,6 +807,8 @@ private:
     cudaEvent_t  ev_gu_done_ = nullptr;
     cudaEvent_t  ev_down_done_ = nullptr;
     cudaEvent_t  ev_book_done_ = nullptr;
+    cudaEvent_t  ev_prefill_ready_[2] = {nullptr, nullptr};
+    cudaEvent_t  ev_prefill_done_[2]  = {nullptr, nullptr};
 };
 
 }  // namespace hf

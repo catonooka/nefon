@@ -532,6 +532,79 @@ void launch_ggml_shexp_down_gated_m1(
     const float* inter_f32, const float* d_shexp_logit,
     float* y_out_f32, int H, int FF, bool add_to_y, cudaStream_t stream);
 
+// ============================================================================
+// NemoChonk 2-Matrix ReluClamp(16)^2 MoE Kernels (up + down only, no gate)
+//   nemochonk_relu_clamp_sqr(z) = max(16.0f * tanhf(z * 0.0625f), 0.0f)^2
+// ============================================================================
+
+// M=1 MoE Up + ReluClamp(16)^2 across up to K_active experts:
+//   d_inter[e * FF + r] = nemochonk_relu_clamp_sqr(dot(up[e][r, :], d_x))
+// If d_num_active != nullptr, early-exits when e >= *d_num_active.
+void launch_ggml_moe_up_relu2_m1(
+    uint32_t up_type,
+    const void* const* d_up_ptrs,
+    const float* d_x,
+    float* d_inter,
+    int K_active, int FF, int D_in,
+    cudaStream_t stream,
+    const int32_t* d_num_active = nullptr);
+
+// M=1 MoE Down + Weighted Sum across up to K_active experts:
+//   d_out[d] = (accum_into_out ? d_out[d] : 0) + sum_{e=0}^{n_act-1} d_weights[e] * dot(down[e][d, :], d_inter[e, :])
+// If d_num_active != nullptr, uses n_act = *d_num_active (clamped to K_active).
+void launch_ggml_moe_down_weighted_m1(
+    uint32_t down_type,
+    const void* const* d_down_ptrs,
+    const float* d_inter,
+    const float* d_weights,
+    float* d_out,
+    int K_active, int D_out, int FF,
+    bool accum_into_out,
+    cudaStream_t stream,
+    const int32_t* d_num_active = nullptr);
+
+// Prefill M>1 path for a single 2-matrix ReluClamp(16)^2 expert on `num_toks` tokens:
+//   dequant up -> BF16 -> cuBLAS GEMM -> ReluClamp(16)^2 -> dequant down -> cuBLAS GEMM
+//   -> scatter-add weighted by d_tok_weights into d_out_all[d_tok_indices[i]].
+// (Uses direct-quant FP32 fast path when num_toks <= 8, matching launch_ggml_moe_expert_multi_m.)
+void launch_ggml_moe_expert_multi_m_relu2(
+    uint32_t up_type, const void* d_up,
+    uint32_t down_type, const void* d_down,
+    const float* d_x_all, float* d_out_all,
+    const int32_t* d_tok_indices, const float* d_tok_weights,
+    int num_toks, int D, int FF,
+    __nv_bfloat16* d_bf16_scratch, float* d_f32_scratch,
+    cublasHandle_t cublas, cudaStream_t stream);
+
+// Batched in-graph CSR dispatch for M=1..8 ReluClamp(16)^2 MoE (CUDA Graph capturable):
+// Reads each unique expert weight ONCE from VRAM across all tokens sharing that expert,
+// fuses ReluClamp(16)^2 in registers on Up, and saturates all SMs on Down via (row_tile, u).
+void launch_ggml_moe_up_relu2_dispatch(
+    uint32_t up_type,
+    const uint8_t* d_bank_up, size_t up_stride,
+    const int32_t* d_num_unique, const int32_t* d_slot_id,
+    const int32_t* d_row_off, const int32_t* d_row_cnt,
+    const int32_t* d_tok_row,
+    const float* d_x_all, float* d_inter_pairs,
+    int max_unique, int FF, int D_in, cudaStream_t stream);
+
+void launch_ggml_moe_down_weighted_dispatch(
+    uint32_t down_type,
+    const uint8_t* d_bank_down, size_t down_stride,
+    const int32_t* d_num_unique, const int32_t* d_slot_id,
+    const int32_t* d_row_off, const int32_t* d_row_cnt,
+    const int32_t* d_tok_row, const float* d_row_wt,
+    const float* d_inter_pairs, float* d_out_all,
+    int max_unique, int D_out, int FF, cudaStream_t stream);
+
+// Pre-quantize FP32 [M, K] into packed Q8Block32 (36 B / 32 elems, fits in M*K*2 bf16 scratch)
+// and run M=2..4 Q8_0 __dp4a GEMMs without re-quantizing shared inputs across Q/K/V/gate/a/b.
+void launch_ggml_quantize_q8_32(
+    const float* x_f32, void* x_q8_buf, int M, int K, cudaStream_t stream);
+void launch_ggml_q8_0_dp4a_prequant(
+    const void* W_dev, const void* x_q8_buf, float* y_f32,
+    int M, int N, int K, cudaStream_t stream);
+
 // Opt-in INT8 WMMA prefill kernels for KMAJ U16 format (fmt=0: Q4K_U16) with per-128 INT8 activations.
 bool launch_ggml_u16_linear_q8_prefill(
     int fmt, const void* W_dev,

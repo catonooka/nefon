@@ -18,6 +18,9 @@
 #include "qwen4exp_draft.hpp"
 #include "qwen4exp_engine.hpp"
 #include "qwen4exp_http_server.hpp"
+#include "nemochonk_chat.hpp"
+#include "nemochonk_engine.hpp"
+#include "nemochonk_http_server.hpp"
 #include "muse_glimmer_chat.hpp"
 #include "muse_glimmer_dflash2.cuh"
 #include "muse_glimmer_engine.hpp"
@@ -44,6 +47,7 @@ static std::atomic<OpenAiHttpServer*> g_server{nullptr};
 static std::atomic<inkling2::Inkling2HttpServer*> g_inkling2_server{nullptr};
 static std::atomic<qwen4exp::Qwen4ExpHttpServer*> g_qwen4exp_server{nullptr};
 static std::atomic<muse_glimmer::MuseGlimmerHttpServer*> g_muse_glimmer_server{nullptr};
+static std::atomic<NemoChonkHttpServer*> g_nemochonk_server{nullptr};
 #if defined(NEFON_HAS_DSV41)
 static std::atomic<dsv41::Dsv41HttpServer*> g_dsv41_server{nullptr};
 #endif
@@ -77,6 +81,7 @@ struct SignalWatcher {
                     if (auto* s = g_inkling2_server.load(std::memory_order_acquire)) s->stop();
                     if (auto* s = g_qwen4exp_server.load(std::memory_order_acquire)) s->stop();
                     if (auto* s = g_muse_glimmer_server.load(std::memory_order_acquire)) s->stop();
+                    if (auto* s = g_nemochonk_server.load(std::memory_order_acquire)) s->stop();
 #if defined(NEFON_HAS_DSV41)
                     if (auto* s = g_dsv41_server.load(std::memory_order_acquire)) s->stop();
 #endif
@@ -330,6 +335,132 @@ int main(int argc, char** argv) {
                 env_kv && (std::string(env_kv) == "fixed-frame" || std::string(env_kv) == "fixed_frame")) {
                 setenv("NEFON_KV_CACHE", "int8", 1);
             }
+        }
+        if (arch == ModelArch::NemoChonk) {
+            NemoChonkEngine::Options nopt;
+            nopt.model_path = opt.model_dir;
+            nopt.device_id = opt.ecfg.device_id;
+            if (opt.scfg.max_context_override > 0) {
+                nopt.max_seq_len = opt.scfg.max_context_override;
+            }
+            if (opt.prefill_chunk > 0) {
+                nopt.prefill_batch = std::min(opt.prefill_chunk, 8192);
+            }
+            nopt.moe_cache_fit = opt.ecfg.moe_cache_fit;
+            nopt.moe_cache_mib = opt.ecfg.moe_cache_mib;
+            nopt.moe_fill_ctas = opt.ecfg.moe_fill_ctas;
+            nopt.moe_cache_psr = opt.ecfg.moe_cache_psr;
+            nopt.moe_cache_psr_tau = opt.ecfg.moe_cache_psr_tau;
+            nopt.moe_cache_psr_protect = opt.ecfg.moe_cache_psr_protect;
+            nopt.moe_tail_skip = opt.moe_tail_skip;
+            if (!opt.ecfg.kv_cache_mode.empty()) {
+                nopt.kv_cache_mode = opt.ecfg.kv_cache_mode;
+            }
+            if (opt.ecfg.max_batch_slots > 0) {
+                nopt.max_batch_slots = std::clamp(opt.ecfg.max_batch_slots, 1, 4);
+            }
+            nopt.draft_model_path = opt.draft_model_path;
+            nopt.draft_k = opt.ecfg.dfly2_draft_k_explicit ? std::clamp(opt.ecfg.dfly2_draft_k, 1, 7) : 2;
+            nopt.ngram_draft = opt.scfg.ngram_draft;
+            if (opt.prefix_cache_slots > 0) {
+                nopt.prefix_cache_slots = opt.prefix_cache_slots;
+            } else if (opt.ecfg.alloc_prefix_ring) {
+                nopt.prefix_cache_slots = 8;
+            }
+            if (opt.ecfg.alloc_prefix_ring && opt.ecfg.prefix_ring_gib > 0) {
+                nopt.prefix_cache_mib = opt.ecfg.prefix_ring_gib * 1024ULL;
+            }
+            if (!opt.ecfg.prefix_spill_dir.empty()) {
+                nopt.prefix_spill_dir = opt.ecfg.prefix_spill_dir;
+                nopt.prefix_spill_gb = opt.ecfg.prefix_spill_gib;
+            }
+            if (opt.ecfg.session_resume) {
+                if (!opt.ecfg.prefix_ring_file.empty()) {
+                    nopt.session_resume_dir = opt.ecfg.prefix_ring_file;
+                } else {
+                    const char* xdg = std::getenv("XDG_CACHE_HOME");
+                    const char* home = std::getenv("HOME");
+                    if (xdg && xdg[0] != '\0') {
+                        nopt.session_resume_dir = std::string(xdg) + "/nefon/nemochonk_session";
+                    } else if (home && home[0] != '\0') {
+                        nopt.session_resume_dir = std::string(home) + "/.cache/nefon/nemochonk_session";
+                    } else {
+                        nopt.session_resume_dir = "/tmp/nefon_nemochonk_session";
+                    }
+                }
+            }
+            const bool want_photon = (opt.prefill_profile == "photon" ||
+                                      opt.prefill_profile == "photon-dsa" ||
+                                      opt.prefill_profile == "photon-dsa-fast" ||
+                                      opt.ecfg.load_photon ||
+                                      opt.photon_compress > 0);
+            if (want_photon) {
+                nopt.photon_c = opt.photon_compress > 0 ? opt.photon_compress : 4;
+                nopt.photon_threshold = opt.photon_threshold_explicit ? opt.ecfg.photon_threshold : 8192;
+                if (opt.ecfg.photon_front_exact > 0) {
+                    nopt.photon_front_exact = opt.ecfg.photon_front_exact;
+                }
+            }
+
+            NemoChonkEngine engine(nopt);
+            Qwen4Tokenizer tok;
+            tok.load_from_gguf(engine.gguf());
+
+            if (!opt.cli_prompt.empty()) {
+                hf::nemochonk::NemoChonkChatEncoder chat(tok);
+                nlohmann::json messages = nlohmann::json::array({
+                    nlohmann::json{{"role", "user"}, {"content", opt.cli_prompt}}
+                });
+                ChatEncodeOptions copts;
+                auto [effort, think_enabled] = hf::nemochonk::NemoChonkChatEncoder::normalize_thinking_controls(
+                    std::nullopt, opt.scfg.default_reasoning_effort);
+                copts.add_generation_prompt = true;
+                copts.enable_thinking = think_enabled;
+                copts.reasoning_effort = effort;
+                copts.preserve_thinking = opt.scfg.preserve_thinking;
+                auto prompt_ids = chat.render_tokens(messages, nlohmann::json::array(), copts);
+
+                std::atomic_bool cancel{false};
+                if (engine.prefill(prompt_ids, cancel) != 0) {
+                    std::fprintf(stderr, "[FATAL] NemoChonk --prompt prefill failed\n");
+                    return 1;
+                }
+                const int max_out = opt.cli_max_tokens > 0 ? opt.cli_max_tokens : opt.scfg.default_max_tokens;
+                std::string raw;
+                for (int step = 0; step < max_out; ++step) {
+                    const auto& logits = engine.logits_cpu();
+                    if (logits.empty()) break;
+                    const int64_t next_id = static_cast<int64_t>(
+                        std::max_element(logits.begin(), logits.end()) - logits.begin());
+                    if (tok.is_stop_token(next_id)) break;
+                    raw += tok.decode_one(next_id, /*skip_special_tokens=*/false);
+                    if (step + 1 < max_out && engine.decode_step(next_id, cancel) != 0) break;
+                }
+                const auto parsed = hf::nemochonk::parse_nemochonk_response(raw, think_enabled);
+                if (!parsed.content.empty()) {
+                    std::fwrite(parsed.content.data(), 1, parsed.content.size(), stdout);
+                } else if (!parsed.reasoning_content.empty()) {
+                    std::fwrite(parsed.reasoning_content.data(), 1, parsed.reasoning_content.size(), stdout);
+                }
+                std::fputc('\n', stdout);
+                std::fflush(stdout);
+                return 0;
+            }
+
+            if (opt.scfg.model_id == "qwen4-35b-a3b-heretic-exl3-4bpw") {
+                opt.scfg.model_id = "nemochonk-nano-95b-a7b";
+            }
+            if (opt.scfg.model_dir.empty()) opt.scfg.model_dir = opt.model_dir;
+            NemoChonkHttpServer server(engine, tok, opt.scfg);
+            g_nemochonk_server.store(&server, std::memory_order_release);
+#if !defined(_WIN32)
+            std::signal(SIGPIPE, SIG_IGN);
+#endif
+            std::signal(SIGINT, on_signal);
+            std::signal(SIGTERM, on_signal);
+            server.run();
+            g_nemochonk_server.store(nullptr, std::memory_order_release);
+            return 0;
         }
         if (arch == ModelArch::DeepSeekV41) {
 #if defined(NEFON_HAS_DSV41)

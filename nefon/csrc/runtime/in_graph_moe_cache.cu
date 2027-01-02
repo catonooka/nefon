@@ -166,6 +166,12 @@ void launch_moe_cache_fill_tensor(
         const MoeCacheFill* d_fills, const int32_t* d_n_fills,
         size_t host_stride, size_t bank_stride, size_t copy_bytes,
         int fill_ctas, cudaStream_t stream) {
+    // Zero-sized tensors have no source or destination allocation. Do not turn
+    // their null pointers into kernel arguments (or alias another tensor's bank).
+    if (copy_bytes == 0 || d_host_layer_bases == nullptr || d_bank == nullptr ||
+        d_fills == nullptr || d_n_fills == nullptr) {
+        return;
+    }
     if (fill_ctas <= 0) fill_ctas = 4;  // empirical PCIe Gen4 sweet spot (plan: 4 CTAs)
     const int threads = 256;
     moe_cache_fill_ldcs_kernel<<<fill_ctas, threads, 0, stream>>>(
@@ -198,11 +204,14 @@ void launch_moe_cache_fill_split_join(
     const size_t copy_u_bytes  = (layer_id >= 0) ? L.layer_bytes(layer_id, MoeTensorKind::Up)    : L.bytes(MoeTensorKind::Up);
     const size_t copy_d_bytes  = (layer_id >= 0) ? L.layer_bytes(layer_id, MoeTensorKind::Down)  : L.bytes(MoeTensorKind::Down);
 
-    // 1. fill(Gate) + fill(Up) -> record ev_gu_done.
-    launch_moe_cache_fill_tensor(d_gate_bases, d_bank_gate, d_fills, d_n_fills,
-                                 host_g_stride,
-                                 L.stride(MoeTensorKind::Gate),
-                                 copy_g_bytes, fill_ctas, stream_fill);
+    // 1. fill(Gate) + fill(Up) -> record ev_gu_done. An absent gate is a
+    // completed no-op, not a zero-byte copy through an aliased non-null base.
+    if (copy_g_bytes > 0) {
+        launch_moe_cache_fill_tensor(d_gate_bases, d_bank_gate, d_fills, d_n_fills,
+                                     host_g_stride,
+                                     L.stride(MoeTensorKind::Gate),
+                                     copy_g_bytes, fill_ctas, stream_fill);
+    }
     launch_moe_cache_fill_tensor(d_up_bases, d_bank_up, d_fills, d_n_fills,
                                  host_u_stride,
                                  L.stride(MoeTensorKind::Up),
@@ -370,6 +379,19 @@ __device__ __forceinline__ void gpu_lru_push_front(
     d_slot_class[slot] = cls;
 }
 
+// Insert `slot` at the LRU (back) of class `cls`'s LRU (for demoted stale slots).
+__device__ __forceinline__ void gpu_lru_push_back(
+        int32_t* d_lru_next, int32_t* d_lru_prev,
+        int32_t* d_class_head, int32_t* d_class_tail,
+        int32_t* d_slot_class, int slot, int cls) {
+    const int32_t tail = d_class_tail[cls];
+    d_lru_prev[slot] = tail;
+    d_lru_next[slot] = -1;
+    if (tail >= 0) d_lru_next[tail] = slot; else d_class_head[cls] = slot;
+    d_class_tail[cls]  = slot;
+    d_slot_class[slot] = cls;
+}
+
 // Re-bucket: remove from old class (if any), insert at MRU of new class.
 __device__ __forceinline__ void gpu_rebucket(
         int32_t* d_lru_next, int32_t* d_lru_prev,
@@ -389,14 +411,20 @@ __device__ __forceinline__ int gpu_allocate_slot(
         const int32_t* d_pinned,
         int32_t* d_owner_layer, int32_t* d_owner_expert, int32_t* d_in_use,
         int32_t* d_map, int num_experts, int num_slots,
-        int32_t borrow_begin, int32_t borrow_end,
+        int32_t borrow_begin, int32_t borrow_end, int32_t* d_free_count,
         int32_t* d_lru_next, int32_t* d_lru_prev,
         int32_t* d_class_head, int32_t* d_class_tail, int32_t* d_slot_class,
         uint64_t* total_evictions) {
-    // 1. Prefer a free slot outside the borrowed range.
-    for (int s = 0; s < num_slots; ++s) {
-        if (borrow_begin >= 0 && s >= borrow_begin && s < borrow_end) continue;
-        if (!d_in_use[s]) return s;
+    // 1. Prefer a free slot outside the borrowed range (O(1) skip when full!).
+    if (*d_free_count > 0) {
+        for (int s = 0; s < num_slots; ++s) {
+            if (borrow_begin >= 0 && s >= borrow_begin && s < borrow_end) continue;
+            if (!d_in_use[s]) {
+                --(*d_free_count);
+                return s;
+            }
+        }
+        *d_free_count = 0;
     }
     // 2. No free slot: evict the coldest non-pinned slot outside the borrowed range.
     ++(*total_evictions);
@@ -448,7 +476,7 @@ __global__ void moe_cache_assign_kernel(
         int32_t* d_map,
         int32_t* d_owner_layer, int32_t* d_owner_expert,
         int32_t* d_in_use, int32_t* d_pinned, int32_t* d_tick,
-        int32_t* d_borrow_begin, int32_t* d_borrow_end,
+        int32_t* d_borrow_begin, int32_t* d_borrow_end, int32_t* d_free_count,
         int32_t* d_lru_next, int32_t* d_lru_prev,
         int32_t* d_class_head, int32_t* d_class_tail, int32_t* d_slot_class,
         int32_t* d_row_idx, int32_t* d_uniq_exp, int32_t* d_uniq_cnt,
@@ -468,7 +496,7 @@ __global__ void moe_cache_assign_kernel(
 
     // 2-pass CSR dedup across M * K pairs, preserving first-seen order.
     // Pass A: identify unique experts (<= kMoeCacheMaxUnique) and count rows per expert.
-    for (int e = 0; e < num_experts; ++e) d_row_idx[e] = -1;
+    // (d_row_idx is initialized to -1 in reset() and restored in O(U) at exit.)
     int32_t uniq = 0;
     for (int t = 0; t < M; ++t) {
         for (int k = 0; k < K; ++k) {
@@ -538,7 +566,7 @@ __global__ void moe_cache_assign_kernel(
         if (!hit) {
             dst = gpu_allocate_slot(d_pinned, d_owner_layer, d_owner_expert,
                                     d_in_use, d_map, num_experts, num_slots,
-                                    borrow_begin, borrow_end,
+                                    borrow_begin, borrow_end, d_free_count,
                                     d_lru_next, d_lru_prev, d_class_head, d_class_tail,
                                     d_slot_class, &d_stats->total_evictions);
             d_owner_layer[dst]  = layer_id;
@@ -591,10 +619,12 @@ __global__ void moe_cache_assign_kernel(
         else ++d_stats->total_misses;
     }
 
-    // Release per-step pin flags in O(U) so the next step enters with all d_pinned == 0.
+    // Release per-step pin flags and CSR dedup map in O(U).
     for (int32_t u = 0; u < uniq; ++u) {
         const int32_t s = d_touch_slot[u];
         if (s >= 0 && s < num_slots) d_pinned[s] = 0;
+        const int32_t e = d_uniq_exp[u];
+        if (e >= 0 && e < num_experts) d_row_idx[e] = -1;
     }
 
     d_n_fills[0]             = n_fills;
@@ -636,6 +666,32 @@ __global__ void moe_cache_book_kernel(
                          d_slot_class, s, moe_crf_to_class(new_crf));
         }
     }
+
+    // Lazy O(1) tail demotion: decay untouched stale LRU tails from classes 1..7
+    // down to their true decayed class so old prompts' experts don't stay frozen.
+    if (crf_halflife > 0.0f) {
+        for (int c = 1; c < kMoeCacheClasses; ++c) {
+            for (int k = 0; k < 4; ++k) {
+                const int32_t tail = d_class_tail[c];
+                if (tail < 0 || !d_in_use[tail]) break;
+                const int32_t l = d_owner_layer[tail];
+                const int32_t e = d_owner_expert[tail];
+                if (l < 0 || e < 0) break;
+                const int32_t le = l * num_experts + e;
+                const int32_t dt = tick - d_last_step[le];
+                if (dt <= 0) break;
+                const float eff_crf = d_crf[le] * exp2f(-static_cast<float>(dt) / crf_halflife);
+                const int eff_cls = moe_crf_to_class(eff_crf);
+                if (eff_cls >= c) break;
+                d_crf[le]       = eff_crf;
+                d_last_step[le] = tick;
+                gpu_remove_from_lru(d_lru_next, d_lru_prev, d_class_head, d_class_tail,
+                                    d_slot_class, tail);
+                gpu_lru_push_back(d_lru_next, d_lru_prev, d_class_head, d_class_tail,
+                                  d_slot_class, tail, eff_cls);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -650,8 +706,8 @@ __global__ void moe_cache_invalidate_range_kernel(
         int32_t* d_in_use, int32_t* d_pinned,
         int32_t* d_lru_next, int32_t* d_lru_prev,
         int32_t* d_class_head, int32_t* d_class_tail, int32_t* d_slot_class,
-        int32_t* d_borrow_begin, int32_t* d_borrow_end,
-        int begin, int end, int num_experts) {
+        int32_t* d_borrow_begin, int32_t* d_borrow_end, int32_t* d_free_count,
+        int begin, int end, int num_experts, int num_slots) {
     for (int s = begin; s < end; ++s) {
         if (d_in_use[s]) {
             const int l = d_owner_layer[s];
@@ -667,6 +723,12 @@ __global__ void moe_cache_invalidate_range_kernel(
     }
     d_borrow_begin[0] = begin;
     d_borrow_end[0]   = end;
+    int32_t free_cnt = 0;
+    for (int s = 0; s < num_slots; ++s) {
+        if (s >= begin && s < end) continue;
+        if (!d_in_use[s]) ++free_cnt;
+    }
+    d_free_count[0] = free_cnt;
 }
 
 // end_prefill_borrow returns the tail [N-borrow, N) to the free/class-0 LRU and
@@ -676,8 +738,8 @@ __global__ void moe_cache_restore_range_kernel(
         int32_t* d_pinned,
         int32_t* d_lru_next, int32_t* d_lru_prev,
         int32_t* d_class_head, int32_t* d_class_tail, int32_t* d_slot_class,
-        int32_t* d_borrow_begin, int32_t* d_borrow_end,
-        int begin, int end, int free_class) {
+        int32_t* d_borrow_begin, int32_t* d_borrow_end, int32_t* d_free_count,
+        int begin, int end, int num_slots, int free_class) {
     for (int s = begin; s < end; ++s) {
         d_in_use[s]       = 0;
         d_owner_layer[s]  = -1;
@@ -688,6 +750,11 @@ __global__ void moe_cache_restore_range_kernel(
     }
     d_borrow_begin[0] = -1;
     d_borrow_end[0]   = -1;
+    int32_t free_cnt = 0;
+    for (int s = 0; s < num_slots; ++s) {
+        if (!d_in_use[s]) ++free_cnt;
+    }
+    d_free_count[0] = free_cnt;
 }
 
 // Reset kernel — cold cache: clear map/crf/last_step/owner/in_use/pinned/LRU/stats.
@@ -695,10 +762,10 @@ __global__ void moe_cache_reset_kernel(
         int32_t* d_map, float* d_crf, int32_t* d_last_step,
         int32_t* d_owner_layer, int32_t* d_owner_expert,
         int32_t* d_in_use, int32_t* d_pinned, int32_t* d_tick,
-        int32_t* d_borrow_begin, int32_t* d_borrow_end,
+        int32_t* d_borrow_begin, int32_t* d_borrow_end, int32_t* d_free_count,
         int32_t* d_lru_next, int32_t* d_lru_prev,
         int32_t* d_class_head, int32_t* d_class_tail, int32_t* d_slot_class,
-        int32_t* d_num_touched, int32_t* d_touch_tick,
+        int32_t* d_row_idx, int32_t* d_num_touched, int32_t* d_touch_tick,
         MoeCacheDispatchList* d_hit_list, MoeCacheDispatchList* d_miss_list,
         int32_t* d_n_fills, MoeCacheStats* d_stats,
         int num_layers, int num_experts, int num_slots) {
@@ -708,6 +775,7 @@ __global__ void moe_cache_reset_kernel(
         d_crf[le]       = 0.0f;
         d_last_step[le] = 0;
     }
+    for (int e = 0; e < num_experts; ++e) d_row_idx[e] = -1;
     for (int s = 0; s < num_slots; ++s) {
         d_owner_layer[s]  = -1;
         d_owner_expert[s] = -1;
@@ -723,6 +791,7 @@ __global__ void moe_cache_reset_kernel(
     }
     d_borrow_begin[0]        = -1;
     d_borrow_end[0]          = -1;
+    d_free_count[0]          = num_slots;
     *d_tick                  = 0;
     d_num_touched[0]         = 0;
     d_touch_tick[0]          = 0;
@@ -775,9 +844,11 @@ void InGraphMoeCache::init(const MoeCacheConfig& cfg,
                 ") < required (" + std::to_string(need) + ")");
         }
         uint8_t* base = static_cast<uint8_t*>(vram_bank_base);
-        d_bank_gate_  = base;
-        d_bank_up_    = base + g_sz;
-        d_bank_down_  = base + g_sz + u_sz;
+        // g_sz == 0 means the tensor kind is absent. Keep its bank as null rather
+        // than exposing base, which would alias the first Up slot.
+        d_bank_gate_  = (g_sz > 0) ? base : nullptr;
+        d_bank_up_    = (u_sz > 0) ? base + g_sz : nullptr;
+        d_bank_down_  = (d_sz > 0) ? base + g_sz + u_sz : nullptr;
     }
 
     // Policy state (zero runtime cudaMalloc after init()).
@@ -791,6 +862,7 @@ void InGraphMoeCache::init(const MoeCacheConfig& cfg,
     HF_CUDA_CHECK(cudaMalloc(&d_tick_, sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_borrow_begin_, sizeof(int32_t)));
     HF_CUDA_CHECK(cudaMalloc(&d_borrow_end_, sizeof(int32_t)));
+    HF_CUDA_CHECK(cudaMalloc(&d_free_count_, sizeof(int32_t)));
     // 8-class LRU.
     HF_CUDA_CHECK(cudaMalloc(&d_lru_next_, sizeof(int32_t) * S));
     HF_CUDA_CHECK(cudaMalloc(&d_lru_prev_, sizeof(int32_t) * S));
@@ -824,6 +896,10 @@ void InGraphMoeCache::init(const MoeCacheConfig& cfg,
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_gu_done_, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_down_done_, cudaEventDisableTiming));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_book_done_, cudaEventDisableTiming));
+    for (int b = 0; b < 2; ++b) {
+        HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_prefill_ready_[b], cudaEventDisableTiming));
+        HF_CUDA_CHECK(cudaEventCreateWithFlags(&ev_prefill_done_[b], cudaEventDisableTiming));
+    }
 
     // Cold-cache reset on the fill stream, then sync so init returns a ready cache.
     reset(stream_fill_);
@@ -841,6 +917,7 @@ void InGraphMoeCache::release() {
     if (d_tick_) cudaFree(d_tick_);
     if (d_borrow_begin_) cudaFree(d_borrow_begin_);
     if (d_borrow_end_) cudaFree(d_borrow_end_);
+    if (d_free_count_) cudaFree(d_free_count_);
     if (d_lru_next_) cudaFree(d_lru_next_);
     if (d_lru_prev_) cudaFree(d_lru_prev_);
     if (d_class_head_) cudaFree(d_class_head_);
@@ -868,11 +945,15 @@ void InGraphMoeCache::release() {
     if (ev_gu_done_) cudaEventDestroy(ev_gu_done_);
     if (ev_down_done_) cudaEventDestroy(ev_down_done_);
     if (ev_book_done_) cudaEventDestroy(ev_book_done_);
+    for (int b = 0; b < 2; ++b) {
+        if (ev_prefill_ready_[b]) { cudaEventDestroy(ev_prefill_ready_[b]); ev_prefill_ready_[b] = nullptr; }
+        if (ev_prefill_done_[b])  { cudaEventDestroy(ev_prefill_done_[b]);  ev_prefill_done_[b]  = nullptr; }
+    }
 
     d_map_ = nullptr; d_crf_ = nullptr; d_last_step_ = nullptr;
     d_owner_layer_ = nullptr; d_owner_expert_ = nullptr;
     d_in_use_ = nullptr; d_pinned_ = nullptr; d_tick_ = nullptr;
-    d_borrow_begin_ = nullptr; d_borrow_end_ = nullptr;
+    d_borrow_begin_ = nullptr; d_borrow_end_ = nullptr; d_free_count_ = nullptr;
     d_lru_next_ = nullptr; d_lru_prev_ = nullptr;
     d_class_head_ = nullptr; d_class_tail_ = nullptr; d_slot_class_ = nullptr;
     d_row_idx_ = nullptr; d_uniq_exp_ = nullptr; d_uniq_cnt_ = nullptr;
@@ -893,9 +974,9 @@ void InGraphMoeCache::release() {
 void InGraphMoeCache::reset(cudaStream_t stream) {
     moe_cache_reset_kernel<<<1, 1, 0, stream>>>(
         d_map_, d_crf_, d_last_step_, d_owner_layer_, d_owner_expert_,
-        d_in_use_, d_pinned_, d_tick_, d_borrow_begin_, d_borrow_end_,
+        d_in_use_, d_pinned_, d_tick_, d_borrow_begin_, d_borrow_end_, d_free_count_,
         d_lru_next_, d_lru_prev_, d_class_head_, d_class_tail_, d_slot_class_,
-        d_num_touched_, d_touch_tick_,
+        d_row_idx_, d_num_touched_, d_touch_tick_,
         d_hit_list_, d_miss_list_, d_n_fills_, d_stats_,
         cfg_.num_layers, cfg_.num_experts, cfg_.num_slots);
     HF_CUDA_CHECK(cudaGetLastError());
@@ -910,7 +991,7 @@ void InGraphMoeCache::launch_assign(int layer_id, const int32_t* d_topk_ids,
     moe_cache_assign_kernel<<<1, 1, 0, compute_stream>>>(
         layer_id, d_topk_ids, d_topk_w, M, K,
         d_map_, d_owner_layer_, d_owner_expert_,
-        d_in_use_, d_pinned_, d_tick_, d_borrow_begin_, d_borrow_end_,
+        d_in_use_, d_pinned_, d_tick_, d_borrow_begin_, d_borrow_end_, d_free_count_,
         d_lru_next_, d_lru_prev_, d_class_head_, d_class_tail_, d_slot_class_,
         d_row_idx_, d_uniq_exp_, d_uniq_cnt_,
         d_pair_tok_, d_pair_wt_, d_pair_off_, d_pair_cnt_,
@@ -923,7 +1004,8 @@ void InGraphMoeCache::launch_assign(int layer_id, const int32_t* d_topk_ids,
 
 void InGraphMoeCache::launch_fill_async(cudaStream_t compute_stream, int layer_id) {
     (void)compute_stream;
-    if (!store_ || !d_bank_gate_) return;
+    // Gate is optional for NemoChonk; Up/Down are the required MoE payload banks.
+    if (!store_ || !d_bank_up_ || !d_bank_down_) return;
     HF_CUDA_CHECK(cudaStreamWaitEvent(stream_fill_, ev_assign_done_, 0));
     launch_moe_cache_fill_split_join(
         *store_,
@@ -992,8 +1074,8 @@ void InGraphMoeCache::begin_prefill_borrow(int borrow_slots, cudaStream_t stream
     moe_cache_invalidate_range_kernel<<<1, 1, 0, stream>>>(
         d_map_, d_owner_layer_, d_owner_expert_, d_in_use_, d_pinned_,
         d_lru_next_, d_lru_prev_, d_class_head_, d_class_tail_, d_slot_class_,
-        d_borrow_begin_, d_borrow_end_,
-        begin, N, cfg_.num_experts);
+        d_borrow_begin_, d_borrow_end_, d_free_count_,
+        begin, N, cfg_.num_experts, N);
     HF_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1005,16 +1087,17 @@ void InGraphMoeCache::end_prefill_borrow(cudaStream_t stream) {
     moe_cache_restore_range_kernel<<<1, 1, 0, stream>>>(
         d_in_use_, d_owner_layer_, d_owner_expert_, d_pinned_,
         d_lru_next_, d_lru_prev_, d_class_head_, d_class_tail_, d_slot_class_,
-        d_borrow_begin_, d_borrow_end_,
-        begin, N, /*free_class=*/0);
+        d_borrow_begin_, d_borrow_end_, d_free_count_,
+        begin, N, N, /*free_class=*/0);
     HF_CUDA_CHECK(cudaGetLastError());
     borrow_slots_ = 0;
 }
 
 void InGraphMoeCache::stream_prefill_layer(int layer_id,
         const int32_t* h_unique_experts, int n_unique,
-        const PrefillWaveCallback& cb, cudaStream_t compute_stream) {
-    if (!store_ || !d_bank_gate_ || n_unique <= 0 || !cb.run_wave) return;
+        const PrefillWaveCallback& cb, cudaStream_t compute_stream,
+        const int32_t* pre_h_map) {
+    if (!store_ || !d_bank_up_ || !d_bank_down_ || n_unique <= 0 || !cb.run_wave) return;
     const int N = cfg_.num_slots;
     const int E = cfg_.num_experts;
     const int borrow = (borrow_slots_ > 0) ? borrow_slots_ : std::min(N, std::max(1, N / 3));
@@ -1027,13 +1110,17 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
     const hf::MappedExpertLayout& lay = store_->layout();
     const size_t gs = lay.gate_stride, us = lay.up_stride, ds = lay.down_stride;
 
-    // Read this layer's d_map slice so in-place (hit) pointers can reference the
-    // expert's currently-resident slot when one exists.
-    std::vector<int32_t> h_map(E);
-    HF_CUDA_CHECK(cudaMemcpyAsync(h_map.data(),
-        d_map_ + static_cast<size_t>(layer_id) * E,
-        sizeof(int32_t) * E, cudaMemcpyDeviceToHost, compute_stream));
-    HF_CUDA_CHECK(cudaStreamSynchronize(compute_stream));
+    // Read this layer's d_map slice (unless caller already read it on compute_stream).
+    std::vector<int32_t> local_map;
+    const int32_t* h_map = pre_h_map;
+    if (!h_map) {
+        local_map.resize(E);
+        HF_CUDA_CHECK(cudaMemcpyAsync(local_map.data(),
+            d_map_ + static_cast<size_t>(layer_id) * E,
+            sizeof(int32_t) * E, cudaMemcpyDeviceToHost, compute_stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(compute_stream));
+        h_map = local_map.data();
+    }
 
     uint8_t* d_gate = d_bank_gate_;
     uint8_t* d_up   = d_bank_up_;
@@ -1055,7 +1142,64 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
         }
     }
 
-    // 2. Dispatch resident head hits in-place (0 H2D copies).
+    const size_t gb = lay.layer_bytes(layer_id, hf::MoeTensorKind::Gate);
+    const size_t ub = lay.layer_bytes(layer_id, hf::MoeTensorKind::Up);
+    const size_t db = lay.layer_bytes(layer_id, hf::MoeTensorKind::Down);
+
+    // Helper: enqueue one cold-miss wave's H2D copies into bank `bank_idx` on stream_fill_.
+    auto enqueue_wave_h2d = [&](size_t start_idx, int bank_idx, int wave_idx,
+                                int32_t exp_ids[kMoeCacheMaxUnique],
+                                const uint8_t* g_ptrs[kMoeCacheMaxUnique],
+                                const uint8_t* u_ptrs[kMoeCacheMaxUnique],
+                                const uint8_t* d_ptrs[kMoeCacheMaxUnique]) -> int {
+        const int bank_slot_base = head_slots + bank_idx * ping_pong_bank_size;
+        const int wave_count = static_cast<int>(std::min<size_t>(
+            std::min<size_t>(cold_misses.size() - start_idx, static_cast<size_t>(ping_pong_bank_size)),
+            static_cast<size_t>(kMoeCacheMaxUnique)));
+        if (wave_idx >= num_banks) {
+            HF_CUDA_CHECK(cudaStreamWaitEvent(stream_fill_, ev_prefill_done_[bank_idx], 0));
+        }
+        for (int w = 0; w < wave_count; ++w) {
+            const int e = cold_misses[start_idx + w];
+            const int slot = bank_slot_base + w;
+            exp_ids[w] = e;
+            const uint8_t* hg = store_->host_expert_ptr(layer_id, e, hf::MoeTensorKind::Gate);
+            const uint8_t* hu = store_->host_expert_ptr(layer_id, e, hf::MoeTensorKind::Up);
+            const uint8_t* hd = store_->host_expert_ptr(layer_id, e, hf::MoeTensorKind::Down);
+            if (gb > 0 && hg && d_gate) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_gate + static_cast<size_t>(slot) * gs,
+                                              hg, gb, cudaMemcpyHostToDevice, stream_fill_));
+            }
+            if (ub > 0 && hu && d_up) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_up + static_cast<size_t>(slot) * us,
+                                              hu, ub, cudaMemcpyHostToDevice, stream_fill_));
+            }
+            if (db > 0 && hd && d_down) {
+                HF_CUDA_CHECK(cudaMemcpyAsync(d_down + static_cast<size_t>(slot) * ds,
+                                              hd, db, cudaMemcpyHostToDevice, stream_fill_));
+            }
+            g_ptrs[w] = (gb > 0 && d_gate) ? d_gate + static_cast<size_t>(slot) * gs : nullptr;
+            u_ptrs[w] = (ub > 0 && d_up) ? d_up + static_cast<size_t>(slot) * us : nullptr;
+            d_ptrs[w] = (db > 0 && d_down) ? d_down + static_cast<size_t>(slot) * ds : nullptr;
+        }
+        HF_CUDA_CHECK(cudaEventRecord(ev_prefill_ready_[bank_idx], stream_fill_));
+        return wave_count;
+    };
+
+    // 2. Kick off wave 0 H2D on stream_fill_ FIRST so it overlaps head_hits compute!
+    int32_t w0_ids[kMoeCacheMaxUnique];
+    const uint8_t* w0_g[kMoeCacheMaxUnique];
+    const uint8_t* w0_u[kMoeCacheMaxUnique];
+    const uint8_t* w0_d[kMoeCacheMaxUnique];
+    int w0_count = 0;
+    if (!cold_misses.empty()) {
+        HF_CUDA_CHECK(cudaEventRecord(ev_assign_done_, compute_stream));
+        HF_CUDA_CHECK(cudaStreamWaitEvent(stream_fill_, ev_assign_done_, 0));
+        w0_count = enqueue_wave_h2d(0, 0, 0, w0_ids, w0_g, w0_u, w0_d);
+    }
+
+    // 3. Dispatch resident head hits in-place on compute_stream (0 H2D copies,
+    //    running concurrently with wave 0 H2D on stream_fill_).
     for (size_t i = 0; i < head_hits.size(); i += kMoeCacheMaxUnique) {
         const int count = static_cast<int>(std::min<size_t>(head_hits.size() - i, kMoeCacheMaxUnique));
         int32_t  exp_ids[kMoeCacheMaxUnique];
@@ -1066,52 +1210,30 @@ void InGraphMoeCache::stream_prefill_layer(int layer_id,
             const int e = head_hits[i + w];
             exp_ids[w] = e;
             const int slot = h_map[e];
-            g_ptrs[w] = d_gate + static_cast<size_t>(slot) * gs;
-            u_ptrs[w] = d_up   + static_cast<size_t>(slot) * us;
-            d_ptrs[w] = d_down + static_cast<size_t>(slot) * ds;
+            g_ptrs[w] = (gb > 0 && d_gate) ? d_gate + static_cast<size_t>(slot) * gs : nullptr;
+            u_ptrs[w] = (ub > 0 && d_up) ? d_up + static_cast<size_t>(slot) * us : nullptr;
+            d_ptrs[w] = (db > 0 && d_down) ? d_down + static_cast<size_t>(slot) * ds : nullptr;
         }
         cb.run_wave(exp_ids, g_ptrs, u_ptrs, d_ptrs, count, nullptr, compute_stream);
     }
 
-    // 3. Dispatch cold misses using 2 ping-pong banks [head_slots, head_slots + bank_size)
-    //    and [head_slots + bank_size, head_slots + 2 * bank_size).
-    int wave_idx = 0;
-    for (size_t i = 0; i < cold_misses.size(); ) {
+    // 4. Dispatch wave 0 and remaining cold-miss waves using 2 ping-pong banks.
+    if (w0_count > 0) {
+        HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_prefill_ready_[0], 0));
+        cb.run_wave(w0_ids, w0_g, w0_u, w0_d, w0_count, ev_prefill_ready_[0], compute_stream);
+        HF_CUDA_CHECK(cudaEventRecord(ev_prefill_done_[0], compute_stream));
+    }
+    int wave_idx = 1;
+    for (size_t i = static_cast<size_t>(w0_count); i < cold_misses.size(); ) {
         const int bank_idx = wave_idx % num_banks;
-        const int bank_slot_base = head_slots + bank_idx * ping_pong_bank_size;
-        const int wave_count = static_cast<int>(std::min<size_t>(
-            std::min<size_t>(cold_misses.size() - i, static_cast<size_t>(ping_pong_bank_size)),
-            static_cast<size_t>(kMoeCacheMaxUnique)));
-
         int32_t  exp_ids[kMoeCacheMaxUnique];
         const uint8_t* g_ptrs[kMoeCacheMaxUnique];
         const uint8_t* u_ptrs[kMoeCacheMaxUnique];
         const uint8_t* d_ptrs[kMoeCacheMaxUnique];
-
-        for (int w = 0; w < wave_count; ++w) {
-            const int e = cold_misses[i + w];
-            const int slot = bank_slot_base + w;
-            exp_ids[w] = e;
-            const uint8_t* hg = store_->host_expert_ptr(layer_id, e, hf::MoeTensorKind::Gate);
-            const uint8_t* hu = store_->host_expert_ptr(layer_id, e, hf::MoeTensorKind::Up);
-            const uint8_t* hd = store_->host_expert_ptr(layer_id, e, hf::MoeTensorKind::Down);
-            const size_t gb = lay.layer_bytes(layer_id, hf::MoeTensorKind::Gate);
-            const size_t ub = lay.layer_bytes(layer_id, hf::MoeTensorKind::Up);
-            const size_t db = lay.layer_bytes(layer_id, hf::MoeTensorKind::Down);
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_gate + static_cast<size_t>(slot) * gs,
-                                          hg, gb, cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_up + static_cast<size_t>(slot) * us,
-                                          hu, ub, cudaMemcpyHostToDevice, compute_stream));
-            HF_CUDA_CHECK(cudaMemcpyAsync(d_down + static_cast<size_t>(slot) * ds,
-                                          hd, db, cudaMemcpyHostToDevice, compute_stream));
-            g_ptrs[w] = d_gate + static_cast<size_t>(slot) * gs;
-            u_ptrs[w] = d_up   + static_cast<size_t>(slot) * us;
-            d_ptrs[w] = d_down + static_cast<size_t>(slot) * ds;
-        }
-
-        HF_CUDA_CHECK(cudaEventRecord(ev_down_done_, compute_stream));
-        cb.run_wave(exp_ids, g_ptrs, u_ptrs, d_ptrs, wave_count, ev_down_done_, compute_stream);
-
+        const int wave_count = enqueue_wave_h2d(i, bank_idx, wave_idx, exp_ids, g_ptrs, u_ptrs, d_ptrs);
+        HF_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ev_prefill_ready_[bank_idx], 0));
+        cb.run_wave(exp_ids, g_ptrs, u_ptrs, d_ptrs, wave_count, ev_prefill_ready_[bank_idx], compute_stream);
+        HF_CUDA_CHECK(cudaEventRecord(ev_prefill_done_[bank_idx], compute_stream));
         i += wave_count;
         ++wave_idx;
     }

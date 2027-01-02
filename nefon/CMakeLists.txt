@@ -86,6 +86,13 @@ set(NEFON_GPU_SOURCES
     csrc/qwen4exp/qwen4exp_moe.cu
     csrc/qwen4exp/qwen4exp_engine.cu
     csrc/qwen4exp/qwen4exp_draft.cu
+    csrc/nemochonk/nemochonk_kernels.cu
+    csrc/nemochonk/nemochonk_mqa_indexer.cu
+    csrc/nemochonk/nemochonk_moe.cu
+    csrc/nemochonk/nemochonk_engine.cu
+    csrc/nemochonk/nemochonk_draft.cu
+    csrc/nemochonk/nemochonk_engine_device.cu
+    csrc/nemochonk/nemochonk_full_gpu.cu
     csrc/muse_glimmer/muse_glimmer_kernels.cu
     csrc/muse_glimmer/muse_glimmer_engine.cu
     csrc/muse_glimmer/muse_glimmer_dflash2.cu
@@ -109,6 +116,8 @@ set(NEFON_HOST_SOURCES
     csrc/inkling2/inkling2_chat.cpp
     csrc/inkling2/inkling2_http_server.cpp
     csrc/qwen4exp/qwen4exp_http_server.cpp
+    csrc/nemochonk/nemochonk_chat.cpp
+    csrc/nemochonk/nemochonk_http_server.cpp
     csrc/muse_glimmer/muse_glimmer_chat.cpp
     csrc/muse_glimmer/muse_glimmer_frspec_d2t.cpp
     csrc/muse_glimmer/muse_glimmer_vision.cpp
@@ -225,6 +234,17 @@ if(BUILD_TESTING)
             tests/test_moe_cache_exl3_graph.cu tests/test_moe_cache_prefill_borrow.cu
             tests/test_hyperfold_moe_cache_fit.cu tests/bench_chonk_moe_cache.cu
             tests/test_qwen4exp_moe_cache_parity.cu
+            tests/test_nemochonk_config_and_cache.cu
+            tests/test_nemochonk_engine_synthetic.cu
+            tests/test_nemochonk_http_contract.cu
+            tests/test_nemochonk_mtp_spec.cu
+            tests/test_nemochonk_batch_decode.cu
+            tests/test_nemochonk_prefix_photon.cu
+            tests/test_nemochonk_moe_pool.cu
+            tests/test_nemochonk_mqa_indexer.cu
+            tests/test_nemochonk_hc_ffn.cu
+            tests/test_nemochonk_gdp3.cu
+            tests/test_mxfp4_quants.cu
             PROPERTIES LANGUAGE HIP)
     endif()
     # Streaming UTF-8 decoder (CPU).
@@ -314,6 +334,63 @@ if(BUILD_TESTING)
     target_link_libraries(test_qwen4exp_moe_cache_parity PRIVATE nefon_core)
     add_test(NAME qwen4exp_moe_cache_parity COMMAND test_qwen4exp_moe_cache_parity)
     set_tests_properties(qwen4exp_moe_cache_parity PROPERTIES LABELS "gpu")
+    # NemoChonk synthetic six-layer config + zero-gate heterogeneous cache/prefill
+    # and CUDA Graph replay (GPU, < 16 MiB VRAM).
+    add_executable(test_nemochonk_config_and_cache tests/test_nemochonk_config_and_cache.cu)
+    target_link_libraries(test_nemochonk_config_and_cache PRIVATE nefon_core)
+    add_test(NAME nemochonk_config_and_cache COMMAND test_nemochonk_config_and_cache)
+    set_tests_properties(nemochonk_config_and_cache PROPERTIES LABELS "gpu")
+    # NemoChonk end-to-end synthetic GGUF engine: prefill/decode/cache/graph.
+    add_executable(test_nemochonk_engine_synthetic tests/test_nemochonk_engine_synthetic.cu)
+    target_link_libraries(test_nemochonk_engine_synthetic PRIVATE nefon_core)
+    add_test(NAME nemochonk_engine_synthetic COMMAND test_nemochonk_engine_synthetic)
+    set_tests_properties(nemochonk_engine_synthetic PROPERTIES LABELS "gpu")
+    # NemoChonk OpenAI/Anthropic HTTP, health/stats/metrics and LSA memory contract.
+    add_executable(test_nemochonk_http_contract tests/test_nemochonk_http_contract.cu)
+    target_link_libraries(test_nemochonk_http_contract PRIVATE nefon_core)
+    add_test(NAME nemochonk_http_contract COMMAND test_nemochonk_http_contract)
+    set_tests_properties(nemochonk_http_contract PROPERTIES LABELS "gpu" TIMEOUT 300)
+    # NemoChonk native MTP/N-gram speculative decoding and lossless rollback.
+    add_executable(test_nemochonk_mtp_spec tests/test_nemochonk_mtp_spec.cu)
+    target_link_libraries(test_nemochonk_mtp_spec PRIVATE nefon_core)
+    add_test(NAME nemochonk_mtp_spec COMMAND test_nemochonk_mtp_spec)
+    set_tests_properties(nemochonk_mtp_spec PROPERTIES LABELS "gpu" TIMEOUT 300)
+    # NemoChonk independent continuous-batching slots and slot recycling.
+    add_executable(test_nemochonk_batch_decode tests/test_nemochonk_batch_decode.cu)
+    target_link_libraries(test_nemochonk_batch_decode PRIVATE nefon_core)
+    add_test(NAME nemochonk_batch_decode COMMAND test_nemochonk_batch_decode)
+    set_tests_properties(nemochonk_batch_decode PROPERTIES LABELS "gpu" TIMEOUT 300)
+    # NemoChonk synthetic three-tier prefix/session/PHOTON state (CPU path, < 48 MiB VRAM).
+    add_executable(test_nemochonk_prefix_photon tests/test_nemochonk_prefix_photon.cu)
+    target_link_libraries(test_nemochonk_prefix_photon PRIVATE nefon_core)
+    add_test(NAME nemochonk_prefix_photon COMMAND test_nemochonk_prefix_photon)
+    set_tests_properties(nemochonk_prefix_photon PROPERTIES LABELS "gpu" TIMEOUT 300)
+    # NemoChonk heterogeneous two-matrix MoE pool + cache/graph parity (GPU, < 48 MiB VRAM).
+    add_executable(test_nemochonk_moe_pool tests/test_nemochonk_moe_pool.cu)
+    target_link_libraries(test_nemochonk_moe_pool PRIVATE nefon_core)
+    add_test(NAME nemochonk_moe_pool COMMAND test_nemochonk_moe_pool)
+    set_tests_properties(nemochonk_moe_pool PROPERTIES LABELS "gpu")
+    # NemoChonk tekken-num3 tokenizer + Mistral v15 chat encoder + GaaD-lite (CPU, 0 MiB VRAM).
+    add_executable(test_nemochonk_tokenizer_chat tests/test_nemochonk_tokenizer_chat.cpp)
+    target_link_libraries(test_nemochonk_tokenizer_chat PRIVATE nefon_core)
+    add_test(NAME nemochonk_tokenizer_chat COMMAND test_nemochonk_tokenizer_chat)
+    # NemoChonk Hyper-Connections / activation / norm kernels + CUDA Graph replay
+    # (GPU, synthetic tensors, < 12 MiB VRAM).
+    add_executable(test_nemochonk_hc_ffn tests/test_nemochonk_hc_ffn.cu)
+    target_link_libraries(test_nemochonk_hc_ffn PRIVATE nefon_core)
+    add_test(NAME nemochonk_hc_ffn COMMAND test_nemochonk_hc_ffn)
+    set_tests_properties(nemochonk_hc_ffn PROPERTIES LABELS "gpu")
+    # NemoChonk native rectangular GDP3 kernels, rollback history and graph replay
+    # (GPU, synthetic tensors, < 24 MiB VRAM).
+    add_executable(test_nemochonk_gdp3 tests/test_nemochonk_gdp3.cu)
+    target_link_libraries(test_nemochonk_gdp3 PRIVATE nefon_core)
+    add_test(NAME nemochonk_gdp3 COMMAND test_nemochonk_gdp3)
+    set_tests_properties(nemochonk_gdp3 PROPERTIES LABELS "gpu")
+    # NemoChonk dense/sparse NoPE MQA + causal Lightning Indexer (GPU, < 32 MiB VRAM).
+    add_executable(test_nemochonk_mqa_indexer tests/test_nemochonk_mqa_indexer.cu)
+    target_link_libraries(test_nemochonk_mqa_indexer PRIVATE nefon_core)
+    add_test(NAME nemochonk_mqa_indexer COMMAND test_nemochonk_mqa_indexer)
+    set_tests_properties(nemochonk_mqa_indexer PROPERTIES LABELS "gpu")
     # Standalone PCIe roofline & single-CUDA-Graph Zipf-85% micro-benchmark (not registered in CTest).
     add_executable(bench_chonk_moe_cache tests/bench_chonk_moe_cache.cu)
     target_link_libraries(bench_chonk_moe_cache PRIVATE nefon_core)
@@ -500,6 +577,10 @@ if(BUILD_TESTING)
     target_link_libraries(test_ggml_quants PRIVATE nefon_core)
     add_test(NAME ggml_quants COMMAND test_ggml_quants)
     set_tests_properties(ggml_quants PROPERTIES LABELS "gpu")
+    add_executable(test_mxfp4_quants tests/test_mxfp4_quants.cu)
+    target_link_libraries(test_mxfp4_quants PRIVATE nefon_core)
+    add_test(NAME mxfp4_quants COMMAND test_mxfp4_quants)
+    set_tests_properties(mxfp4_quants PROPERTIES LABELS "gpu")
     add_executable(test_qwen4exp_draft tests/test_qwen4exp_draft.cu)
     target_link_libraries(test_qwen4exp_draft PRIVATE nefon_core)
     add_test(NAME qwen4exp_draft COMMAND test_qwen4exp_draft)

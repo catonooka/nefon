@@ -227,6 +227,10 @@ struct EngineRuntimeConfig {
     size_t moe_cache_mib = 0;
     int kv_min_tokens = 16384;
     int moe_fill_ctas = 4;
+    // Opt-in cache-steered tail routing (PSR: protect top-P experts, substitute cold tail misses with resident experts within tau)
+    bool moe_cache_psr = false;
+    float moe_cache_psr_tau = 0.35f;
+    int moe_cache_psr_protect = 4;
     // Issue #37: Cold-expert CPU EXL3 offload for 16 GB GPUs:
     //   0 = all experts in VRAM (default on >=20 GiB GPUs; auto-fits when --vram-arena-mib < 18200)
     //   1..255 = keep top-N hottest routed experts/layer in VRAM, offload (256-N) to DDR5 CPU SIMD pool
