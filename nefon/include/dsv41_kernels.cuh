@@ -677,6 +677,33 @@ void launch_dsv41_gather_ring(
     cudaStream_t stream
 );
 
+// V9-15: Device-resident metadata for 1-launch end-to-end CUDA-Graphed DSpark / DSpark-Tree drafting
+// + direct circular-ring bidirectional MTP attention (0 gather_ring, 0 d_ds_allkv copy, 40 launches -> 1 graph launch!).
+struct alignas(16) Dsv41DsparkGraphMeta {
+    int32_t prev_tok;
+    int32_t p0;
+    int32_t dspark_pos;
+    int32_t sup_tok;
+    float   sup_bias;
+    int32_t pos_ids[8];
+    int32_t pad0;
+    const float* ring_kv[3];
+};
+
+void launch_dsv41_dspark_bidir_ring_attn(
+    const float* d_q_f32,
+    const float* d_kv_cur_f32,
+    const float* d_attn_sink,
+    const Dsv41DsparkGraphMeta* d_meta,
+    int mb_idx,
+    const float* d_ring_direct,
+    int host_p0, int host_dspark_pos,
+    int T, int H, int D, int sliding_window,
+    float scale,
+    float* d_out_f32,
+    cudaStream_t stream
+);
+
 void launch_dsv41_compress_step_ratio2(
     cublasHandle_t cublas,
     const Dsv41CompressorWeights& cw,

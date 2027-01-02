@@ -311,14 +311,18 @@ public:
     void dspark_draft_batch_tp4(
         const int* slots, const int32_t* prev_toks, int B_ds,
         std::vector<int32_t>* out_tokens, std::vector<float>* out_confs,
-        int max_draft_k = 5
+        int max_draft_k = 5,
+        const int32_t* sup_toks = nullptr,
+        const float* sup_biases = nullptr
     );
     // 3-Branch 8-Node lossless DSpark Markov Tree drafter for solo B=1 decode (<0.15ms extra Markov GEMV).
     void dspark_draft_tree_tp4(
         int slot, int32_t prev_tok, int max_nodes,
         std::vector<int32_t>& out_drafts,
         std::vector<float>& out_confs,
-        std::vector<int32_t>& out_parents
+        std::vector<int32_t>& out_parents,
+        int32_t sup_tok = -1,
+        float sup_bias = 0.0f
     );
     void decode_ragged_spec_tp4(const RaggedSpecSlotIn* inputs, int B, RaggedSpecSlotOut* outputs);
 
@@ -476,6 +480,7 @@ private:
         float* d_ds_conf = nullptr;
         __nv_bfloat16* d_ds_noise = nullptr;
         int32_t* d_ds_prev_toks = nullptr;
+        Dsv41DsparkGraphMeta* d_ds_meta = nullptr;
         Dsv41RaggedMeta* d_ragged_meta = nullptr;
         int32_t* d_ragged_keep = nullptr;
         // Tiny (<1 MiB/GPU) scratch buffers for lossless DSpark 8-node tree verification:
@@ -593,7 +598,8 @@ private:
         const int* slot_grammar_stride = nullptr);
     void dspark_seed_ragged_tp4(const int32_t keep_n[kDsv41RaggedMaxSlots], int M, int B, const int* slots, const int* pos0_arr);
     void dspark_seed_tp4(int p0, int n_rows, int tap_row_offset);
-    void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs);
+    void dspark_draft_tp4(int32_t prev_tok, int p0, std::vector<int32_t>& out_tokens, std::vector<float>& out_confs,
+                          int32_t sup_tok = -1, float sup_bias = 0.0f);
     void save_spec_checkpoint_tp4(int n_tokens);
     void rollback_spec_checkpoint_tp4(int keep_pos);
     void sync_dev_moe_tables_tp4();
@@ -675,6 +681,7 @@ private:
 
     static constexpr int kMaxEgPrefetch = 64;
     Dsv41RaggedMeta* h_ragged_meta_pin_[4] = {};
+    Dsv41DsparkGraphMeta* h_ds_meta_pin_[4] = {};
     int32_t*         h_ragged_keep_pin_ = nullptr;
     half*            h_x_cpu_f16_ = nullptr;  // pinned [64, H] D2H MoE input for CPU cold pool
     float*           h_y_cpu_f32_ = nullptr;  // pinned+mapped [64, H] CPU cold-expert partial sum
@@ -707,6 +714,8 @@ private:
         Tp4GraphSlot ds_pre[4];
         Tp4GraphSlot ds_post[4];
         Tp4GraphSlot ds_head;
+        Tp4GraphSlot ds_chain_full;
+        Tp4GraphSlot ds_tree_full;
     };
     std::unique_ptr<Tp4RankGraphs> tp_graphs_[4];
     std::thread tp_threads_[4];

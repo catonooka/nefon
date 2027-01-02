@@ -4916,6 +4916,106 @@ void launch_dsv41_sparse_attn_ex(
         ring_mode, bidir_end, nullptr, nullptr, 0, stream);
 }
 
+// V9-15: Direct circular-ring bidirectional MTP attention for DSpark (T <= 8, D == 512).
+// Reads circular dspark_ring_kv[mb] + current block d_kv_cur directly (0-ULP exact, 0 gather_ring, 0 d_ds_allkv copy, CUDA-Graph safe!).
+__global__ __launch_bounds__(256)
+void k_dsv41_dspark_bidir_ring_attn(
+    const float* __restrict__ q,
+    const float* __restrict__ kv_cur,
+    const float* __restrict__ sink,
+    const Dsv41DsparkGraphMeta* __restrict__ d_meta,
+    int mb_idx,
+    const float* __restrict__ d_ring_direct,
+    int host_p0, int host_dspark_pos,
+    int T, int H, int sliding_window,
+    float scale,
+    float* __restrict__ out
+) {
+    const int t = blockIdx.y;
+    const int h0 = blockIdx.x * 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int h = h0 + warp;
+    if (t >= T) return;
+
+    const int p0 = (d_meta != nullptr) ? d_meta->p0 : host_p0;
+    const int ds_pos = (d_meta != nullptr) ? d_meta->dspark_pos : host_dspark_pos;
+    const float* ring_kv = (d_meta != nullptr) ? d_meta->ring_kv[mb_idx] : d_ring_direct;
+
+    const int ring_start = max(0, p0 - sliding_window);
+    const int ring_end   = min(p0, ds_pos);
+    const int n_ring     = (ring_kv != nullptr) ? max(0, ring_end - ring_start) : 0;
+    const int n_tot      = n_ring + T;
+    const int ring_mask  = sliding_window - 1;
+
+    float q_reg[16];
+    float o_reg[16];
+    if (h < H) {
+        const float* qh = q + (static_cast<size_t>(t) * H + h) * 512;
+        #pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            q_reg[c] = qh[c * 32 + lane];
+            o_reg[c] = 0.0f;
+        }
+    }
+    const float s_val = (h < H && sink != nullptr) ? sink[h] : -1e30f;
+    float m_max = fmaxf(s_val, -1e30f);
+    float l_sum = (h < H && sink != nullptr) ? expf(s_val - m_max) : 0.0f;
+
+    __shared__ float s_kv[512];
+    for (int step = 0; step < n_tot; ++step) {
+        const float* kv_src = (step < n_ring)
+            ? (ring_kv + static_cast<size_t>((ring_start + step) & ring_mask) * 512)
+            : (kv_cur + static_cast<size_t>(step - n_ring) * 512);
+        s_kv[tid]       = kv_src[tid];
+        s_kv[tid + 256] = kv_src[tid + 256];
+        __syncthreads();
+
+        if (h < H) {
+            float dot = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) dot += q_reg[c] * s_kv[c * 32 + lane];
+            dot = warp_sum_f32(dot) * scale;
+
+            const float new_m = fmaxf(m_max, dot);
+            const float alpha = expf(m_max - new_m);
+            const float p = expf(dot - new_m);
+            l_sum = l_sum * alpha + p;
+            #pragma unroll
+            for (int c = 0; c < 16; ++c) {
+                o_reg[c] = o_reg[c] * alpha + p * s_kv[c * 32 + lane];
+            }
+            m_max = new_m;
+        }
+        __syncthreads();
+    }
+
+    if (h < H) {
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        float* oh = out + (static_cast<size_t>(t) * H + h) * 512;
+        #pragma unroll
+        for (int c = 0; c < 16; ++c) {
+            oh[c * 32 + lane] = o_reg[c] * inv_l;
+        }
+    }
+}
+
+void launch_dsv41_dspark_bidir_ring_attn(
+    const float* d_q_f32, const float* d_kv_cur_f32, const float* d_attn_sink,
+    const Dsv41DsparkGraphMeta* d_meta, int mb_idx,
+    const float* d_ring_direct, int host_p0, int host_dspark_pos,
+    int T, int H, int D, int sliding_window, float scale, float* d_out_f32, cudaStream_t stream
+) {
+    if (T <= 0 || H <= 0) return;
+    if (D != 512) throw std::runtime_error("launch_dsv41_dspark_bidir_ring_attn: D must be 512");
+    dim3 grid((H + 7) / 8, T);
+    k_dsv41_dspark_bidir_ring_attn<<<grid, 256, 0, stream>>>(
+        d_q_f32, d_kv_cur_f32, d_attn_sink, d_meta, mb_idx,
+        d_ring_direct, host_p0, host_dspark_pos, T, H, sliding_window, scale, d_out_f32);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
 void launch_dsv41_sparse_attn(
     const float* d_q_f32, const float* d_kv_win_f32, const float* d_ckv_f32,
     const float* d_attn_sink, const int32_t* d_topk_idx, int topk_cnt,

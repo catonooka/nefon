@@ -231,6 +231,71 @@ int main() {
               "NEF-07 rejection immediately resets WideCopy streak to K=7");
     }
 
+    // 9. V9-16: O(1) TokenSuffixAutomaton beats 200+ 3-gram collisions on a 5-token identifier (<8-gram!)
+    {
+        SharedSessionSymbolCorpus::global().reset();
+        WorkspaceSymbolMatcher sm;
+        std::vector<int32_t> prompt = {701, 702, 50, 51, 52, 801, 802, 803, 804, 805, 806, 807};
+        // Flood 200 distracting 3-gram collisions (50, 51, 52) (>32 old probe limit, and target match len is 5 < 8-gram!)
+        for (int c = 0; c < 200; ++c) {
+            prompt.push_back(9000 + c);
+            prompt.push_back(50); prompt.push_back(51); prompt.push_back(52);
+            prompt.push_back(12000 + c);
+        }
+        sm.init(prompt, true);
+        sm.push(701); sm.push(702); sm.push(50); sm.push(51);
+        std::vector<int32_t> d; std::vector<float> c;
+        int ml = sm.draft(52, 0, 7, d, c, false, false);
+        check(ml == 5 && d.size() == 6 && d[0] == 801 && d[5] == 806,
+              "V9-16 O(1) TokenSuffixAutomaton resolves 5-token match despite 200 3-gram collisions");
+    }
+
+    // 10. V9-16: Cross-subagent SharedSessionSymbolCorpus drafting + mode_salt isolation + Suffix->DsmlTrie chaining
+    {
+        SharedSessionSymbolCorpus::global().reset();
+        std::vector<int32_t> agent1_gen = {301, 302, 303, 304, 305, 410, 411, 412, 413, 414, 415};
+        SharedSessionSymbolCorpus::global().append_span(agent1_gen.data(), agent1_gen.size(), /*mode_salt=*/42ULL);
+
+        // Subagent 2 with matching mode_salt=42ULL drafts [410..415] from Subagent 1's output!
+        WorkspaceSymbolMatcher sm_same, sm_diff;
+        sm_same.init({1, 2, 3, 4}, true, 42ULL);
+        sm_diff.init({1, 2, 3, 4}, true, 99ULL);
+        for (int tk : {301, 302, 303, 304}) { sm_same.push(tk); sm_diff.push(tk); }
+        std::vector<int32_t> d_same, d_diff; std::vector<float> c_same, c_diff;
+        int ml_same = sm_same.draft(305, 0, 7, d_same, c_same, false, false);
+        int ml_diff = sm_diff.draft(305, 0, 7, d_diff, c_diff, false, false);
+        check(ml_same == 5 && d_same.size() == 6 && d_same[0] == 410 && d_same[5] == 415 && ml_diff == 0,
+              "V9-16 SharedSessionSymbolCorpus drafts cross-subagent symbols with strict mode_salt isolation");
+
+        // Single-step Suffix -> DsmlTrie chaining after </｜DSML｜ parameter>
+        auto enc = [](const std::string& s) {
+            std::vector<int32_t> out;
+            for (unsigned char ch : s) out.push_back(static_cast<int32_t>(ch));
+            return out;
+        };
+        const std::string tools_j = R"([
+            {"type":"function","function":{"name":"edit","parameters":{
+                "type":"object",
+                "properties":{"path":{"type":"string"},"old_str":{"type":"string"}},
+                "required":["path","old_str"]
+            }}}
+        ])";
+        DsmlTrieDrafter trie;
+        trie.compile(tools_j, enc, -1);
+        DsmlDraftTracker tr;
+        trie.observe_piece(tr, "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"edit\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">a.");
+        check(tr.active_tool_idx == 0 && tr.next_param_idx == 0 && tr.in_param_value, "V9-16 tracker inside 1st param value");
+        std::vector<int32_t> sfx_d = enc("cpp</｜DSML｜ parameter>");
+        std::vector<float> sfx_c(sfx_d.size(), 0.90f);
+        const size_t before_n = sfx_d.size();
+        int added = trie.chain_after_suffix(tr, 999999, 64, static_cast<int>(before_n + 10), sfx_d, sfx_c);
+        auto exp_next = enc("\n<｜DSML｜ parameter name=\"old_str\" string=\"true\">");
+        check(added == 10 && sfx_d.size() == before_n + 10 &&
+              std::equal(exp_next.begin(), exp_next.begin() + 10, sfx_d.begin() + static_cast<ptrdiff_t>(before_n)),
+              "V9-16 single-step Suffix -> DsmlTrie chaining appends 2nd parameter header immediately");
+        SharedSessionSymbolCorpus::global().reset();
+    }
+
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

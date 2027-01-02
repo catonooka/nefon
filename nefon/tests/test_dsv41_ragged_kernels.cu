@@ -919,6 +919,73 @@ static void test_merge_2way_and_tp4_pairs_bitexact(cudaStream_t s) {
     std::printf("[PASS] test_merge_2way_and_tp4_pairs_bitexact (4-way + 2-way Cascade Top-512 0-ULP exact)\n");
 }
 
+static void test_dspark_bidir_ring_attn_bitexact(cudaStream_t s) {
+    constexpr int T = 5, H = 24, D = 512, W = 128;
+    constexpr int p0 = 317, ds_pos = 317; // wraps circularly around W=128!
+    const int ring_start = std::max(0, p0 - W);
+    const int n_ring = std::max(0, std::min(p0, ds_pos) - ring_start);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    std::vector<float> h_q(T * H * D), h_kv(T * D), h_ring(W * D), h_sink(H);
+    uint64_t rng = 0x5A17BEEF1234ULL;
+    auto rf = [&]() -> float {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return static_cast<float>(static_cast<int>(rng % 2001) - 1000) * 1e-3f;
+    };
+    for (float& v : h_q) v = rf();
+    for (float& v : h_kv) v = rf();
+    for (float& v : h_ring) v = rf();
+    for (float& v : h_sink) v = rf();
+
+    float *d_q = nullptr, *d_kv = nullptr, *d_ring = nullptr, *d_allkv = nullptr, *d_sink = nullptr;
+    float *d_out_ref = nullptr, *d_out_meta = nullptr, *d_out_direct = nullptr;
+    Dsv41DsparkGraphMeta* d_meta = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_kv, h_kv.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_ring, h_ring.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_allkv, (W + T) * D * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_sink, h_sink.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_out_ref, h_q.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_out_meta, h_q.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_out_direct, h_q.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_meta, sizeof(Dsv41DsparkGraphMeta)));
+
+    CHECK_CUDA(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    CHECK_CUDA(cudaMemcpyAsync(d_kv, h_kv.data(), h_kv.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    CHECK_CUDA(cudaMemcpyAsync(d_ring, h_ring.data(), h_ring.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    CHECK_CUDA(cudaMemcpyAsync(d_sink, h_sink.data(), h_sink.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+
+    Dsv41DsparkGraphMeta hm{};
+    hm.p0 = p0; hm.dspark_pos = ds_pos; hm.ring_kv[1] = d_ring;
+    CHECK_CUDA(cudaMemcpyAsync(d_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, s));
+
+    // Reference: gather_ring + memcpy + sparse_attn_ex
+    launch_dsv41_gather_ring(d_ring, d_allkv, ring_start, n_ring, D, W, s);
+    CHECK_CUDA(cudaMemcpyAsync(d_allkv + static_cast<size_t>(n_ring) * D, d_kv, T * D * sizeof(float), cudaMemcpyDeviceToDevice, s));
+    launch_dsv41_sparse_attn_ex(d_q, d_allkv, nullptr, d_sink, nullptr, 0, T, H, D, 0, 0, n_ring + T, scale, d_out_ref, false, n_ring + T, s);
+
+    // Direct-ring via d_meta (CUDA-Graph mode) and via direct pointer (batched mode)
+    launch_dsv41_dspark_bidir_ring_attn(d_q, d_kv, d_sink, d_meta, 1, nullptr, 0, 0, T, H, D, W, scale, d_out_meta, s);
+    launch_dsv41_dspark_bidir_ring_attn(d_q, d_kv, d_sink, nullptr, 1, d_ring, p0, ds_pos, T, H, D, W, scale, d_out_direct, s);
+    CHECK_CUDA(cudaStreamSynchronize(s));
+
+    std::vector<uint32_t> o_ref(h_q.size()), o_meta(h_q.size()), o_dir(h_q.size());
+    CHECK_CUDA(cudaMemcpy(o_ref.data(), d_out_ref, h_q.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(o_meta.data(), d_out_meta, h_q.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(o_dir.data(), d_out_direct, h_q.size() * 4, cudaMemcpyDeviceToHost));
+    size_t mm_m = 0, mm_d = 0;
+    for (size_t i = 0; i < o_ref.size(); ++i) {
+        if (o_ref[i] != o_meta[i]) ++mm_m;
+        if (o_ref[i] != o_dir[i])  ++mm_d;
+    }
+    CHECK_EQ(static_cast<int>(mm_m), 0, "DSpark direct-ring MTP attn (d_meta) 0-ULP bit-exact");
+    CHECK_EQ(static_cast<int>(mm_d), 0, "DSpark direct-ring MTP attn (direct) 0-ULP bit-exact");
+
+    cudaFree(d_q); cudaFree(d_kv); cudaFree(d_ring); cudaFree(d_allkv); cudaFree(d_sink);
+    cudaFree(d_out_ref); cudaFree(d_out_meta); cudaFree(d_out_direct); cudaFree(d_meta);
+    std::printf("[PASS] test_dspark_bidir_ring_attn_bitexact (Direct-Ring MTP Attn 0-ULP exact)\n");
+}
+
 int main() {
     CHECK_CUDA(cudaSetDevice(0));
     cudaStream_t s = nullptr;
@@ -931,6 +998,7 @@ int main() {
     test_watermark_ephemeral_lru();
     test_engram_rank1_and_fast_rope_bitexact(s);
     test_merge_2way_and_tp4_pairs_bitexact(s);
+    test_dspark_bidir_ring_attn_bitexact(s);
     CHECK_CUDA(cudaStreamDestroy(s));
     std::printf("ALL C07 RAGGED KERNEL TESTS PASSED!\n");
     return 0;

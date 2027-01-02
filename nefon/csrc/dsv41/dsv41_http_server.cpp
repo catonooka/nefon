@@ -1144,6 +1144,12 @@ void Dsv41HttpServer::batch_loop() {
         }
         if (save_pc && err.empty() && !job->res.aborted && job->phase == BatchJob::Phase::Decoding) {
             try { engine_.save_slot_prefix_cache(s); } catch (...) {}
+            if (job->res.gen_ids.size() >= 8) {
+                const uint64_t msalt = (job->params.unbound_alpha > 1e-5f)
+                    ? (0x55AB00D1CAFEBABEULL ^ static_cast<uint64_t>(std::lround(job->params.unbound_alpha * 1000.0f)))
+                    : 0ULL;
+                SharedSessionSymbolCorpus::global().append_span(job->res.gen_ids.data(), job->res.gen_ids.size(), msalt);
+            }
         }
         job->finish(reason, err);
         engine_.set_slot_has_vision(s, false);
@@ -1254,7 +1260,10 @@ void Dsv41HttpServer::batch_loop() {
                             job.params.started_in_thinking, think_end_tok,
                             job.params.relaxed_loop_guard);
         const bool want_sfx = job.params.use_dspark && engine_.dspark_enabled() && allow_suffix;
-        job.suffix.init(job.prompt_ids, want_sfx);
+        const uint64_t sfx_salt = (job.params.unbound_alpha > 1e-5f)
+            ? (0x55AB00D1CAFEBABEULL ^ static_cast<uint64_t>(std::lround(job.params.unbound_alpha * 1000.0f)))
+            : 0ULL;
+        job.suffix.init(job.prompt_ids, want_sfx, sfx_salt);
         for (size_t i = 0; i < job.res.gen_ids.size(); ++i) {
             const int32_t tk = job.res.gen_ids[i];
             if (job.loop_guard.enabled()) {
@@ -1978,6 +1987,11 @@ void Dsv41HttpServer::batch_loop() {
                         in.drafts.resize(sfx_k_cap);
                         in.confs.resize(sfx_k_cap);
                     }
+                    // V9-16: Single-step Suffix -> DsmlTrie chaining! If Suffix finished a parameter value
+                    // ending on `</｜DSML｜ parameter>` with room left (< max_k_b), append the next parameter header!
+                    if (job->dsml_trie && static_cast<int>(in.drafts.size()) < max_k_b) {
+                        job->dsml_trie->chain_after_suffix(job->dsml_tracker, eos_id, rem_toks, max_k_b, in.drafts, in.confs);
+                    }
                     used_suffix_b[b] = true;
                     drafted = true;
                 } else {
@@ -2003,7 +2017,10 @@ void Dsv41HttpServer::batch_loop() {
                 const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
                 const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
                 if (rem_toks >= 6 && room_seq >= 6 && budget_rem >= t_max_nodes - 1) {
-                    engine_.dspark_draft_tree_tp4(s, job->cur_tok, t_max_nodes, spec_in[b].drafts, spec_in[b].confs, spec_in[b].tree_parents);
+                    engine_.dspark_draft_tree_tp4(
+                        s, job->cur_tok, t_max_nodes,
+                        spec_in[b].drafts, spec_in[b].confs, spec_in[b].tree_parents,
+                        spec_in[b].suppress_tok, spec_in[b].suppress_bias);
                     budget_rem -= static_cast<int>(spec_in[b].drafts.size());
                     n_ds = 0;
                 }
@@ -2012,10 +2029,18 @@ void Dsv41HttpServer::batch_loop() {
                 const int nb = std::min(8, n_ds - off);
                 std::vector<int32_t> ds_toks[8];
                 std::vector<float> ds_confs[8];
+                int32_t ds_sup_tok[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
+                float   ds_sup_bias[8] = {};
+                for (int j = 0; j < nb; ++j) {
+                    const int b = ds_indices[off + j];
+                    ds_sup_tok[j]  = spec_in[b].suppress_tok;
+                    ds_sup_bias[j] = spec_in[b].suppress_bias;
+                }
                 const int ds_k_req = (B == 1 || no_knapsack_spec)
                     ? std::min(5, base_k_cap)
                     : std::min(5, std::max(1, std::min(cand_k_cap, 40 / std::max(1, nb))));
-                engine_.dspark_draft_batch_tp4(ds_slots + off, ds_prev + off, nb, ds_toks, ds_confs, ds_k_req);
+                engine_.dspark_draft_batch_tp4(ds_slots + off, ds_prev + off, nb, ds_toks, ds_confs, ds_k_req,
+                                               ds_sup_tok, ds_sup_bias);
                 for (int j = 0; j < nb; ++j) {
                     const int b = ds_indices[off + j];
                     const int max_k_b = slot_hard_cap[b];

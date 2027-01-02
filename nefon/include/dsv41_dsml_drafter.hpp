@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -294,6 +295,48 @@ public:
         return 0;
     }
 
+    // V9-16: Single-step Suffix -> DsmlTrie chaining!
+    // When Suffix drafts the tail of a parameter value including `</｜DSML｜ parameter>` with room left (< cap),
+    // immediately append the next schema parameter open header (or invoke close tag) in the SAME verify step!
+    int chain_after_suffix(
+        const DsmlDraftTracker& tr,
+        int32_t eos_id,
+        int max_rem,
+        int max_k,
+        std::vector<int32_t>& io_drafts,
+        std::vector<float>& io_confs
+    ) const {
+        if (!enabled_ || io_drafts.empty() || param_close_toks_.empty()) return 0;
+        const int cap = std::min(max_rem, max_k);
+        if (static_cast<int>(io_drafts.size()) >= cap) return 0;
+        if (tr.active_tool_idx < 0 || tr.active_tool_idx >= static_cast<int>(tools_.size()) || !tr.in_param_value) return 0;
+        if (io_drafts.back() == eos_id) return 0;
+        const size_t pc_n = param_close_toks_.size();
+        if (io_drafts.size() < pc_n) return 0;
+        for (size_t i = 0; i < pc_n; ++i) {
+            if (io_drafts[io_drafts.size() - pc_n + i] != param_close_toks_[i]) return 0;
+        }
+        const auto& ts = tools_[tr.active_tool_idx];
+        const int nxt_p = tr.next_param_idx + 1;
+        const std::vector<int32_t>* seq = nullptr;
+        if (nxt_p >= 0 && nxt_p < static_cast<int>(ts.params.size())) {
+            seq = &ts.params[nxt_p].open_seq;
+        } else if (!ts.invoke_close_seq.empty()) {
+            seq = &ts.invoke_close_seq;
+        }
+        if (!seq || seq->empty()) return 0;
+        int added = 0;
+        const float base_c = io_confs.empty() ? 0.85f : std::min(0.92f, io_confs.back());
+        for (size_t i = 0; i < seq->size() && static_cast<int>(io_drafts.size()) < cap; ++i) {
+            const int32_t tk = (*seq)[i];
+            io_drafts.push_back(tk);
+            io_confs.push_back(std::max(0.65f, base_c - 0.02f * static_cast<float>(i)));
+            ++added;
+            if (tk == eos_id) break;
+        }
+        return added;
+    }
+
 private:
     struct TrieNode {
         std::vector<std::pair<int32_t, int>> children;
@@ -339,8 +382,350 @@ private:
 };
 
 // ============================================================================
-// WorkspaceSymbolMatcher: 131K-window session suffix matcher with 2-gram boost
-// inside DSML parameter values (paths, old_str/new_str, commands).
+// V9-16a: SharedSessionSymbolCorpus — Thread-safe 64K-token cross-subagent
+// ring corpus for zero-GPU-cost symbol / path / code drafting across swarm slots.
+// Mode-salt isolated (normal vs Unbound) and requires >= 5-token exact match!
+// ============================================================================
+class SharedSessionSymbolCorpus {
+public:
+    static constexpr int kCap = 65536;
+    static constexpr int kMask = 65535;
+    static constexpr int kBuckets = 65536;
+
+    static SharedSessionSymbolCorpus& global() {
+        static SharedSessionSymbolCorpus inst;
+        return inst;
+    }
+
+    SharedSessionSymbolCorpus() : ring_(kCap, -1), salt_(kCap, 0ULL), prev4_(kCap, -1), head4_(kBuckets, -1) {}
+
+    void reset() {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::fill(ring_.begin(), ring_.end(), -1);
+        std::fill(salt_.begin(), salt_.end(), 0ULL);
+        std::fill(prev4_.begin(), prev4_.end(), -1);
+        std::fill(head4_.begin(), head4_.end(), -1);
+        write_seq_ = 0;
+    }
+
+    void append_span(const int32_t* toks, size_t n, uint64_t mode_salt = 0ULL) {
+        if (!toks || n == 0) return;
+        static const bool off = (std::getenv("NEFON_DSV41_NO_SHARED_CORPUS") && std::getenv("NEFON_DSV41_NO_SHARED_CORPUS")[0] == '1');
+        if (off) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t start = (n > static_cast<size_t>(kCap / 2)) ? (n - static_cast<size_t>(kCap / 2)) : 0;
+        for (size_t i = start; i < n; ++i) {
+            const int64_t seq = write_seq_++;
+            const int slot = static_cast<int>(seq & kMask);
+            ring_[slot] = toks[i];
+            salt_[slot] = mode_salt;
+            prev4_[slot] = -1;
+            if (seq >= 3) {
+                const int s0 = static_cast<int>((seq - 3) & kMask);
+                const int s1 = static_cast<int>((seq - 2) & kMask);
+                const int s2 = static_cast<int>((seq - 1) & kMask);
+                if (salt_[s0] == mode_salt && salt_[s1] == mode_salt && salt_[s2] == mode_salt) {
+                    const uint32_t b = hash4(ring_[s0], ring_[s1], ring_[s2], toks[i]);
+                    prev4_[slot] = head4_[b];
+                    head4_[b] = static_cast<int>(seq);
+                }
+            }
+        }
+    }
+
+    // Query >= min_match (default 5) exact token suffix ending at `cur_tok` for `mode_salt`.
+    int draft(
+        const std::vector<int32_t>& hist, int32_t cur_tok, int32_t eos_id,
+        int want_k, uint64_t mode_salt,
+        std::vector<int32_t>& out, std::vector<float>& out_c,
+        int min_match = 5
+    ) const {
+        out.clear();
+        out_c.clear();
+        const int n = static_cast<int>(hist.size());
+        if (n < std::max(4, min_match - 1) || want_k < 2) return 0;
+        static const bool off = (std::getenv("NEFON_DSV41_NO_SHARED_CORPUS") && std::getenv("NEFON_DSV41_NO_SHARED_CORPUS")[0] == '1');
+        if (off) return 0;
+
+        std::lock_guard<std::mutex> lk(mu_);
+        if (write_seq_ < 8) return 0;
+        const int64_t min_valid_seq = std::max<int64_t>(0, write_seq_ - kCap + 32);
+        const uint32_t b = hash4(hist[n - 3], hist[n - 2], hist[n - 1], cur_tok);
+        int64_t best_seq = -1;
+        int best_len = 0;
+        int probes = 0;
+        for (int p32 = head4_[b]; p32 >= 3 && probes < 24; ++probes) {
+            // Reconstruct 64-bit sequence number from wrapped 32-bit low bits
+            int64_t seq = (write_seq_ & ~int64_t(0x7FFFFFFFULL)) | static_cast<uint32_t>(p32);
+            if (seq >= write_seq_) seq -= (int64_t(1) << 31);
+            if (seq < min_valid_seq + 4 || seq >= write_seq_ - 2) break;
+            const int slot = static_cast<int>(seq & kMask);
+            const int nxt_p32 = prev4_[slot];
+            p32 = nxt_p32;
+            if (salt_[slot] != mode_salt || ring_[slot] != cur_tok) continue;
+            if (ring_[(seq - 1) & kMask] != hist[n - 1] ||
+                ring_[(seq - 2) & kMask] != hist[n - 2] ||
+                ring_[(seq - 3) & kMask] != hist[n - 3]) continue;
+            int ml = 4;
+            const int lim = std::min<int>({32, n + 1, static_cast<int>(seq - min_valid_seq + 1)});
+            while (ml < lim && salt_[(seq - ml) & kMask] == mode_salt &&
+                   ring_[(seq - ml) & kMask] == hist[n - ml]) {
+                ++ml;
+            }
+            if (ml >= min_match && ml > best_len && salt_[(seq + 1) & kMask] == mode_salt) {
+                best_len = ml;
+                best_seq = seq;
+                if (best_len >= 12) break;
+            }
+        }
+        if (best_seq < 0 || best_len < min_match) return 0;
+        const int take_k = std::min({want_k, 6, static_cast<int>(write_seq_ - 1 - best_seq)});
+        const float base_c = (best_len >= 8) ? 0.92f : 0.85f;
+        for (int j = 1; j <= take_k; ++j) {
+            if (salt_[(best_seq + j) & kMask] != mode_salt) break;
+            const int32_t tk = ring_[(best_seq + j) & kMask];
+            if (tk < 0) break;
+            out.push_back(tk);
+            out_c.push_back(std::max(0.55f, base_c - 0.02f * static_cast<float>(j - 1)));
+            if (tk == eos_id) break;
+        }
+        if (static_cast<int>(out.size()) < 2) { out.clear(); out_c.clear(); return 0; }
+        return best_len;
+    }
+
+private:
+    static inline uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
+        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9E3779B185EBCA87ULL;
+        x ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xC2B2AE3D27D4EB4FULL;
+        x ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x165667B19E3779F9ULL;
+        x ^= static_cast<uint64_t>(static_cast<uint32_t>(d)) * 0x85EBCA77C2B2AE63ULL;
+        return static_cast<uint32_t>((x ^ (x >> 32)) & (kBuckets - 1));
+    }
+
+    mutable std::mutex mu_;
+    int64_t write_seq_ = 0;
+    std::vector<int32_t> ring_;
+    std::vector<uint64_t> salt_;
+    std::vector<int32_t> prev4_;
+    std::vector<int32_t> head4_;
+};
+
+// ============================================================================
+// V9-16b: TokenSuffixAutomaton — O(1) Online Token-ID Suffix Automaton (SAM)
+// Zero-collision, zero-probe-cutoff exact longest-suffix matcher over trailing
+// 32K tokens (O(1) open-addressed root table + 2-slot inline edges + flat arena).
+// ============================================================================
+class TokenSuffixAutomaton {
+public:
+    static constexpr int kMaxWindow = 32768;
+    static constexpr int kRootCap = 16384; // power of 2 >= max unique tokens in 32K window
+    static constexpr int kRootMask = kRootCap - 1;
+
+    struct State {
+        int32_t len = 0;
+        int32_t link = -1;
+        int32_t end1 = -1; // most recent occurrence index in hist
+        int32_t end2 = -1; // previous occurrence index (< end1)
+        int32_t tok0 = -1, nxt0 = -1;
+        int32_t tok1 = -1, nxt1 = -1;
+        int32_t edge_head = -1;
+    };
+    struct Edge {
+        int32_t tok = -1;
+        int32_t nxt = -1;
+        int32_t prev = -1;
+    };
+
+    void clear() {
+        states_.clear();
+        edges_.clear();
+        root_tok_.clear();
+        root_nxt_.clear();
+        last_ = 0;
+        count_ = 0;
+    }
+
+    void init(size_t reserve_toks) {
+        clear();
+        const size_t cap = std::min<size_t>(kMaxWindow, std::max<size_t>(64, reserve_toks));
+        states_.reserve(cap * 2 + 4);
+        edges_.reserve(cap / 2 + 16);
+        root_tok_.assign(kRootCap, -1);
+        root_nxt_.assign(kRootCap, -1);
+        states_.push_back(State{});
+        last_ = 0;
+        count_ = 0;
+    }
+
+    bool active() const noexcept { return !states_.empty(); }
+
+    void extend(int32_t tok, int hist_pos) {
+        if (tok < 0) return;
+        if (states_.empty()) init(1024);
+        if (count_ >= kMaxWindow) {
+            // Sliding rebuild keeping trailing kMaxWindow / 2 tokens is handled by caller if needed;
+            // cap gracefully only if caller didn't rebuild.
+            return;
+        }
+        ++count_;
+        const int cur = static_cast<int>(states_.size());
+        State sc{};
+        sc.len = states_[last_].len + 1;
+        sc.end1 = hist_pos;
+        states_.push_back(sc);
+
+        int p = last_;
+        while (p >= 0 && get_edge(p, tok) < 0) {
+            set_edge(p, tok, cur);
+            p = states_[p].link;
+        }
+        if (p < 0) {
+            states_[cur].link = 0;
+        } else {
+            const int q = get_edge(p, tok);
+            if (states_[p].len + 1 == states_[q].len) {
+                states_[cur].link = q;
+            } else {
+                const int clone = static_cast<int>(states_.size());
+                State cl = states_[q];
+                cl.len = states_[p].len + 1;
+                // Copy q's overflow arena chain so mutating clone never mutates q
+                if (states_[q].edge_head >= 0) {
+                    int new_head = -1;
+                    for (int ei = states_[q].edge_head; ei >= 0; ei = edges_[ei].prev) {
+                        const int nei = static_cast<int>(edges_.size());
+                        edges_.push_back(Edge{edges_[ei].tok, edges_[ei].nxt, new_head});
+                        new_head = nei;
+                    }
+                    cl.edge_head = new_head;
+                }
+                states_.push_back(cl);
+                while (p >= 0 && get_edge(p, tok) == q) {
+                    set_edge(p, tok, clone);
+                    p = states_[p].link;
+                }
+                states_[q].link = clone;
+                states_[cur].link = clone;
+            }
+        }
+        // Refresh recent occurrence indices up 6 suffix-link hops so matched suffixes prefer fresh context
+        for (int u = states_[cur].link, h = 0; u > 0 && h < 6; u = states_[u].link, ++h) {
+            if (states_[u].end1 != hist_pos) {
+                states_[u].end2 = states_[u].end1;
+                states_[u].end1 = hist_pos;
+            }
+        }
+        last_ = cur;
+    }
+
+    // Exact O(W) longest-suffix query over trailing W <= 48 tokens ending at `cur_tok`.
+    // Guarantees out_pos < n - 1 so hist[out_pos + 1] is always a valid continuation token!
+    bool query_longest(const std::vector<int32_t>& hist, int32_t cur_tok, int& out_pos, int& out_len) const noexcept {
+        out_pos = -1;
+        out_len = 0;
+        const int n = static_cast<int>(hist.size());
+        if (states_.size() <= 1 || n < 2 || cur_tok < 0) return false;
+        const int tail_n = std::min(47, n);
+        int u = 0;
+        int l = 0;
+        for (int i = n - tail_n; i < n; ++i) {
+            const int32_t tk = hist[i];
+            int nxt = get_edge(u, tk);
+            while (u > 0 && nxt < 0) {
+                u = states_[u].link;
+                l = states_[u].len;
+                nxt = get_edge(u, tk);
+            }
+            if (nxt >= 0) { u = nxt; ++l; }
+            else { u = 0; l = 0; }
+        }
+        int nxt = get_edge(u, cur_tok);
+        while (u > 0 && nxt < 0) {
+            u = states_[u].link;
+            l = states_[u].len;
+            nxt = get_edge(u, cur_tok);
+        }
+        if (nxt < 0) return false;
+        u = nxt;
+        ++l;
+        while (u > 0 && l >= 2) {
+            int p = states_[u].end1;
+            if (p >= n - 1) p = states_[u].end2;
+            if (p >= l - 1 && p < n - 1 && hist[p] == cur_tok) {
+                out_pos = p;
+                out_len = l;
+                return true;
+            }
+            u = states_[u].link;
+            l = states_[u].len;
+        }
+        return false;
+    }
+
+    int size_tokens() const noexcept { return count_; }
+
+private:
+    static inline uint32_t hash_tok(int32_t tok) noexcept {
+        uint32_t x = static_cast<uint32_t>(tok) * 0x9E3779B1u;
+        return (x ^ (x >> 15)) & kRootMask;
+    }
+
+    int get_edge(int u, int32_t tok) const noexcept {
+        if (u == 0) {
+            uint32_t idx = hash_tok(tok);
+            for (int pr = 0; pr < kRootCap; ++pr) {
+                const int32_t kt = root_tok_[idx];
+                if (kt == tok) return root_nxt_[idx];
+                if (kt < 0) return -1;
+                idx = (idx + 1) & kRootMask;
+            }
+            return -1;
+        }
+        const State& s = states_[u];
+        if (s.tok0 == tok) return s.nxt0;
+        if (s.tok1 == tok) return s.nxt1;
+        for (int ei = s.edge_head; ei >= 0; ei = edges_[ei].prev) {
+            if (edges_[ei].tok == tok) return edges_[ei].nxt;
+        }
+        return -1;
+    }
+
+    void set_edge(int u, int32_t tok, int nxt) {
+        if (u == 0) {
+            uint32_t idx = hash_tok(tok);
+            for (int pr = 0; pr < kRootCap; ++pr) {
+                const int32_t kt = root_tok_[idx];
+                if (kt == tok || kt < 0) {
+                    root_tok_[idx] = tok;
+                    root_nxt_[idx] = nxt;
+                    return;
+                }
+                idx = (idx + 1) & kRootMask;
+            }
+            return;
+        }
+        State& s = states_[u];
+        if (s.tok0 == tok || s.tok0 < 0) { s.tok0 = tok; s.nxt0 = nxt; return; }
+        if (s.tok1 == tok || s.tok1 < 0) { s.tok1 = tok; s.nxt1 = nxt; return; }
+        for (int ei = s.edge_head; ei >= 0; ei = edges_[ei].prev) {
+            if (edges_[ei].tok == tok) { edges_[ei].nxt = nxt; return; }
+        }
+        const int nei = static_cast<int>(edges_.size());
+        edges_.push_back(Edge{tok, nxt, s.edge_head});
+        states_[u].edge_head = nei;
+    }
+
+    int last_ = 0;
+    int count_ = 0;
+    std::vector<State> states_;
+    std::vector<Edge> edges_;
+    std::vector<int32_t> root_tok_;
+    std::vector<int32_t> root_nxt_;
+};
+
+// ============================================================================
+// WorkspaceSymbolMatcher: O(1) TokenSuffixAutomaton + 131K-window session
+// suffix matcher + cross-subagent SharedSessionSymbolCorpus fallback.
 // ============================================================================
 struct WorkspaceSymbolMatcher {
     enum { kWin = 131072, kMask3 = 131071, kMask2 = 65535, kMask8 = 65535 };
@@ -351,6 +736,9 @@ struct WorkspaceSymbolMatcher {
     std::vector<int32_t> prev2;
     std::vector<int32_t> head8;
     std::vector<int32_t> prev8;
+    TokenSuffixAutomaton sam;
+    bool sam_enabled = true;
+    uint64_t mode_salt = 0ULL;
     bool enabled = false;
     int min_n = 4;
     int max_k = 7;
@@ -382,11 +770,16 @@ struct WorkspaceSymbolMatcher {
         return static_cast<uint32_t>((x ^ (x >> 32)) & kMask2);
     }
 
-    void init(const std::vector<int32_t>& prompt, bool en) {
+    void init(const std::vector<int32_t>& prompt, bool en, uint64_t salt = 0ULL) {
         enabled = en;
+        mode_salt = salt;
         hist.clear(); prev3.clear(); prev2.clear(); prev8.clear();
+        sam.clear();
         cooldown = 0; last_hit = 0; full_copy_streak = 0;
         if (!en) return;
+        if (const char* ns = std::getenv("NEFON_DSV41_NO_SAM_DRAFT"); ns && ns[0] == '1') {
+            sam_enabled = false;
+        }
         if (const char* mn = std::getenv("NEFON_DSV41_SUFFIX_MIN_N"); mn && mn[0] != '\0') {
             min_n = std::atoi(mn);
             if (min_n <= 0) { enabled = false; return; }
@@ -405,15 +798,24 @@ struct WorkspaceSymbolMatcher {
         head2.assign(kMask2 + 1, -1);
         head8.assign(kMask8 + 1, -1);
         const size_t start = (prompt.size() > static_cast<size_t>(kWin)) ? (prompt.size() - kWin) : 0;
-        const size_t cap = (prompt.size() - start) + 1024;
+        const size_t n_keep = prompt.size() - start;
+        const size_t cap = n_keep + 1024;
         hist.reserve(cap);
         prev3.reserve(cap);
         prev2.reserve(cap);
         prev8.reserve(cap);
-        for (size_t i = start; i < prompt.size(); ++i) push(prompt[i]);
+        const size_t sam_rel_start = (n_keep > static_cast<size_t>(TokenSuffixAutomaton::kMaxWindow - 2048))
+            ? (n_keep - static_cast<size_t>(TokenSuffixAutomaton::kMaxWindow - 2048))
+            : 0;
+        if (sam_enabled) {
+            sam.init((n_keep - sam_rel_start) + 1024);
+        }
+        for (size_t i = start; i < prompt.size(); ++i) {
+            push_internal(prompt[i], (i - start) >= sam_rel_start);
+        }
     }
 
-    void push(int32_t tok) {
+    void push_internal(int32_t tok, bool feed_sam) {
         if (!enabled) return;
         const int idx = static_cast<int>(hist.size());
         hist.push_back(tok);
@@ -435,6 +837,21 @@ struct WorkspaceSymbolMatcher {
             prev8[idx] = head8[b8];
             head8[b8] = idx;
         }
+        if (sam_enabled && feed_sam) {
+            if (sam.size_tokens() >= TokenSuffixAutomaton::kMaxWindow) {
+                // Rebuild SAM cleanly over trailing 16K tokens so active generation always stays in O(1) SAM window
+                const int keep = TokenSuffixAutomaton::kMaxWindow / 2;
+                const int s0 = std::max(0, static_cast<int>(hist.size()) - keep);
+                sam.init(static_cast<size_t>(keep + 2048));
+                for (int j = s0; j <= idx; ++j) sam.extend(hist[j], j);
+            } else {
+                sam.extend(tok, idx);
+            }
+        }
+    }
+
+    void push(int32_t tok) {
+        push_internal(tok, true);
     }
 
     void record_outcome(int drafted_k, int accepted_k, bool allow_wide) {
@@ -477,9 +894,18 @@ struct WorkspaceSymbolMatcher {
         const int eff_cap_k = effective_wide_k(allow_wide);
         const int want_k = std::min(eff_cap_k, max_rem);
 
-        // 0. O(1) 8-gram index lookup first: jumps directly past common 3-gram collisions (e.g. JSON/code boilerplate)
+        // 0a. V9-16: O(1) Online TokenSuffixAutomaton exact longest-suffix query (0 probe limit, 0 hash collisions!)
         int best_p = -1, best_len = 0;
-        if (n >= 8 && !head8.empty()) {
+        if (sam_enabled && sam.active()) {
+            int sp = -1, sl = 0;
+            if (sam.query_longest(hist, cur_tok, sp, sl) && sp >= 0 && sp < n - 1) {
+                best_p = sp;
+                best_len = sl;
+            }
+        }
+
+        // 0b. O(1) 8-gram index lookup over full 131K window (covers positions > 32K outside SAM window)
+        if (best_len < 16 && n >= 8 && !head8.empty()) {
             const uint32_t b8 = h8(&hist[n - 7], cur_tok);
             int probes = 0;
             for (int p = head8[b8]; p >= 7 && probes < 16; p = prev8[p], ++probes) {
@@ -580,7 +1006,10 @@ struct WorkspaceSymbolMatcher {
             for (int ci = 0; ci < n_cand; ++ci) {
                 if (win < 0 || cand_w[ci] > cand_w[win]) win = ci;
             }
-            if (win < 0 || tot_w <= 0.0f || cand_cnt[win] < 2 || (cand_w[win] / tot_w) < 0.78f) return 0;
+            if (win < 0 || tot_w <= 0.0f || cand_cnt[win] < 2 || (cand_w[win] / tot_w) < 0.78f) {
+                // 4. V9-16: Cross-subagent SharedSessionSymbolCorpus fallback (>= 5-token exact match, mode_salt isolated!)
+                return SharedSessionSymbolCorpus::global().draft(hist, cur_tok, eos_id, want_k, mode_salt, out, out_c, 5);
+            }
             best_p = cand_pos[win];
             best_len = cand_ml[win];
         }
