@@ -531,6 +531,48 @@ void exl3_splitk_reduce_wht128_kernel(
 //           between ks=0 and ks=1 WMMAs -> hides both global memory AND dequant/LDS latency!
 //         - At BM=128, each dequantized B tile is reused across 128 M-rows (2x less dequant ALU/FLOP!).
 // ============================================================================
+// ROCm/hrx-system#3582 bank-conflict-free v_wmma_f32_16x16x16_f16 for RDNA3/3.5 DB prefill.
+// Pins {C%4, (C+1)%4, A%4, B%4} to all-4 distinct VGPR banks:
+//   BM=128 (2x4 tile): C in v[0:63] (bank 0/1), A in v[66:81] (bank 2), B in v[83:98] (bank 3, ping-pong)
+//   BM=64  (1x4 tile): C in v[0:31] (bank 0/1), A in v[34:41] (bank 2), B in v[43:58] (bank 3, ping-pong)
+#define EXL3_DB_WMMA_BF_CASE(MVAL, NVAL, BSLOT, CR, AR, BR) \
+    if constexpr (MI == (MVAL) && NI == (NVAL) && B_SLOT == (BSLOT)) { \
+        asm("v_wmma_f32_16x16x16_f16 %0, %1, %2, %0" : "+{" CR "}"(c) : "{" AR "}"(a), "{" BR "}"(b)); \
+    }
+
+template <int BM_TILES, int MI, int NI, int B_SLOT>
+__device__ __forceinline__ wmma_fv8_t exl3_wmma_f16_f32_db_bank_free(
+    wmma_hv_t a, wmma_hv_t b, wmma_fv8_t c
+) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(NEFON_DISABLE_WMMA_BANK_COLOR) && ( \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
+    if constexpr (BM_TILES == 2) {
+        EXL3_DB_WMMA_BF_CASE(0, 0, 0, "v[0:7]",   "v[66:73]", "v[83:90]")
+        else EXL3_DB_WMMA_BF_CASE(0, 1, 1, "v[8:15]",  "v[66:73]", "v[91:98]")
+        else EXL3_DB_WMMA_BF_CASE(0, 2, 0, "v[16:23]", "v[66:73]", "v[83:90]")
+        else EXL3_DB_WMMA_BF_CASE(0, 3, 1, "v[24:31]", "v[66:73]", "v[91:98]")
+        else EXL3_DB_WMMA_BF_CASE(1, 0, 0, "v[32:39]", "v[74:81]", "v[83:90]")
+        else EXL3_DB_WMMA_BF_CASE(1, 1, 1, "v[40:47]", "v[74:81]", "v[91:98]")
+        else EXL3_DB_WMMA_BF_CASE(1, 2, 0, "v[48:55]", "v[74:81]", "v[83:90]")
+        else EXL3_DB_WMMA_BF_CASE(1, 3, 1, "v[56:63]", "v[74:81]", "v[91:98]")
+        else { c = wmma_f16_f32_16x16x16(a, b, c); }
+    } else if constexpr (BM_TILES == 1) {
+        EXL3_DB_WMMA_BF_CASE(0, 0, 0, "v[0:7]",   "v[34:41]", "v[43:50]")
+        else EXL3_DB_WMMA_BF_CASE(0, 1, 1, "v[8:15]",  "v[34:41]", "v[51:58]")
+        else EXL3_DB_WMMA_BF_CASE(0, 2, 0, "v[16:23]", "v[34:41]", "v[43:50]")
+        else EXL3_DB_WMMA_BF_CASE(0, 3, 1, "v[24:31]", "v[34:41]", "v[51:58]")
+        else { c = wmma_f16_f32_16x16x16(a, b, c); }
+    } else {
+        c = wmma_f16_f32_16x16x16(a, b, c);
+    }
+    return c;
+#else
+    return wmma_f16_f32_16x16x16(a, b, c);
+#endif
+}
+#undef EXL3_DB_WMMA_BF_CASE
+
 template <int K_BITS, int BM, bool OUT_FP32>
 __global__ __launch_bounds__(256)
 void exl3_prefill_gemm_hip_db_kernel(
@@ -750,14 +792,18 @@ void exl3_prefill_gemm_hip_db_kernel(
             for (int mi = 0; mi < BM_TILES; ++mi) {
                 fa[mi] = ld_wmma_hv(&smem.gemm.A[cur][mi * 64 + ar0][0], hi);
             }
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                const wmma_hv_t fb = ld_wmma_hv(&smem.gemm.B[cur][br0 + ni * 16][0], hi);
-                #pragma unroll
-                for (int mi = 0; mi < BM_TILES; ++mi) {
-                    wacc[mi][ni] = wmma_f16_f32_16x16x16(fa[mi], fb, wacc[mi][ni]);
-                }
-            }
+            wmma_hv_t fb0 = ld_wmma_hv(&smem.gemm.B[cur][br0 + 0][0], hi);
+            wmma_hv_t fb1 = ld_wmma_hv(&smem.gemm.B[cur][br0 + 16][0], hi);
+            wacc[0][0] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 0, 0, 0>(fa[0], fb0, wacc[0][0]);
+            if constexpr (BM_TILES > 1) wacc[1][0] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 1, 0, 0>(fa[1], fb0, wacc[1][0]);
+            fb0 = ld_wmma_hv(&smem.gemm.B[cur][br0 + 32][0], hi);
+            wacc[0][1] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 0, 1, 1>(fa[0], fb1, wacc[0][1]);
+            if constexpr (BM_TILES > 1) wacc[1][1] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 1, 1, 1>(fa[1], fb1, wacc[1][1]);
+            fb1 = ld_wmma_hv(&smem.gemm.B[cur][br0 + 48][0], hi);
+            wacc[0][2] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 0, 2, 0>(fa[0], fb0, wacc[0][2]);
+            if constexpr (BM_TILES > 1) wacc[1][2] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 1, 2, 0>(fa[1], fb0, wacc[1][2]);
+            wacc[0][3] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 0, 3, 1>(fa[0], fb1, wacc[0][3]);
+            if constexpr (BM_TILES > 1) wacc[1][3] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 1, 3, 1>(fa[1], fb1, wacc[1][3]);
         }
 
         // Stage C: Store A[nxt] + dequant B[nxt] into disjoint nxt buffer!
@@ -777,14 +823,18 @@ void exl3_prefill_gemm_hip_db_kernel(
             for (int mi = 0; mi < BM_TILES; ++mi) {
                 fa[mi] = ld_wmma_hv(&smem.gemm.A[cur][mi * 64 + ar0][16], hi);
             }
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                const wmma_hv_t fb = ld_wmma_hv(&smem.gemm.B[cur][br0 + ni * 16][16], hi);
-                #pragma unroll
-                for (int mi = 0; mi < BM_TILES; ++mi) {
-                    wacc[mi][ni] = wmma_f16_f32_16x16x16(fa[mi], fb, wacc[mi][ni]);
-                }
-            }
+            wmma_hv_t fb0 = ld_wmma_hv(&smem.gemm.B[cur][br0 + 0][16], hi);
+            wmma_hv_t fb1 = ld_wmma_hv(&smem.gemm.B[cur][br0 + 16][16], hi);
+            wacc[0][0] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 0, 0, 0>(fa[0], fb0, wacc[0][0]);
+            if constexpr (BM_TILES > 1) wacc[1][0] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 1, 0, 0>(fa[1], fb0, wacc[1][0]);
+            fb0 = ld_wmma_hv(&smem.gemm.B[cur][br0 + 32][16], hi);
+            wacc[0][1] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 0, 1, 1>(fa[0], fb1, wacc[0][1]);
+            if constexpr (BM_TILES > 1) wacc[1][1] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 1, 1, 1>(fa[1], fb1, wacc[1][1]);
+            fb1 = ld_wmma_hv(&smem.gemm.B[cur][br0 + 48][16], hi);
+            wacc[0][2] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 0, 2, 0>(fa[0], fb0, wacc[0][2]);
+            if constexpr (BM_TILES > 1) wacc[1][2] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 1, 2, 0>(fa[1], fb0, wacc[1][2]);
+            wacc[0][3] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 0, 3, 1>(fa[0], fb1, wacc[0][3]);
+            if constexpr (BM_TILES > 1) wacc[1][3] = exl3_wmma_f16_f32_db_bank_free<BM_TILES, 1, 3, 1>(fa[1], fb1, wacc[1][3]);
         }
         __syncthreads();
     }
