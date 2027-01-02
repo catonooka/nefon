@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -136,14 +137,18 @@ void launch_dsv41_sidecar_lora_add(
     const float* d_row_alphas,    // [M] optional per-row gate (0.0 => skip)
     bool use_silu,
     cudaStream_t stream,
-    bool b_transposed = false
+    bool b_transposed = false,
+    int r_begin = 0,
+    int r_end = -1,
+    cublasHandle_t cublas = nullptr,
+    int scratch_max_m = 0
 );
 
 // Apply Domain-Gated Multi-Head SiLU LoRA-MoE:
 //   g[m, 0..K-1] = softmax((x[m] @ W_route^T + b_route) / tau)
-//   y_f32[m, :] += (tp_scale * moe_scale * alpha_m) * sum_{k in [head_begin, head_end)} g[m,k] * (silu(x[m] @ A_k^T) @ B_k^T)
+//   y_f32[m, :] += (tp_scale * moe_scale * alpha_m) * sum_{j in [r_begin, r_end)} g[m, j/r_per_head] * (silu(x[m] @ A_j^T) @ B_j^T)
 // When `b_transposed` is true, `d_B_f16` has coalesced [K*r, H] row-major layout instead of [H, K*r].
-// Setting `head_begin`/`head_end` computes only a subset of heads (e.g. 1 head per TP4 rank before AllReduce).
+// Setting `r_begin`/`r_end` (or legacy `head_begin`/`head_end`) computes an arbitrary rank slice per TP4 rank before AllReduce.
 void launch_dsv41_sidecar_moe_lora_add(
     const half*  d_x_f16,         // [M, H] F16
     const half*  d_W_route_f16,   // [K, H] F16
@@ -163,7 +168,11 @@ void launch_dsv41_sidecar_moe_lora_add(
     uint32_t mask_head3_row_bits = 0u,
     bool b_transposed = false,
     int head_begin = 0,
-    int head_end = -1
+    int head_end = -1,
+    int r_begin = -1,
+    int r_end = -1,
+    cublasHandle_t cublas = nullptr,
+    int scratch_max_m = 0
 );
 
 // Apply Runtime Unbound Activation Subspace Orthogonalization on h [M, hc, H]:
@@ -190,7 +199,8 @@ void apply_dsv41_sidecar_ffn(
     const float* d_row_alphas,
     cudaStream_t stream,
     bool core_mask_head3_all = false,
-    uint32_t core_mask_head3_row_bits = 0u
+    uint32_t core_mask_head3_row_bits = 0u,
+    cublasHandle_t cublas = nullptr
 );
 
 // Helper: apply Unbound (Slot 1) orthogonal projection on h [M, hc, H] after FFN hc_post.

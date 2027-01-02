@@ -1,4 +1,5 @@
 #include "dsv41_sidecar.cuh"
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -298,6 +299,106 @@ int main() {
 
         cudaFree(d_mB_T);
         cudaFree(d_W); cudaFree(d_mb); cudaFree(d_mA); cudaFree(d_mB); cudaFree(d_gate); cudaFree(d_mid4); cudaFree(d_ym);
+    }
+
+    // Test 9 & 10: K=5 (Rtot=120) TP4 Arbitrary Rank-Slice Sharding ([0..30),[30..60),[60..90),[90..120))
+    // crossing head boundaries, for BOTH MT=4 Decode (M=6) AND cuBLAS FP16 TensorCore Prefill (M=128)!
+    {
+        const int K = 5, r_h = 24, Rtot = K * r_h; // 120
+        const int M5 = 128;
+        const float tau = 0.5f, sc_m = 0.8f;
+        std::vector<half> h_x5(M5 * H), h_W5(K * H), h_A5(Rtot * H), h_B5_T(Rtot * H);
+        std::vector<float> h_b5 = {0.10f, -0.15f, 0.05f, 0.25f, -0.05f};
+        for (size_t i = 0; i < h_x5.size(); ++i)   h_x5[i]   = __float2half_rn(0.02f * std::sin(0.013f * i + 0.1f));
+        for (size_t i = 0; i < h_W5.size(); ++i)   h_W5[i]   = __float2half_rn(0.03f * std::cos(0.007f * i - 0.2f));
+        for (size_t i = 0; i < h_A5.size(); ++i)   h_A5[i]   = __float2half_rn(0.035f * std::sin(0.011f * i + 0.4f));
+        for (size_t i = 0; i < h_B5_T.size(); ++i) h_B5_T[i] = __float2half_rn(0.03f * std::cos(0.009f * i + 0.7f));
+
+        half *d_x5 = nullptr, *d_W5 = nullptr, *d_A5 = nullptr, *d_B5_T = nullptr;
+        float *d_b5 = nullptr, *d_g5 = nullptr, *d_mid5 = nullptr, *d_y5 = nullptr;
+        cudaMalloc(&d_x5, h_x5.size() * sizeof(half));
+        cudaMalloc(&d_W5, h_W5.size() * sizeof(half));
+        cudaMalloc(&d_A5, h_A5.size() * sizeof(half));
+        cudaMalloc(&d_B5_T, h_B5_T.size() * sizeof(half));
+        cudaMalloc(&d_b5, h_b5.size() * sizeof(float));
+        cudaMalloc(&d_g5, M5 * K * sizeof(float));
+        cudaMalloc(&d_mid5, M5 * Dsv41SidecarSlot::kMaxRank * sizeof(float));
+        cudaMalloc(&d_y5, M5 * H * sizeof(float));
+        cudaMemcpy(d_x5, h_x5.data(), h_x5.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_W5, h_W5.data(), h_W5.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_A5, h_A5.data(), h_A5.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_B5_T, h_B5_T.data(), h_B5_T.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_b5, h_b5.data(), h_b5.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        // Compute FP64 reference for M=6 (MT4) and M=128 (cuBLAS TC)
+        auto compute_ref = [&](int M_cur) {
+            std::vector<double> ref(static_cast<size_t>(M_cur) * H, 0.0);
+            for (int m = 0; m < M_cur; ++m) {
+                double lg[5], mx = -1e30;
+                for (int kk = 0; kk < K; ++kk) {
+                    double dot = 0.0;
+                    for (int i = 0; i < H; ++i) dot += (double)__half2float(h_x5[m * H + i]) * (double)__half2float(h_W5[kk * H + i]);
+                    lg[kk] = (dot + h_b5[kk]) / tau;
+                    mx = std::max(mx, lg[kk]);
+                }
+                double ex[5], sm = 0.0;
+                for (int kk = 0; kk < K; ++kk) { ex[kk] = std::exp(lg[kk] - mx); sm += ex[kk]; }
+                double g[5];
+                for (int kk = 0; kk < K; ++kk) g[kk] = ex[kk] / sm;
+                std::vector<double> mid_ref(Rtot, 0.0);
+                for (int j = 0; j < Rtot; ++j) {
+                    double dot = 0.0;
+                    for (int i = 0; i < H; ++i) dot += (double)__half2float(h_x5[m * H + i]) * (double)__half2float(h_A5[j * H + i]);
+                    double act = dot / (1.0 + std::exp(-dot));
+                    mid_ref[j] = act * g[j / r_h] * sc_m;
+                }
+                for (int j = 0; j < Rtot; ++j) {
+                    for (int i = 0; i < H; ++i) ref[m * H + i] += mid_ref[j] * (double)__half2float(h_B5_T[j * H + i]);
+                }
+            }
+            return ref;
+        };
+
+        // Test 9: MT=4 Decode (M=6), 4 disjoint 30-rank slices crossing head boundaries!
+        const int M_dec = 6;
+        cudaMemset(d_y5, 0, M_dec * H * sizeof(float));
+        for (int rr = 0; rr < 4; ++rr) {
+            launch_dsv41_sidecar_moe_lora_add(
+                d_x5, d_W5, d_b5, d_A5, d_B5_T, d_g5, d_mid5, d_y5,
+                M_dec, H, K, r_h, tau, sc_m, 1.0f, nullptr, 0,
+                false, 0u, true, 0, -1, rr * 30, (rr + 1) * 30, nullptr, M5);
+        }
+        cudaDeviceSynchronize();
+        std::vector<float> got_dec(M_dec * H);
+        cudaMemcpy(got_dec.data(), d_y5, M_dec * H * sizeof(float), cudaMemcpyDeviceToHost);
+        auto ref_dec = compute_ref(M_dec);
+        double max_err_dec = 0.0;
+        for (size_t i = 0; i < got_dec.size(); ++i) max_err_dec = std::max(max_err_dec, std::fabs(got_dec[i] - ref_dec[i]));
+        std::printf("[test_dsv41_sidecar] K=5 (R=120) MT=4 Sharded Decode (M=%d) max_err=%.3e\n", M_dec, max_err_dec);
+        check(max_err_dec < 1e-4, "K=5 R=120 TP4 Rank-Sliced MT=4 Decode matches FP64 reference (<1e-4)");
+
+        // Test 10: cuBLAS FP16 TensorCore Prefill (M=128), 4 disjoint 30-rank slices!
+        cublasHandle_t cublas = nullptr;
+        cublasCreate(&cublas);
+        cudaMemset(d_y5, 0, M5 * H * sizeof(float));
+        for (int rr = 0; rr < 4; ++rr) {
+            launch_dsv41_sidecar_moe_lora_add(
+                d_x5, d_W5, d_b5, d_A5, d_B5_T, d_g5, d_mid5, d_y5,
+                M5, H, K, r_h, tau, sc_m, 1.0f, nullptr, 0,
+                false, 0u, true, 0, -1, rr * 30, (rr + 1) * 30, cublas, M5);
+        }
+        cudaDeviceSynchronize();
+        std::vector<float> got_pf(M5 * H);
+        cudaMemcpy(got_pf.data(), d_y5, M5 * H * sizeof(float), cudaMemcpyDeviceToHost);
+        auto ref_pf = compute_ref(M5);
+        double max_err_pf = 0.0;
+        for (size_t i = 0; i < got_pf.size(); ++i) max_err_pf = std::max(max_err_pf, std::fabs(got_pf[i] - ref_pf[i]));
+        std::printf("[test_dsv41_sidecar] K=5 (R=120) cuBLAS TC Sharded Prefill (M=%d) max_err=%.3e\n", M5, max_err_pf);
+        check(max_err_pf < 1e-3, "K=5 R=120 TP4 Rank-Sliced cuBLAS TC Prefill matches FP64 reference (<1e-3)");
+        cublasDestroy(cublas);
+
+        cudaFree(d_x5); cudaFree(d_W5); cudaFree(d_A5); cudaFree(d_B5_T);
+        cudaFree(d_b5); cudaFree(d_g5); cudaFree(d_mid5); cudaFree(d_y5);
     }
 
     cudaFree(d_x); cudaFree(d_A); cudaFree(d_B); cudaFree(d_mid); cudaFree(d_y); cudaFree(d_a);

@@ -2,6 +2,7 @@
 #include "safetensors_loader.hpp"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,38 @@ inline void sc_cuda_check(cudaError_t err, const char* file, int line) {
     }
 }
 #define SC_CUDA_CHECK(x) sc_cuda_check((x), __FILE__, __LINE__)
+
+inline void sc_cublas_check(cublasStatus_t st, const char* file, int line) {
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error(
+            std::string("Dsv41Sidecar cuBLAS error at ") + file + ":" + std::to_string(line) +
+            ": status=" + std::to_string(static_cast<int>(st)));
+    }
+}
+#define SC_CUBLAS_CHECK(x) sc_cublas_check((x), __FILE__, __LINE__)
+
+// Partition total rank Rtot into 4 disjoint TP4 slices [r_begin, r_end).
+// Respects optional NEFON_DSV41_SIDECAR_WEIGHTS=w0,w1,w2,w3 (default 25,25,25,25).
+inline void split_sidecar_rank_slice(int Rtot, int rank, int& r_begin, int& r_end) {
+    static const struct SidecarWeights {
+        int w[4] = {25, 25, 25, 25};
+        int sum = 100;
+        SidecarWeights() {
+            if (const char* ew = std::getenv("NEFON_DSV41_SIDECAR_WEIGHTS"); ew && ew[0]) {
+                int a = 0, b = 0, c = 0, d = 0;
+                if (std::sscanf(ew, "%d,%d,%d,%d", &a, &b, &c, &d) == 4 &&
+                    a >= 0 && b >= 0 && c >= 0 && d >= 0 && (a + b + c + d) > 0) {
+                    w[0] = a; w[1] = b; w[2] = c; w[3] = d;
+                    sum = a + b + c + d;
+                }
+            }
+        }
+    } sw;
+    int pref = 0;
+    for (int i = 0; i < rank; ++i) pref += sw.w[i];
+    r_begin = (Rtot * pref) / sw.sum;
+    r_end   = (Rtot * (pref + sw.w[rank])) / sw.sum;
+}
 
 inline float bf16_to_f32_host(uint16_t u) {
     uint32_t bits = static_cast<uint32_t>(u) << 16;
@@ -314,6 +347,337 @@ __global__ void k_dsv41_sidecar_lora_up_T(
     cur.x += s0;
     cur.y += s1;
     y2[h2] = cur;
+}
+
+// M-tiled (MT=4) Router Gate for M=2..32 (reads W[k, :] once per 4 tokens -> 4x less DRAM traffic, CUDA-Graph safe)
+// Grid: (1, (M + 3) / 4), Block: 256 (8 warps)
+__global__ void k_dsv41_sidecar_moe_gate_mt4(
+    const half*  __restrict__ x,         // [M, H]
+    const half*  __restrict__ W,         // [K, H]
+    const float* __restrict__ b,         // [K] nullable
+    float* __restrict__ g_out,           // [M, K]
+    int M, int H, int K, float inv_tau,
+    bool mask_head3_all,
+    uint32_t mask_head3_row_bits
+) {
+    const int m0 = blockIdx.y * 4;
+    if (m0 >= M) return;
+    const int mt = (m0 + 4 <= M) ? 4 : (M - m0);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    __shared__ float smem[4][8];
+    __shared__ float s_logits[4][Dsv41SidecarSlot::kMaxMoeK];
+
+    const half* xrow[4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        xrow[t] = (t < mt) ? (x + static_cast<size_t>(m0 + t) * H) : nullptr;
+    }
+
+    for (int k = 0; k < K; ++k) {
+        const half* wrow = W + static_cast<size_t>(k) * H;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if ((H & 7) == 0) {
+            const int vec_n = H >> 3;
+            const uint4* wv = reinterpret_cast<const uint4*>(wrow);
+            for (int i = threadIdx.x; i < vec_n; i += blockDim.x) {
+                const uint4 w8 = __ldg(wv + i);
+                const half2* wh = reinterpret_cast<const half2*>(&w8);
+                float2 wf[4];
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) wf[u] = __half22float2(wh[u]);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < mt) {
+                        const uint4 x8 = __ldg(reinterpret_cast<const uint4*>(xrow[t]) + i);
+                        const half2* xh = reinterpret_cast<const half2*>(&x8);
+                        #pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            float2 xf = __half22float2(xh[u]);
+                            acc[t] += xf.x * wf[u].x + xf.y * wf[u].y;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int i = threadIdx.x; i < H; i += blockDim.x) {
+                const float wf = __half2float(wrow[i]);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < mt) acc[t] += __half2float(xrow[t][i]) * wf;
+                }
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            acc[t] = warp_reduce_sum(acc[t]);
+            if (lane == 0) smem[t][warp] = acc[t];
+        }
+        __syncthreads();
+        if (warp < mt) {
+            float v = (lane < 8) ? smem[warp][lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0) {
+                const int m = m0 + warp;
+                const bool drop_h3 = (K >= 4) && (k == 3) && (mask_head3_all || (m < 32 && (((mask_head3_row_bits >> m) & 1u) != 0u)));
+                s_logits[warp][k] = drop_h3 ? -1e30f : ((v + (b ? b[k] : 0.0f)) * inv_tau);
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x < mt) {
+        const int t = threadIdx.x;
+        const int m = m0 + t;
+        const bool drop_h3 = (K >= 4) && (mask_head3_all || (m < 32 && (((mask_head3_row_bits >> m) & 1u) != 0u)));
+        float mx = -1e30f;
+        for (int k = 0; k < K; ++k) {
+            if (!(drop_h3 && k == 3)) mx = fmaxf(mx, s_logits[t][k]);
+        }
+        float denom = 0.0f;
+        float ex[Dsv41SidecarSlot::kMaxMoeK];
+        for (int k = 0; k < K; ++k) {
+            if (drop_h3 && k == 3) ex[k] = 0.0f;
+            else { ex[k] = expf(s_logits[t][k] - mx); denom += ex[k]; }
+        }
+        const float inv_d = 1.0f / fmaxf(denom, 1e-12f);
+        for (int k = 0; k < K; ++k) {
+            g_out[static_cast<size_t>(m) * K + k] = ex[k] * inv_d;
+        }
+    }
+}
+
+// M-tiled (MT=4) Down-projection for M=2..32 (reads A[j, :] once per 4 tokens -> 4x less DRAM traffic, CUDA-Graph safe)
+// Grid: (r_slice, (M + 3) / 4), Block: 256 (8 warps)
+__global__ void k_dsv41_sidecar_lora_down_mt4(
+    const half* __restrict__ x,          // [M, H]
+    const half* __restrict__ A,          // [r_total, H]
+    float* __restrict__ mid,             // [M, r_slice]
+    int M, int H, int r_slice, int r_offset,
+    float combined_scale,
+    float scalar_alpha,
+    const float* __restrict__ row_alphas,
+    bool use_silu,
+    const float* __restrict__ moe_gates, // [M, moe_K] optional
+    int moe_K,
+    int moe_r_per_head
+) {
+    const int jl = blockIdx.x;
+    const int m0 = blockIdx.y * 4;
+    if (jl >= r_slice || m0 >= M) return;
+    const int mt = (m0 + 4 <= M) ? 4 : (M - m0);
+    const int j = r_offset + jl;
+
+    float alphas[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool any_active = false;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t < mt) {
+            alphas[t] = row_alphas ? row_alphas[m0 + t] : scalar_alpha;
+            if (alphas[t] > 0.0f) any_active = true;
+        }
+    }
+    if (!any_active) {
+        if (threadIdx.x < mt) mid[static_cast<size_t>(m0 + threadIdx.x) * r_slice + jl] = 0.0f;
+        return;
+    }
+
+    const half* arow = A + static_cast<size_t>(j) * H;
+    const half* xrow[4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        xrow[t] = (t < mt && alphas[t] > 0.0f) ? (x + static_cast<size_t>(m0 + t) * H) : nullptr;
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if ((H & 7) == 0) {
+        const int vec_n = H >> 3;
+        const uint4* av = reinterpret_cast<const uint4*>(arow);
+        for (int i = threadIdx.x; i < vec_n; i += blockDim.x) {
+            const uint4 a8 = __ldg(av + i);
+            const half2* ah = reinterpret_cast<const half2*>(&a8);
+            float2 af[4];
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) af[u] = __half22float2(ah[u]);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (xrow[t]) {
+                    const uint4 x8 = __ldg(reinterpret_cast<const uint4*>(xrow[t]) + i);
+                    const half2* xh = reinterpret_cast<const half2*>(&x8);
+                    #pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        float2 xf = __half22float2(xh[u]);
+                        acc[t] += xf.x * af[u].x + xf.y * af[u].y;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int i = threadIdx.x; i < H; i += blockDim.x) {
+            const float af = __half2float(arow[i]);
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (xrow[t]) acc[t] += __half2float(xrow[t][i]) * af;
+            }
+        }
+    }
+
+    __shared__ float smem[4][8];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        acc[t] = warp_reduce_sum(acc[t]);
+        if (lane == 0) smem[t][warp] = acc[t];
+    }
+    __syncthreads();
+    if (warp < mt) {
+        float v = (lane < 8) ? smem[warp][lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) {
+            const int m = m0 + warp;
+            if (alphas[warp] <= 0.0f) {
+                mid[static_cast<size_t>(m) * r_slice + jl] = 0.0f;
+            } else {
+                if (use_silu) v = v / (1.0f + expf(-v));
+                float gmul = 1.0f;
+                if (moe_gates && moe_K > 0 && moe_r_per_head > 0) {
+                    const int hk = j / moe_r_per_head;
+                    gmul = moe_gates[static_cast<size_t>(m) * moe_K + hk];
+                }
+                mid[static_cast<size_t>(m) * r_slice + jl] = v * combined_scale * alphas[warp] * gmul;
+            }
+        }
+    }
+}
+
+// M-tiled (MT=4) Coalesced Up-projection for M=2..32 (reads B_T once per 4 tokens -> 4x less DRAM traffic, CUDA-Graph safe)
+// Grid: (((H >> 1) + 255) / 256, (M + 3) / 4), Block: 256
+__global__ void k_dsv41_sidecar_lora_up_T_mt4(
+    const float* __restrict__ mid,       // [M, r_slice]
+    const half*  __restrict__ B_T,       // [r_total, H]
+    float* __restrict__ y,               // [M, H]
+    int M, int H, int r_slice, int r_offset,
+    float scalar_alpha,
+    const float* __restrict__ row_alphas
+) {
+    const int h2 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m0 = blockIdx.y * 4;
+    const int H2 = H >> 1;
+    if (h2 >= H2 || m0 >= M) return;
+    const int mt = (m0 + 4 <= M) ? 4 : (M - m0);
+
+    float alphas[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool any_active = false;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t < mt) {
+            alphas[t] = row_alphas ? row_alphas[m0 + t] : scalar_alpha;
+            if (alphas[t] > 0.0f) any_active = true;
+        }
+    }
+    if (!any_active) return;
+
+    __shared__ float s_mid[4][Dsv41SidecarSlot::kMaxRank];
+    const int total_m = mt * r_slice;
+    for (int idx = threadIdx.x; idx < total_m; idx += blockDim.x) {
+        const int t = idx / r_slice;
+        const int jl = idx - t * r_slice;
+        s_mid[t][jl] = mid[static_cast<size_t>(m0 + t) * r_slice + jl];
+    }
+    __syncthreads();
+
+    const half2* bt2 = reinterpret_cast<const half2*>(B_T + static_cast<size_t>(r_offset) * H) + h2;
+    float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int jl = 0; jl < r_slice; ++jl) {
+        const float2 bv = __half22float2(__ldg(bt2 + static_cast<size_t>(jl) * H2));
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if (t < mt) {
+                const float w = s_mid[t][jl];
+                s0[t] += w * bv.x;
+                s1[t] += w * bv.y;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        if (t < mt && alphas[t] > 0.0f) {
+            float2* y2 = reinterpret_cast<float2*>(y + static_cast<size_t>(m0 + t) * H);
+            float2 cur = y2[h2];
+            cur.x += s0[t];
+            cur.y += s1[t];
+            y2[h2] = cur;
+        }
+    }
+}
+
+// Prefill cuBLAS TC helper 1: in-place softmax on d_gate_f32 [M, K] after cuBLAS (x @ W^T).
+// Grid: ((M + 255) / 256), Block: 256
+__global__ void k_dsv41_sidecar_moe_gate_softmax(
+    float* __restrict__ g_io,            // [M, K] raw dot logits -> softmax weights
+    const float* __restrict__ b,         // [K] nullable
+    int M, int K, float inv_tau,
+    bool mask_head3_all,
+    uint32_t mask_head3_row_bits,
+    int m_global_offset
+) {
+    const int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M) return;
+    const int mg = m_global_offset + m;
+    const bool drop_h3 = (K >= 4) && (mask_head3_all || (mg < 32 && (((mask_head3_row_bits >> mg) & 1u) != 0u)));
+    float* row = g_io + static_cast<size_t>(m) * K;
+    float logits[Dsv41SidecarSlot::kMaxMoeK];
+    float mx = -1e30f;
+    for (int k = 0; k < K; ++k) {
+        if (drop_h3 && k == 3) {
+            logits[k] = -1e30f;
+        } else {
+            logits[k] = (row[k] + (b ? b[k] : 0.0f)) * inv_tau;
+            mx = fmaxf(mx, logits[k]);
+        }
+    }
+    float denom = 0.0f;
+    float ex[Dsv41SidecarSlot::kMaxMoeK];
+    for (int k = 0; k < K; ++k) {
+        if (drop_h3 && k == 3) ex[k] = 0.0f;
+        else { ex[k] = expf(logits[k] - mx); denom += ex[k]; }
+    }
+    const float inv_d = 1.0f / fmaxf(denom, 1e-12f);
+    for (int k = 0; k < K; ++k) row[k] = ex[k] * inv_d;
+}
+
+// Prefill cuBLAS TC helper 2: apply SiLU + per-row alpha + MoE gate on raw mid_f32 [mc, r_slice] -> mid_f16 [mc, r_slice].
+// Note: combined_scale is passed via cuBLAS Up-projection alpha to maximize FP16 dynamic range!
+__global__ void k_dsv41_sidecar_mid_act_pack(
+    const float* __restrict__ mid_f32,   // [mc, r_slice]
+    half* __restrict__ mid_f16,          // [mc, r_slice]
+    int mc, int r_slice, int r_offset,
+    float scalar_alpha,
+    const float* __restrict__ row_alphas,// [mc] nullable
+    bool use_silu,
+    const float* __restrict__ moe_gates, // [mc, moe_K] nullable
+    int moe_K,
+    int moe_r_per_head
+) {
+    const size_t total = static_cast<size_t>(mc) * r_slice;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int m = static_cast<int>(idx / r_slice);
+    const int jl = static_cast<int>(idx - static_cast<size_t>(m) * r_slice);
+    const float a = row_alphas ? row_alphas[m] : scalar_alpha;
+    if (a <= 0.0f) {
+        mid_f16[idx] = __float2half_rn(0.0f);
+        return;
+    }
+    float v = mid_f32[idx];
+    if (use_silu) v = v / (1.0f + expf(-v));
+    float gmul = 1.0f;
+    if (moe_gates && moe_K > 0 && moe_r_per_head > 0) {
+        const int hk = (r_offset + jl) / moe_r_per_head;
+        gmul = moe_gates[static_cast<size_t>(m) * moe_K + hk];
+    }
+    mid_f16[idx] = __float2half_rn(v * a * gmul);
 }
 
 // Runtime Unbound Activation Subspace Orthogonalization:
@@ -631,18 +995,77 @@ void launch_dsv41_sidecar_lora_add(
     float* d_mid_f32, float* d_y_f32,
     int M, int H, int r,
     float combined_scale, float scalar_alpha, const float* d_row_alphas,
-    bool use_silu, cudaStream_t stream, bool b_transposed
+    bool use_silu, cudaStream_t stream, bool b_transposed,
+    int r_begin, int r_end, cublasHandle_t cublas, int scratch_max_m
 ) {
     if (M <= 0 || r <= 0 || (!d_row_alphas && scalar_alpha <= 0.0f)) return;
-    k_dsv41_sidecar_lora_down<<<dim3(r, M), 256, 0, stream>>>(
-        d_x_f16, d_A_f16, d_mid_f32, M, H, r, 0, combined_scale, scalar_alpha, d_row_alphas, use_silu,
+    const int rb = std::max(0, r_begin);
+    const int re = (r_end < 0 || r_end > r) ? r : r_end;
+    const int r_sl = re - rb;
+    if (r_sl <= 0) return;
+
+    // Fast Path 1: Prefill cuBLAS FP16 TensorCore GEMM (M > 32, zero extra VRAM, 100%+ lossless FP32 accum)
+    if (M > 32 && cublas != nullptr && b_transposed && scratch_max_m > 0) {
+        const size_t cap_f32 = static_cast<size_t>(scratch_max_m) * Dsv41SidecarSlot::kMaxRank;
+        // Each chunk needs aligned_f32 + ceil(mc*r_sl/2) floats inside d_mid_f32
+        int mc_max = static_cast<int>(((cap_f32 > 32 ? cap_f32 - 32 : 0) * 2) / (3 * static_cast<size_t>(r_sl)));
+        mc_max = std::max(32, (mc_max / 16) * 16);
+        SC_CUBLAS_CHECK(cublasSetStream(cublas, stream));
+        const float one = 1.0f, zero = 0.0f;
+        for (int m0 = 0; m0 < M; m0 += mc_max) {
+            const int mc = std::min(mc_max, M - m0);
+            const size_t mid_elems = static_cast<size_t>(mc) * r_sl;
+            const size_t mid_f32_aligned = (mid_elems + 7u) & ~7u;
+            half* d_mid_f16 = reinterpret_cast<half*>(d_mid_f32 + mid_f32_aligned);
+            const half* x_sub = d_x_f16 + static_cast<size_t>(m0) * H;
+            float* y_sub = d_y_f32 + static_cast<size_t>(m0) * H;
+            const float* a_sub = d_row_alphas ? (d_row_alphas + m0) : nullptr;
+            // Down: mid_f32[mc, r_sl] = x_sub[mc, H] @ A_slice^T[H, r_sl]
+            SC_CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                r_sl, mc, H, &one,
+                d_A_f16 + static_cast<size_t>(rb) * H, CUDA_R_16F, H,
+                x_sub, CUDA_R_16F, H,
+                &zero, d_mid_f32, CUDA_R_32F, r_sl,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            // Act + row_alpha + F32->F16 pack
+            k_dsv41_sidecar_mid_act_pack<<<static_cast<unsigned>((mid_elems + 255) / 256), 256, 0, stream>>>(
+                d_mid_f32, d_mid_f16, mc, r_sl, rb, scalar_alpha, a_sub, use_silu, nullptr, 0, 0);
+            // Up: y_sub[mc, H] += combined_scale * (mid_f16[mc, r_sl] @ B_T_slice[r_sl, H])
+            SC_CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                H, mc, r_sl, &combined_scale,
+                d_B_f16 + static_cast<size_t>(rb) * H, CUDA_R_16F, H,
+                d_mid_f16, CUDA_R_16F, r_sl,
+                &one, y_sub, CUDA_R_32F, H,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        SC_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
+    // Fast Path 2: M-tiled (MT=4) Decode Kernels for M >= 2 (CUDA-Graph safe, 4x less weight DRAM reads)
+    if (M >= 2 && b_transposed && (H & 1) == 0) {
+        const int g_mt = (M + 3) / 4;
+        k_dsv41_sidecar_lora_down_mt4<<<dim3(r_sl, g_mt), 256, 0, stream>>>(
+            d_x_f16, d_A_f16, d_mid_f32, M, H, r_sl, rb, combined_scale, scalar_alpha, d_row_alphas, use_silu,
+            nullptr, 0, 0);
+        k_dsv41_sidecar_lora_up_T_mt4<<<dim3(((H >> 1) + 255) / 256, g_mt), 256, 0, stream>>>(
+            d_mid_f32, d_B_f16, d_y_f32, M, H, r_sl, rb, scalar_alpha, d_row_alphas);
+        SC_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
+    // Path 3: M=1 or legacy non-transposed [H, r] layout
+    k_dsv41_sidecar_lora_down<<<dim3(r_sl, M), 256, 0, stream>>>(
+        d_x_f16, d_A_f16, d_mid_f32, M, H, r_sl, rb, combined_scale, scalar_alpha, d_row_alphas, use_silu,
         nullptr, 0, 0);
     if (b_transposed && (H & 1) == 0) {
         k_dsv41_sidecar_lora_up_T<<<dim3(((H >> 1) + 255) / 256, M), 256, 0, stream>>>(
-            d_mid_f32, d_B_f16, d_y_f32, M, H, r, 0, scalar_alpha, d_row_alphas);
+            d_mid_f32, d_B_f16, d_y_f32, M, H, r_sl, rb, scalar_alpha, d_row_alphas);
     } else {
         k_dsv41_sidecar_lora_up<<<dim3((H + 255) / 256, M), 256, 0, stream>>>(
-            d_mid_f32, d_B_f16, d_y_f32, M, H, r, r, 0, scalar_alpha, d_row_alphas);
+            d_mid_f32, d_B_f16, d_y_f32, M, H, r, r_sl, rb, scalar_alpha, d_row_alphas);
     }
     SC_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -666,18 +1089,99 @@ void launch_dsv41_sidecar_moe_lora_add(
     uint32_t mask_head3_row_bits,
     bool b_transposed,
     int head_begin,
-    int head_end
+    int head_end,
+    int r_begin,
+    int r_end,
+    cublasHandle_t cublas,
+    int scratch_max_m
 ) {
     const int Rtot = K * r_per_head;
     if (M <= 0 || H <= 0 || K <= 0 || K > Dsv41SidecarSlot::kMaxMoeK || Rtot <= 0 || Rtot > Dsv41SidecarSlot::kMaxRank) return;
     if (d_row_alphas == nullptr && scalar_alpha <= 0.0f) return;
-    const int hb = std::max(0, head_begin);
-    const int he = (head_end < 0 || head_end > K) ? K : head_end;
-    if (hb >= he) return;
-    const int r_off = hb * r_per_head;
-    const int r_sl  = (he - hb) * r_per_head;
+
+    int r_off = 0, r_sl = 0;
+    if (r_begin >= 0) {
+        const int rb = std::min(Rtot, r_begin);
+        const int re = (r_end < 0 || r_end > Rtot) ? Rtot : r_end;
+        if (rb >= re) return;
+        r_off = rb;
+        r_sl  = re - rb;
+    } else {
+        const int hb = std::max(0, head_begin);
+        const int he = (head_end < 0 || head_end > K) ? K : head_end;
+        if (hb >= he) return;
+        r_off = hb * r_per_head;
+        r_sl  = (he - hb) * r_per_head;
+    }
+    const float inv_tau = 1.0f / fmaxf(tau, 1e-4f);
+
+    // Fast Path 1: Prefill cuBLAS FP16 TensorCore GEMM (M > 32, zero extra VRAM)
+    if (M > 32 && cublas != nullptr && b_transposed && scratch_max_m > 0) {
+        const size_t cap_f32 = static_cast<size_t>(scratch_max_m) * Dsv41SidecarSlot::kMaxRank;
+        int mc_max = static_cast<int>(((cap_f32 > 32 ? cap_f32 - 32 : 0) * 2) / (3 * static_cast<size_t>(r_sl)));
+        mc_max = std::min(scratch_max_m, std::max(32, (mc_max / 16) * 16));
+        SC_CUBLAS_CHECK(cublasSetStream(cublas, stream));
+        const float one = 1.0f, zero = 0.0f;
+        for (int m0 = 0; m0 < M; m0 += mc_max) {
+            const int mc = std::min(mc_max, M - m0);
+            const size_t mid_elems = static_cast<size_t>(mc) * r_sl;
+            const size_t mid_f32_aligned = (mid_elems + 7u) & ~7u;
+            half* d_mid_f16 = reinterpret_cast<half*>(d_mid_f32 + mid_f32_aligned);
+            const half* x_sub = d_x_f16 + static_cast<size_t>(m0) * H;
+            float* y_sub = d_y_f32 + static_cast<size_t>(m0) * H;
+            const float* a_sub = d_row_alphas ? (d_row_alphas + m0) : nullptr;
+            // Gate: d_gate_f32[mc, K] = x_sub[mc, H] @ W_route^T[H, K], then softmax in-place
+            SC_CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                K, mc, H, &one,
+                d_W_route_f16, CUDA_R_16F, H,
+                x_sub, CUDA_R_16F, H,
+                &zero, d_gate_f32, CUDA_R_32F, K,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            k_dsv41_sidecar_moe_gate_softmax<<<(mc + 255) / 256, 256, 0, stream>>>(
+                d_gate_f32, d_b_route_f32, mc, K, inv_tau, mask_head3_all, mask_head3_row_bits, m0);
+            // Down: mid_f32[mc, r_sl] = x_sub[mc, H] @ A_slice^T[H, r_sl]
+            SC_CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                r_sl, mc, H, &one,
+                d_A_f16 + static_cast<size_t>(r_off) * H, CUDA_R_16F, H,
+                x_sub, CUDA_R_16F, H,
+                &zero, d_mid_f32, CUDA_R_32F, r_sl,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            // SiLU + moe_gate + row_alpha + F32->F16 pack
+            k_dsv41_sidecar_mid_act_pack<<<static_cast<unsigned>((mid_elems + 255) / 256), 256, 0, stream>>>(
+                d_mid_f32, d_mid_f16, mc, r_sl, r_off, scalar_alpha, a_sub, true, d_gate_f32, K, r_per_head);
+            // Up: y_sub[mc, H] += combined_scale * (mid_f16[mc, r_sl] @ B_T_slice[r_sl, H])
+            SC_CUBLAS_CHECK(cublasGemmEx(
+                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                H, mc, r_sl, &combined_scale,
+                d_B_f16 + static_cast<size_t>(r_off) * H, CUDA_R_16F, H,
+                d_mid_f16, CUDA_R_16F, r_sl,
+                &one, y_sub, CUDA_R_32F, H,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        SC_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
+    // Fast Path 2: M-tiled (MT=4) Decode Kernels for M >= 2 (CUDA-Graph safe, 4x less weight DRAM reads)
+    if (M >= 2 && b_transposed && (H & 1) == 0) {
+        const int g_mt = (M + 3) / 4;
+        k_dsv41_sidecar_moe_gate_mt4<<<dim3(1, g_mt), 256, 0, stream>>>(
+            d_x_f16, d_W_route_f16, d_b_route_f32, d_gate_f32, M, H, K, inv_tau,
+            mask_head3_all, mask_head3_row_bits);
+        k_dsv41_sidecar_lora_down_mt4<<<dim3(r_sl, g_mt), 256, 0, stream>>>(
+            d_x_f16, d_A_f16, d_mid_f32, M, H, r_sl, r_off, combined_scale, scalar_alpha, d_row_alphas, true,
+            d_gate_f32, K, r_per_head);
+        k_dsv41_sidecar_lora_up_T_mt4<<<dim3(((H >> 1) + 255) / 256, g_mt), 256, 0, stream>>>(
+            d_mid_f32, d_B_f16, d_y_f32, M, H, r_sl, r_off, scalar_alpha, d_row_alphas);
+        SC_CUDA_CHECK(cudaPeekAtLastError());
+        return;
+    }
+
+    // Path 3: M=1 or legacy non-transposed [H, Rtot] layout
     k_dsv41_sidecar_moe_gate<<<dim3(1, M), 256, 0, stream>>>(
-        d_x_f16, d_W_route_f16, d_b_route_f32, d_gate_f32, M, H, K, 1.0f / fmaxf(tau, 1e-4f),
+        d_x_f16, d_W_route_f16, d_b_route_f32, d_gate_f32, M, H, K, inv_tau,
         mask_head3_all, mask_head3_row_bits);
     k_dsv41_sidecar_lora_down<<<dim3(r_sl, M), 256, 0, stream>>>(
         d_x_f16, d_A_f16, d_mid_f32, M, H, r_sl, r_off, combined_scale, scalar_alpha, d_row_alphas, true,
@@ -714,59 +1218,51 @@ void apply_dsv41_sidecar_ffn(
     const float* d_row_alphas,
     cudaStream_t stream,
     bool core_mask_head3_all,
-    uint32_t core_mask_head3_row_bits
+    uint32_t core_mask_head3_row_bits,
+    cublasHandle_t cublas
 ) {
-    static const bool shard_moe4 = !(std::getenv("NEFON_DSV41_SIDECAR_SHARD") && std::getenv("NEFON_DSV41_SIDECAR_SHARD")[0] == '0');
-    if (const auto* cl = core.layer_dev(rank, li)) {
-        if (cl->ffn_A && cl->ffn_B && cl->ffn_r > 0) {
+    // Generalized Lossless TP4 Rank-Slice Sharding across ANY K (K=1..6) and ANY ffn_lora/mlp_lora!
+    // Each rank computes a disjoint rank slice [r_begin, r_end) with scale=1.0 -> AllReduce sums all ranks
+    // identically while cutting sidecar compute & DRAM traffic by ~4x on every rank (e.g. K=5 Rtot=120 -> 30/GPU)!
+    static const bool shard_tp4 = !(std::getenv("NEFON_DSV41_SIDECAR_SHARD") && std::getenv("NEFON_DSV41_SIDECAR_SHARD")[0] == '0');
+    auto run_slot = [&](const Dsv41SidecarSlot& slot, float scalar_alpha, const float* row_alphas,
+                        bool mask_h3_all, uint32_t mask_h3_bits) {
+        const auto* ld = slot.layer_dev(rank, li);
+        if (!ld) return;
+        const bool can_shard = shard_tp4 && (slot.num_ranks == 4) && (rank >= 0 && rank < 4) &&
+                               (std::fabs(tp_inv - 0.25f) < 1e-5f);
+        if (ld->ffn_A && ld->ffn_B && ld->ffn_r > 0) {
+            int rb = 0, re = ld->ffn_r;
+            if (can_shard) split_sidecar_rank_slice(ld->ffn_r, rank, rb, re);
             launch_dsv41_sidecar_lora_add(
-                d_x_f16, cl->ffn_A, cl->ffn_B, core.mid_scratch(rank), d_y_f32,
-                M, H, cl->ffn_r, tp_inv * cl->ffn_scale, 1.0f, nullptr, false, stream, true);
+                d_x_f16, ld->ffn_A, ld->ffn_B, slot.mid_scratch(rank), d_y_f32,
+                M, H, ld->ffn_r, (can_shard ? 1.0f : tp_inv) * ld->ffn_scale, scalar_alpha, row_alphas, false, stream,
+                true, rb, re, cublas, slot.scratch_max_m);
         }
-        if (cl->mlp_A && cl->mlp_B && cl->mlp_r > 0) {
+        if (ld->mlp_A && ld->mlp_B && ld->mlp_r > 0) {
+            int rb = 0, re = ld->mlp_r;
+            if (can_shard) split_sidecar_rank_slice(ld->mlp_r, rank, rb, re);
             launch_dsv41_sidecar_lora_add(
-                d_x_f16, cl->mlp_A, cl->mlp_B, core.mid_scratch(rank), d_y_f32,
-                M, H, cl->mlp_r, tp_inv * cl->mlp_scale, 1.0f, nullptr, true, stream, true);
+                d_x_f16, ld->mlp_A, ld->mlp_B, slot.mid_scratch(rank), d_y_f32,
+                M, H, ld->mlp_r, (can_shard ? 1.0f : tp_inv) * ld->mlp_scale, scalar_alpha, row_alphas, true, stream,
+                true, rb, re, cublas, slot.scratch_max_m);
         }
-        if (cl->moe_W && cl->moe_A && cl->moe_B && cl->moe_K > 0 && cl->moe_r_per_head > 0) {
-            // Lossless TP4 head sharding: when K==4 on 4 ranks right before AllReduce (tp_inv==0.25),
-            // each rank computes only head `rank` with scale=1.0 -> AllReduce sums all 4 heads identically
-            // while cutting sidecar compute & DRAM traffic by 4x on every rank!
-            const bool do_shard = shard_moe4 && (core.num_ranks == 4) && (cl->moe_K == 4) &&
-                                  (rank >= 0 && rank < 4) && (std::fabs(tp_inv - 0.25f) < 1e-5f);
+        if (ld->moe_W && ld->moe_A && ld->moe_B && ld->moe_K > 0 && ld->moe_r_per_head > 0) {
+            const int Rtot = ld->moe_K * ld->moe_r_per_head;
+            int rb = 0, re = Rtot;
+            if (can_shard) split_sidecar_rank_slice(Rtot, rank, rb, re);
             launch_dsv41_sidecar_moe_lora_add(
-                d_x_f16, cl->moe_W, cl->moe_b, cl->moe_A, cl->moe_B,
-                core.gate_scratch(rank), core.mid_scratch(rank), d_y_f32,
-                M, H, cl->moe_K, cl->moe_r_per_head, cl->moe_tau,
-                (do_shard ? 1.0f : tp_inv) * cl->moe_scale, 1.0f, nullptr, stream,
-                core_mask_head3_all, core_mask_head3_row_bits, true,
-                do_shard ? rank : 0, do_shard ? (rank + 1) : cl->moe_K);
+                d_x_f16, ld->moe_W, ld->moe_b, ld->moe_A, ld->moe_B,
+                slot.gate_scratch(rank), slot.mid_scratch(rank), d_y_f32,
+                M, H, ld->moe_K, ld->moe_r_per_head, ld->moe_tau,
+                (can_shard ? 1.0f : tp_inv) * ld->moe_scale, scalar_alpha, row_alphas, stream,
+                mask_h3_all, mask_h3_bits, true,
+                0, -1, rb, re, cublas, slot.scratch_max_m);
         }
-    }
-    if ((d_row_alphas != nullptr || unbound_scalar_alpha > 0.0f)) {
-        if (const auto* ul = unbound.layer_dev(rank, li)) {
-            if (ul->ffn_A && ul->ffn_B && ul->ffn_r > 0) {
-                launch_dsv41_sidecar_lora_add(
-                    d_x_f16, ul->ffn_A, ul->ffn_B, unbound.mid_scratch(rank), d_y_f32,
-                    M, H, ul->ffn_r, tp_inv * ul->ffn_scale, unbound_scalar_alpha, d_row_alphas, false, stream, true);
-            }
-            if (ul->mlp_A && ul->mlp_B && ul->mlp_r > 0) {
-                launch_dsv41_sidecar_lora_add(
-                    d_x_f16, ul->mlp_A, ul->mlp_B, unbound.mid_scratch(rank), d_y_f32,
-                    M, H, ul->mlp_r, tp_inv * ul->mlp_scale, unbound_scalar_alpha, d_row_alphas, true, stream, true);
-            }
-            if (ul->moe_W && ul->moe_A && ul->moe_B && ul->moe_K > 0 && ul->moe_r_per_head > 0) {
-                const bool do_shard = shard_moe4 && (unbound.num_ranks == 4) && (ul->moe_K == 4) &&
-                                      (rank >= 0 && rank < 4) && (std::fabs(tp_inv - 0.25f) < 1e-5f);
-                launch_dsv41_sidecar_moe_lora_add(
-                    d_x_f16, ul->moe_W, ul->moe_b, ul->moe_A, ul->moe_B,
-                    unbound.gate_scratch(rank), unbound.mid_scratch(rank), d_y_f32,
-                    M, H, ul->moe_K, ul->moe_r_per_head, ul->moe_tau,
-                    (do_shard ? 1.0f : tp_inv) * ul->moe_scale, unbound_scalar_alpha, d_row_alphas, stream,
-                    false, 0u, true,
-                    do_shard ? rank : 0, do_shard ? (rank + 1) : ul->moe_K);
-            }
-        }
+    };
+    run_slot(core, 1.0f, nullptr, core_mask_head3_all, core_mask_head3_row_bits);
+    if (d_row_alphas != nullptr || unbound_scalar_alpha > 0.0f) {
+        run_slot(unbound, unbound_scalar_alpha, d_row_alphas, false, 0u);
     }
 }
 

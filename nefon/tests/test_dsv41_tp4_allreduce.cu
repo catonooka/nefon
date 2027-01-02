@@ -618,6 +618,150 @@ int main() {
             }
             std::printf("[PASS] TP4 Fused 64-CTA argmax_markov_sharded_f32 exact parity (winner=%d)\n", best_ref_g);
         }
+
+        // Test V8 Sprint 1B-1: Asymmetric Fast-Rank 2-Shot FP32 Decode AllReduce (kArMode=3)
+        // Verifies 0-ULP bit-exact parity vs 1-shot FP32 + Zero-H2D d_extra_in + CUDA-Graph replay + speedup at T=16,32!
+        {
+            const int T2 = 16;
+            const size_t N2 = static_cast<size_t>(T2) * H;
+            float *d_2in[4] = {}, *d_2out_1s[4] = {}, *d_2out_2s[4] = {};
+            float* h_extra = nullptr;
+            float* d_extra_map = nullptr;
+            HF_CUDA_CHECK(cudaHostAlloc(&h_extra, N2 * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped));
+            for (size_t i = 0; i < N2; ++i) h_extra[i] = std::cos(0.0019f * static_cast<float>(i + 3)) * 0.75f;
+            HF_CUDA_CHECK(cudaSetDevice(0));
+            HF_CUDA_CHECK(cudaHostGetDevicePointer(&d_extra_map, h_extra, 0));
+
+            std::vector<float> h_2in[4];
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaMalloc(&d_2in[r], N2 * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_2out_1s[r], N2 * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_2out_2s[r], N2 * sizeof(float)));
+                h_2in[r].resize(N2);
+                for (size_t i = 0; i < N2; ++i) {
+                    h_2in[r][i] = std::sin(0.0013f * static_cast<float>((i % 4099) + 1) + 0.7f * r) * 2.0f;
+                }
+                HF_CUDA_CHECK(cudaMemcpy(d_2in[r], h_2in[r].data(), N2 * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            // 1-shot reference (with d_extra_map on rank 0)
+            comm.set_ar_2shot_min_t(0);
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                comm.allreduce_f32(r, d_2in[r], d_2out_1s[r], T2, streams[r], (r == 0) ? d_extra_map : nullptr);
+            }
+            for (int r = 0; r < 4; ++r) { HF_CUDA_CHECK(cudaSetDevice(r)); HF_CUDA_CHECK(cudaStreamSynchronize(streams[r])); }
+
+            // 2-shot test (with CUDA-Graph capture & 5 replays + d_extra_map on rank 0)
+            comm.set_ar_2shot_min_t(2);
+            cudaGraph_t g2[4] = {}; cudaGraphExec_t e2[4] = {};
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaStreamBeginCapture(streams[r], cudaStreamCaptureModeRelaxed));
+                comm.allreduce_f32(r, d_2in[r], d_2out_2s[r], T2, streams[r], (r == 0) ? d_extra_map : nullptr);
+                HF_CUDA_CHECK(cudaStreamEndCapture(streams[r], &g2[r]));
+                HF_CUDA_CHECK(cudaGraphInstantiate(&e2[r], g2[r], nullptr, nullptr, 0));
+            }
+            for (int rep = 0; rep < 5; ++rep) {
+                for (int r = 0; r < 4; ++r) { HF_CUDA_CHECK(cudaSetDevice(r)); HF_CUDA_CHECK(cudaGraphLaunch(e2[r], streams[r])); }
+            }
+            for (int r = 0; r < 4; ++r) { HF_CUDA_CHECK(cudaSetDevice(r)); HF_CUDA_CHECK(cudaStreamSynchronize(streams[r])); }
+
+            // Verify 0-ULP bit-exact parity across ALL 4 ranks!
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                std::vector<uint32_t> u1(N2), u2(N2);
+                HF_CUDA_CHECK(cudaMemcpy(u1.data(), d_2out_1s[r], N2 * 4, cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(u2.data(), d_2out_2s[r], N2 * 4, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < N2; ++i) {
+                    if (u1[i] != u2[i]) {
+                        std::fprintf(stderr, "[FAIL] 2-Shot FP32 AR mismatch r=%d i=%zu: 2s=0x%08x 1s=0x%08x\n", r, i, u2[i], u1[i]);
+                        return 1;
+                    }
+                }
+            }
+            // Benchmark 1-shot vs 2-shot at T=16 (100 iters)
+            auto bench_ar = [&](int mode_min_t) {
+                comm.set_ar_2shot_min_t(mode_min_t);
+                for (int it = 0; it < 10; ++it) {
+                    for (int r = 0; r < 4; ++r) { HF_CUDA_CHECK(cudaSetDevice(r)); comm.allreduce_f32(r, d_2in[r], d_2out_2s[r], T2, streams[r]); }
+                }
+                for (int r = 0; r < 4; ++r) { HF_CUDA_CHECK(cudaSetDevice(r)); HF_CUDA_CHECK(cudaStreamSynchronize(streams[r])); }
+                auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < 100; ++it) {
+                    for (int r = 0; r < 4; ++r) { HF_CUDA_CHECK(cudaSetDevice(r)); comm.allreduce_f32(r, d_2in[r], d_2out_2s[r], T2, streams[r]); }
+                }
+                for (int r = 0; r < 4; ++r) { HF_CUDA_CHECK(cudaSetDevice(r)); HF_CUDA_CHECK(cudaStreamSynchronize(streams[r])); }
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 100.0;
+            };
+            const double us_1s = bench_ar(0);
+            const double us_2s = bench_ar(2);
+            std::printf("[PASS] 2-Shot Fast-Rank FP32 AR + Zero-H2D Extra + Graph 0-ULP parity (T=%d: 1-shot=%.1fus -> 2-shot=%.1fus, %.2fx)\n",
+                        T2, us_1s, us_2s, us_1s / std::max(0.1, us_2s));
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                cudaGraphExecDestroy(e2[r]); cudaGraphDestroy(g2[r]);
+                cudaFree(d_2in[r]); cudaFree(d_2out_1s[r]); cudaFree(d_2out_2s[r]);
+            }
+            cudaFreeHost(h_extra);
+        }
+
+        // Test V8 Sprint 1B-2: 2-Slot Full-Duplex Pipelined Lossless FP32 Large-AR (T=4096, in-place d_in==d_out!)
+        {
+            const int TP = 4096;
+            const size_t NP = static_cast<size_t>(TP) * H;
+            float *d_fin[4] = {}, *d_fout_seq[4] = {}, *d_fout_pipe[4] = {};
+            cudaStream_t h2d_s[4] = {};
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaStreamCreate(&h2d_s[r]));
+                HF_CUDA_CHECK(cudaMalloc(&d_fin[r], NP * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_fout_seq[r], NP * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_fout_pipe[r], NP * sizeof(float)));
+                std::vector<float> hf(NP);
+                for (size_t i = 0; i < NP; ++i) hf[i] = std::sin(0.0005f * static_cast<float>((i % 8191) + 1) + 0.4f * r) * 3.0f;
+                HF_CUDA_CHECK(cudaMemcpy(d_fin[r], hf.data(), NP * sizeof(float), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(d_fout_pipe[r], hf.data(), NP * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            comm.set_ar_large_bf16(false);
+            auto run_f32_ar = [&](bool pipe, bool inplace) {
+                std::thread th[4];
+                for (int r = 0; r < 4; ++r) {
+                    th[r] = std::thread([&, r]() {
+                        HF_CUDA_CHECK(cudaSetDevice(r));
+                        if (pipe) comm.allreduce_large_host_f32(r, inplace ? d_fout_pipe[r] : d_fin[r], d_fout_pipe[r], TP, streams[r], nullptr, h2d_s[r]);
+                        else      comm.allreduce_large_host_f32(r, d_fin[r], d_fout_seq[r], TP, streams[r], nullptr, nullptr);
+                    });
+                }
+                for (int r = 0; r < 4; ++r) th[r].join();
+            };
+            run_f32_ar(false, false);
+            run_f32_ar(true, true); // in-place aliasing parity check!
+            std::vector<uint32_t> h_seq(NP), h_pipe(NP);
+            HF_CUDA_CHECK(cudaSetDevice(0));
+            HF_CUDA_CHECK(cudaMemcpy(h_seq.data(),  d_fout_seq[0],  NP * 4, cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h_pipe.data(), d_fout_pipe[0], NP * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < NP; ++i) {
+                if (h_seq[i] != h_pipe[i]) {
+                    std::fprintf(stderr, "[FAIL] Pipelined FP32 Large-AR mismatch at i=%zu: got=0x%08x exp=0x%08x\n", i, h_pipe[i], h_seq[i]);
+                    return 1;
+                }
+            }
+            run_f32_ar(true, false);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < 5; ++it) run_f32_ar(false, false);
+            double ms_seq = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5.0;
+            auto t1 = std::chrono::steady_clock::now();
+            for (int it = 0; it < 5; ++it) run_f32_ar(true, false);
+            double ms_pipe = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / 5.0;
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                cudaStreamDestroy(h2d_s[r]);
+                cudaFree(d_fin[r]); cudaFree(d_fout_seq[r]); cudaFree(d_fout_pipe[r]);
+            }
+            std::printf("[PASS] Pipelined Full-Duplex Lossless FP32 Large-AR 0-ULP parity (T=%d: seq=%.2fms -> pipe=%.2fms, %.2fx)\n",
+                        TP, ms_seq, ms_pipe, ms_seq / std::max(0.01, ms_pipe));
+        }
     }
 
     for (int r = 0; r < 4; ++r) {

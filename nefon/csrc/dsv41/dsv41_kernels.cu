@@ -4298,7 +4298,16 @@ void launch_dsv41_moe_forward(
                 HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[slot], ws.copy_stream));
             }
         } else if (!use_lru_dma) {
-            const int n_stage = std::min(n_cold, Dsv41DeviceWorkspace::kMaxStageSlots);
+            int n_stage_cap = 0;
+            while (n_stage_cap < Dsv41DeviceWorkspace::kMaxStageSlots && ws.cold_stage_slots[n_stage_cap] != nullptr) {
+                ++n_stage_cap;
+            }
+            if (n_stage_cap == 0 && lw.expert_layout.total_bytes > 0) {
+                HF_CUDA_CHECK(cudaMalloc(&ws.cold_stage_slots[0], lw.expert_layout.total_bytes));
+                ws.cold_stage_slot_bytes = lw.expert_layout.total_bytes;
+                n_stage_cap = 1;
+            }
+            const int n_stage = std::min(n_cold, n_stage_cap);
             for (int ci = 0; ci < n_stage; ++ci) {
                 const int e = ws.cpu_cold_list[ci];
                 HF_CUDA_CHECK(cudaMemcpyAsync(
@@ -4503,12 +4512,16 @@ void launch_dsv41_moe_forward(
                 HF_CUDA_CHECK(cudaEventRecord(ws.lru.ready_events[nslot], ws.copy_stream));
             }
         }
-    } else {
+    } else if (n_cold > 0) {
+        int n_stage_cap = 0;
+        while (n_stage_cap < Dsv41DeviceWorkspace::kMaxStageSlots && ws.cold_stage_slots[n_stage_cap] != nullptr) {
+            ++n_stage_cap;
+        }
         for (int ci = 0; ci < n_cold; ++ci) {
-            const int slot = ci % Dsv41DeviceWorkspace::kMaxStageSlots;
+            const int slot = ci % n_stage_cap;
             HF_CUDA_CHECK(cudaStreamWaitEvent(stream, ws.cold_stage_events[slot], 0));
             run_expert_on_base(ws.cpu_cold_list[ci], ws.cold_stage_slots[slot]);
-            const int nxt = ci + Dsv41DeviceWorkspace::kMaxStageSlots;
+            const int nxt = ci + n_stage_cap;
             if (nxt < n_cold) {
                 HF_CUDA_CHECK(cudaEventRecord(ws.cold_done_events[slot], stream));
                 HF_CUDA_CHECK(cudaStreamWaitEvent(ws.copy_stream, ws.cold_done_events[slot], 0));

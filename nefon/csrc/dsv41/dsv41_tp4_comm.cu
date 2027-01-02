@@ -92,7 +92,8 @@ __device__ __forceinline__ void tp4_cta_barrier(
 // Fast-path vectorized AllReduce: gridDim.x = 20, blockDim.x = 256 (5120 dims), T <= 16.
 // Uses coalesced uint4 (BF16x8 = 16 B) or float4 (16 B) 128-byte PCIe cacheline bursts,
 // and skips reading self rank from host memory (keeps own partial in registers).
-// kArMode: 0 = canonical FP32, 1 = BF16, 2 = block-32 symmetric INT16 + FP32 scale (15-bit mantissa, 46.9% less traffic)
+// kArMode: 0 = canonical FP32 1-shot, 1 = BF16, 2 = block-32 INT16,
+//          3 = Asymmetric Fast-Rank 2-Shot Canonical FP32 (GPUs 0/1 reduce 10 CTAs each; GPUs 2/3 read 1x instead of 3x!)
 template <bool kFuseHcPost, int kArMode>
 __global__ void k_dsv41_tp4_allreduce(
     int rank,
@@ -104,16 +105,142 @@ __global__ void k_dsv41_tp4_allreduce(
     float* __restrict__ ring_data,   // [kSlots, 4, stride_elems]
     Tp4FlagSlot* __restrict__ flags, // [kSlots, kMaxCtas, 4]
     uint32_t* __restrict__ cta_seq,  // [kMaxCtas]
-    int T, int H, int hc, int stride_elems
+    int T, int H, int hc, int stride_elems,
+    const float* __restrict__ d_extra_in = nullptr
 ) {
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const uint32_t seq = tp4_cta_begin<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(cta_seq, b);
-    const uint32_t slot = seq & (Dsv41Tp4Comm::kSlots - 1);
-
     // 256 floats/CTA per token -> 64 float4 vectors/token; use threads 0..63 for T=1 or all 256 across (t, d4)
     const int d0 = b * 256;
     const int n_vec4 = T * 64; // 64 float4s = 256 floats per token
+
+    auto load_in_f4 = [&](int t, int d) -> float4 {
+        const size_t off = static_cast<size_t>(t) * H + d;
+        float4 v = *reinterpret_cast<const float4*>(d_in + off);
+        if (d_extra_in != nullptr) {
+            const float4 e = __ldcv(reinterpret_cast<const float4*>(d_extra_in + off));
+            v.x += e.x; v.y += e.y; v.z += e.z; v.w += e.w;
+        }
+        return v;
+    };
+
+    auto store_out_f4 = [&](int t, int d, float4 acc) {
+        if constexpr (kFuseHcPost) {
+            float vals[4] = {acc.x, acc.y, acc.z, acc.w};
+            const float* pt = d_post + static_cast<size_t>(t) * hc;
+            const float* ct = d_comb + static_cast<size_t>(t) * hc * hc;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float* ht = d_h + static_cast<size_t>(t) * hc * H + d + j;
+                float hv[4];
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) hv[s] = ht[s * H];
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    float r = pt[s] * vals[j];
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) r += ct[k * 4 + s] * hv[k];
+                    ht[s * H] = r;
+                }
+            }
+        } else {
+            *reinterpret_cast<float4*>(d_out + static_cast<size_t>(t) * H + d) = acc;
+        }
+    };
+
+    if constexpr (kArMode == 3) {
+        // Asymmetric Fast-Rank 2-Shot Canonical FP32 AllReduce (100% bit-exact ((v0+v1)+v2)+v3, CUDA-Graph safe):
+        // Uses 2 consecutive monotonic seq numbers (seq1, seq2) so barrier slots never collide with 1-shot calls,
+        // and stores reduced float4s into the unused upper half of reducer's ring_data slot (0 extra host RAM).
+        __shared__ uint32_t s_seq1;
+        if (tid == 0) {
+            const uint32_t prev = cta_seq[b];
+            cta_seq[b] = prev + 2u;
+            s_seq1 = prev + 1u;
+        }
+        __syncthreads();
+        const uint32_t seq1  = s_seq1;
+        const uint32_t seq2  = s_seq1 + 1u;
+        const uint32_t slot1 = seq1 & (Dsv41Tp4Comm::kSlots - 1);
+        const uint32_t slot2 = seq2 & (Dsv41Tp4Comm::kSlots - 1);
+        const int reducer = b & 1; // Fast GPUs 0 & 1 reduce 10 CTAs each (even -> GPU0, odd -> GPU1)
+
+        float4* my_slot = reinterpret_cast<float4*>(ring_data + (static_cast<size_t>(slot1) * 4 + rank) * stride_elems);
+        float4 own_cache[4];
+        int ci = 0;
+        for (int vi = tid; vi < n_vec4; vi += 256) {
+            const int t = vi >> 6;
+            const int d = d0 + ((vi & 63) << 2);
+            const float4 v = load_in_f4(t, d);
+            if (ci < 4) own_cache[ci++] = v;
+            __stwt(&my_slot[t * (H >> 2) + (d >> 2)], v);
+        }
+        __syncthreads();
+
+        Tp4FlagSlot* fbase1 = flags + (static_cast<size_t>(slot1) * Dsv41Tp4Comm::kMaxCtas + b) * 4;
+        Tp4FlagSlot* fbase2 = flags + (static_cast<size_t>(slot2) * Dsv41Tp4Comm::kMaxCtas + b) * 4;
+        if (tid == 0) {
+            st_release_sys_u32(&fbase1[rank].seq, seq1);
+        }
+
+        const size_t half_off = static_cast<size_t>(stride_elems) >> 1;
+        float4* sum_buf = reinterpret_cast<float4*>(
+            ring_data + (static_cast<size_t>(slot1) * 4 + reducer) * stride_elems + half_off);
+
+        if (rank == reducer) {
+            if (tid == 0) {
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if (r == rank) continue;
+                    while (ld_acquire_sys_u32(&fbase1[r].seq) < seq1) {}
+                }
+            }
+            __syncthreads();
+
+            const float4* r0 = reinterpret_cast<const float4*>(ring_data + (static_cast<size_t>(slot1) * 4 + 0) * stride_elems);
+            const float4* r1 = reinterpret_cast<const float4*>(ring_data + (static_cast<size_t>(slot1) * 4 + 1) * stride_elems);
+            const float4* r2 = reinterpret_cast<const float4*>(ring_data + (static_cast<size_t>(slot1) * 4 + 2) * stride_elems);
+            const float4* r3 = reinterpret_cast<const float4*>(ring_data + (static_cast<size_t>(slot1) * 4 + 3) * stride_elems);
+
+            ci = 0;
+            for (int vi = tid; vi < n_vec4; vi += 256) {
+                const int t = vi >> 6;
+                const int d = d0 + ((vi & 63) << 2);
+                const int widx = t * (H >> 2) + (d >> 2);
+                const float4 own = (ci < 4) ? own_cache[ci++] : load_in_f4(t, d);
+                const float4 v0 = (rank == 0) ? own : __ldcv(&r0[widx]);
+                const float4 v1 = (rank == 1) ? own : __ldcv(&r1[widx]);
+                const float4 v2 = __ldcv(&r2[widx]);
+                const float4 v3 = __ldcv(&r3[widx]);
+                const float4 acc = make_float4(((v0.x + v1.x) + v2.x) + v3.x,
+                                               ((v0.y + v1.y) + v2.y) + v3.y,
+                                               ((v0.z + v1.z) + v2.z) + v3.z,
+                                               ((v0.w + v1.w) + v2.w) + v3.w);
+                __stwt(&sum_buf[widx], acc);
+                store_out_f4(t, d, acc);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(&fbase2[reducer].seq, seq2);
+            }
+        } else {
+            if (tid == 0) {
+                while (ld_acquire_sys_u32(&fbase2[reducer].seq) < seq2) {}
+            }
+            __syncthreads();
+            for (int vi = tid; vi < n_vec4; vi += 256) {
+                const int t = vi >> 6;
+                const int d = d0 + ((vi & 63) << 2);
+                const int widx = t * (H >> 2) + (d >> 2);
+                const float4 acc = __ldcv(&sum_buf[widx]);
+                store_out_f4(t, d, acc);
+            }
+        }
+        return;
+    }
+
+    const uint32_t seq = tp4_cta_begin<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(cta_seq, b);
+    const uint32_t slot = seq & (Dsv41Tp4Comm::kSlots - 1);
 
     if constexpr (kArMode == 2) {
         const size_t q_stride_u2 = static_cast<size_t>(stride_elems) >> 1;
@@ -127,7 +254,7 @@ __global__ void k_dsv41_tp4_allreduce(
         for (int vi = tid; vi < n_vec4; vi += 256) {
             const int t = vi >> 6;
             const int d = d0 + ((vi & 63) << 2);
-            const float4 v = *reinterpret_cast<const float4*>(d_in + static_cast<size_t>(t) * H + d);
+            const float4 v = load_in_f4(t, d);
             float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
             // 8 consecutive threads = 32 consecutive floats = 1 block (n_vec4 is always a multiple of 64 -> warp-convergent)
             am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
@@ -218,7 +345,7 @@ __global__ void k_dsv41_tp4_allreduce(
         for (int vi = tid; vi < n_vec4; vi += 256) {
             const int t = vi >> 6;
             const int d = d0 + ((vi & 63) << 2);
-            float4 v = *reinterpret_cast<const float4*>(d_in + static_cast<size_t>(t) * H + d);
+            float4 v = load_in_f4(t, d);
             if (ci < 4) own_cache[ci++] = v;
             uint32_t lo = (__bfloat16_as_ushort(__float2bfloat16(v.x))) |
                           (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16(v.y))) << 16);
@@ -256,7 +383,7 @@ __global__ void k_dsv41_tp4_allreduce(
             const int t = vi >> 6;
             const int d = d0 + ((vi & 63) << 2);
             const int widx = t * (H >> 2) + (d >> 2);
-            const float4 own = f4_round_bf16((ci < 4) ? own_cache[ci++] : *reinterpret_cast<const float4*>(d_in + static_cast<size_t>(t) * H + d));
+            const float4 own = f4_round_bf16((ci < 4) ? own_cache[ci++] : load_in_f4(t, d));
             const float4 v0 = (rank == 0) ? own : u2_to_f4(__ldcv(&r0[widx]));
             const float4 v1 = (rank == 1) ? own : u2_to_f4(__ldcv(&r1[widx]));
             const float4 v2 = (rank == 2) ? own : u2_to_f4(__ldcv(&r2[widx]));
@@ -294,7 +421,7 @@ __global__ void k_dsv41_tp4_allreduce(
         for (int vi = tid; vi < n_vec4; vi += 256) {
             const int t = vi >> 6;
             const int d = d0 + ((vi & 63) << 2);
-            float4 v = *reinterpret_cast<const float4*>(d_in + static_cast<size_t>(t) * H + d);
+            float4 v = load_in_f4(t, d);
             if (ci < 4) own_cache[ci++] = v;
             __stwt(&my_slot[t * (H >> 2) + (d >> 2)], v);
         }
@@ -311,7 +438,7 @@ __global__ void k_dsv41_tp4_allreduce(
             const int t = vi >> 6;
             const int d = d0 + ((vi & 63) << 2);
             const int widx = t * (H >> 2) + (d >> 2);
-            const float4 own = (ci < 4) ? own_cache[ci++] : *reinterpret_cast<const float4*>(d_in + static_cast<size_t>(t) * H + d);
+            const float4 own = (ci < 4) ? own_cache[ci++] : load_in_f4(t, d);
             const float4 v0 = (rank == 0) ? own : __ldcv(&r0[widx]);
             const float4 v1 = (rank == 1) ? own : __ldcv(&r1[widx]);
             const float4 v2 = (rank == 2) ? own : __ldcv(&r2[widx]);
@@ -320,27 +447,7 @@ __global__ void k_dsv41_tp4_allreduce(
                                      ((v0.y + v1.y) + v2.y) + v3.y,
                                      ((v0.z + v1.z) + v2.z) + v3.z,
                                      ((v0.w + v1.w) + v2.w) + v3.w);
-            if constexpr (kFuseHcPost) {
-                float vals[4] = {acc.x, acc.y, acc.z, acc.w};
-                const float* pt = d_post + static_cast<size_t>(t) * hc;
-                const float* ct = d_comb + static_cast<size_t>(t) * hc * hc;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    float* ht = d_h + static_cast<size_t>(t) * hc * H + d + j;
-                    float hv[4];
-                    #pragma unroll
-                    for (int s = 0; s < 4; ++s) hv[s] = ht[s * H];
-                    #pragma unroll
-                    for (int s = 0; s < 4; ++s) {
-                        float r = pt[s] * vals[j];
-                        #pragma unroll
-                        for (int k = 0; k < 4; ++k) r += ct[k * 4 + s] * hv[k];
-                        ht[s * H] = r;
-                    }
-                }
-            } else {
-                *reinterpret_cast<float4*>(d_out + static_cast<size_t>(t) * H + d) = acc;
-            }
+            store_out_f4(t, d, acc);
         }
     }
 }
@@ -686,6 +793,12 @@ void Dsv41Tp4Comm::init(const int gpu_ids[kRanks], int /*max_chunk_tokens*/) {
     ar_large_bf16_ = (lbf_env != nullptr && lbf_env[0] == '1');
     const char* i16 = std::getenv("NEFON_DSV41_AR_INT16");
     ar_int16_ = (i16 && i16[0] == '1');
+    ar_2shot_min_t_ = 2;
+    if (const char* e2s = std::getenv("NEFON_DSV41_AR_2SHOT_MIN_T"); e2s && e2s[0]) {
+        ar_2shot_min_t_ = std::max(0, std::atoi(e2s));
+    } else if (const char* e2b = std::getenv("NEFON_DSV41_AR_2SHOT"); e2b && e2b[0] == '0') {
+        ar_2shot_min_t_ = 0;
+    }
     init_ = true;
 }
 
@@ -710,7 +823,8 @@ void Dsv41Tp4Comm::release() {
     init_ = false;
 }
 
-void Dsv41Tp4Comm::allreduce_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream) {
+void Dsv41Tp4Comm::allreduce_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream,
+                                 const float* d_extra_in) {
     if (T <= 0) return;
     if (T > kMaxTokensFast) {
         allreduce_large_f32(rank, d_in, d_out, T, stream);
@@ -720,16 +834,20 @@ void Dsv41Tp4Comm::allreduce_f32(int rank, const float* d_in, float* d_out, int 
     auto* flags = reinterpret_cast<Tp4FlagSlot*>(base + off_flags_);
     auto* data  = reinterpret_cast<float*>(base + off_data_);
     const int stride = kMaxTokensFast * 4 * kHidden;
-    if (ar_bf16_) k_dsv41_tp4_allreduce<false, 1><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
-    else if (ar_int16_) k_dsv41_tp4_allreduce<false, 2><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
+    const bool use_2shot = (!ar_bf16_ && !ar_int16_ && ar_2shot_min_t_ > 0 && T >= ar_2shot_min_t_ &&
+                            static_cast<size_t>(T) * kHidden <= static_cast<size_t>(stride) / 2);
+    if (ar_bf16_) k_dsv41_tp4_allreduce<false, 1><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride, d_extra_in);
+    else if (ar_int16_) k_dsv41_tp4_allreduce<false, 2><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride, d_extra_in);
+    else if (use_2shot) k_dsv41_tp4_allreduce<false, 3><<<kMaxCtas, 256, 0, stream>>>(rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride, d_extra_in);
     else k_dsv41_tp4_allreduce<false, 0><<<kMaxCtas, 256, 0, stream>>>(
-        rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride);
+        rank, d_in, d_out, nullptr, nullptr, nullptr, data, flags, d_cta_seq_[rank], T, kHidden, 4, stride, d_extra_in);
 }
 
 void Dsv41Tp4Comm::allreduce_hc_post_f32(
     int rank, const float* d_in, float* d_h,
     const float* d_post, const float* d_comb,
-    int T, int hc, cudaStream_t stream
+    int T, int hc, cudaStream_t stream,
+    const float* d_extra_in
 ) {
     if (T <= 0) return;
     uint8_t* base = static_cast<uint8_t*>(d_base_[rank]);
@@ -738,8 +856,12 @@ void Dsv41Tp4Comm::allreduce_hc_post_f32(
     const int stride = kMaxTokensFast * 4 * kHidden;
     for (int t0 = 0; t0 < T; t0 += kMaxTokensFast) {
         const int tb = std::min(kMaxTokensFast, T - t0);
-        if (ar_bf16_) k_dsv41_tp4_allreduce<true, 1><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride);
-        else if (ar_int16_) k_dsv41_tp4_allreduce<true, 2><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride);
+        const float* ext_sub = d_extra_in ? (d_extra_in + static_cast<size_t>(t0) * kHidden) : nullptr;
+        const bool use_2shot = (!ar_bf16_ && !ar_int16_ && ar_2shot_min_t_ > 0 && tb >= ar_2shot_min_t_ &&
+                                static_cast<size_t>(tb) * kHidden <= static_cast<size_t>(stride) / 2);
+        if (ar_bf16_) k_dsv41_tp4_allreduce<true, 1><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub);
+        else if (ar_int16_) k_dsv41_tp4_allreduce<true, 2><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub);
+        else if (use_2shot) k_dsv41_tp4_allreduce<true, 3><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub);
         else k_dsv41_tp4_allreduce<true, 0><<<kMaxCtas, 256, 0, stream>>>(
             rank,
             d_in + static_cast<size_t>(t0) * kHidden,
@@ -747,7 +869,7 @@ void Dsv41Tp4Comm::allreduce_hc_post_f32(
             d_h + static_cast<size_t>(t0) * hc * kHidden,
             d_post + static_cast<size_t>(t0) * hc,
             d_comb + static_cast<size_t>(t0) * hc * hc,
-            data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride);
+            data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub);
     }
 }
 
@@ -925,22 +1047,8 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
         return;
     }
 
-    // FP32 canonical order; default tile_t=512 (10 MiB/rank, 40 MiB total -> L3-cache resident!)
-    const size_t max_t = (large_bytes / kRanks) / (static_cast<size_t>(kHidden) * sizeof(float));
-    const int tile_t = std::clamp(env_tile > 0 ? env_tile : 4096, 1, static_cast<int>(max_t));
-    const size_t per_rank_floats = static_cast<size_t>(tile_t) * kHidden;
-    float* base_f = reinterpret_cast<float*>(base_u8);
-    float* h_r[kRanks];
-    for (int r = 0; r < kRanks; ++r) h_r[r] = base_f + static_cast<size_t>(r) * per_rank_floats;
-
-    for (int t0 = 0; t0 < T; t0 += tile_t) {
-        const int tb = std::min(tile_t, T - t0);
-        const size_t nf = static_cast<size_t>(tb) * kHidden;
-        HF_CUDA_CHECK(cudaMemcpyAsync(h_r[rank], d_in + static_cast<size_t>(t0) * kHidden,
-                                      nf * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
-        host_barrier();
-
+    // Lossless FP32 canonical order ((v0 + v1) + v2) + v3
+    auto avx_sum_f32_slice = [&](float* const h_r[kRanks], size_t nf) {
         const size_t s0 = (nf * static_cast<size_t>(rank)) / kRanks;
         const size_t s1 = (nf * static_cast<size_t>(rank + 1)) / kRanks;
         float* __restrict__ p0 = h_r[0];
@@ -960,6 +1068,81 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
         for (; i < s1; ++i) {
             p0[i] = ((p0[i] + p1[i]) + p2[i]) + p3[i];
         }
+    };
+
+    static const bool allow_f32_pipe = !(std::getenv("NEFON_DSV41_AR_LARGE_PIPE") && std::getenv("NEFON_DSV41_AR_LARGE_PIPE")[0] == '0');
+    const size_t max_t_pipe_f32 = (large_bytes / (2 * kRanks)) / (static_cast<size_t>(kHidden) * sizeof(float));
+    if (allow_f32_pipe && h2d_stream != nullptr && h2d_stream != stream && T >= 1024 && max_t_pipe_f32 >= 256) {
+        // 2-Slot Full-Duplex Pipelined Lossless FP32 Large-AR:
+        // Overlaps tile step+1 D2H (stream) with tile step AVX2 sum + tile step H2D (h2d_stream).
+        // Default tile_t=512 (40 MiB/slot, 80 MiB total inside existing 320 MiB buffer, L3-cache resident!).
+        const int max_t_safe = std::min<int>(1024, std::min<int>(T / 2, static_cast<int>(max_t_pipe_f32)));
+        const int def_t = std::min<int>(512, max_t_safe);
+        const int tile_t = std::clamp(env_tile > 0 ? env_tile : def_t, 256, max_t_safe);
+        const size_t per_rank_f32 = static_cast<size_t>(tile_t) * kHidden;
+        const size_t slot_f32 = static_cast<size_t>(kRanks) * per_rank_f32;
+        float* h_slots[2][kRanks];
+        for (int sl = 0; sl < 2; ++sl) {
+            for (int r = 0; r < kRanks; ++r) {
+                h_slots[sl][r] = reinterpret_cast<float*>(base_u8) + sl * slot_f32 + static_cast<size_t>(r) * per_rank_f32;
+            }
+        }
+        const int n_tiles = (T + tile_t - 1) / tile_t;
+        auto launch_d2h_f32 = [&](int step) {
+            const int sl = step & 1;
+            const int t0 = step * tile_t;
+            const int tb = std::min(tile_t, T - t0);
+            const size_t nf = static_cast<size_t>(tb) * kHidden;
+            HF_CUDA_CHECK(cudaMemcpyAsync(h_slots[sl][rank], d_in + static_cast<size_t>(t0) * kHidden,
+                                          nf * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        };
+
+        launch_d2h_f32(0);
+        for (int step = 0; step < n_tiles; ++step) {
+            const int cur = step & 1;
+            const int t0 = step * tile_t;
+            const int tb = std::min(tile_t, T - t0);
+            const size_t nf = static_cast<size_t>(tb) * kHidden;
+
+            HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (step >= 1) {
+                HF_CUDA_CHECK(cudaStreamSynchronize(h2d_stream));
+            }
+            host_barrier();
+
+            // Slot (step+1)&1 is now free across all 4 ranks -> overlap next tile D2H with CPU sum + H2D!
+            if (step + 1 < n_tiles) {
+                launch_d2h_f32(step + 1);
+            }
+
+            avx_sum_f32_slice(h_slots[cur], nf);
+            host_barrier();
+
+            HF_CUDA_CHECK(cudaMemcpyAsync(d_out + static_cast<size_t>(t0) * kHidden, h_slots[cur][0],
+                                          nf * sizeof(float), cudaMemcpyHostToDevice, h2d_stream));
+        }
+        HF_CUDA_CHECK(cudaStreamSynchronize(h2d_stream));
+        host_barrier();
+        return;
+    }
+
+    // Non-pipelined FP32 fallback; default tile_t=512 (40 MiB total -> L3-cache resident!)
+    const size_t max_t = (large_bytes / kRanks) / (static_cast<size_t>(kHidden) * sizeof(float));
+    const int tile_t = std::clamp(env_tile > 0 ? env_tile : 512, 1, static_cast<int>(max_t));
+    const size_t per_rank_floats = static_cast<size_t>(tile_t) * kHidden;
+    float* base_f = reinterpret_cast<float*>(base_u8);
+    float* h_r[kRanks];
+    for (int r = 0; r < kRanks; ++r) h_r[r] = base_f + static_cast<size_t>(r) * per_rank_floats;
+
+    for (int t0 = 0; t0 < T; t0 += tile_t) {
+        const int tb = std::min(tile_t, T - t0);
+        const size_t nf = static_cast<size_t>(tb) * kHidden;
+        HF_CUDA_CHECK(cudaMemcpyAsync(h_r[rank], d_in + static_cast<size_t>(t0) * kHidden,
+                                      nf * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        HF_CUDA_CHECK(cudaStreamSynchronize(stream));
+        host_barrier();
+
+        avx_sum_f32_slice(h_r, nf);
         host_barrier();
 
         HF_CUDA_CHECK(cudaMemcpyAsync(d_out + static_cast<size_t>(t0) * kHidden, h_r[0],

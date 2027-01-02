@@ -38,18 +38,22 @@ public:
     bool ar_int16() const { return ar_int16_; }
     void set_ar_large_bf16(bool v) { ar_large_bf16_ = v; }
     bool ar_large_bf16() const { return ar_large_bf16_; }
+    void set_ar_2shot_min_t(int min_t) { ar_2shot_min_t_ = min_t; }
+    int ar_2shot_min_t() const { return ar_2shot_min_t_; }
 
-    // Fast path (T <= 16, H == 5120): sums in_f32[T, H] across 4 ranks -> out_f32[T, H] (may alias in_f32).
+    // Fast path (T <= 32, H == 5120): sums in_f32[T, H] across 4 ranks -> out_f32[T, H] (may alias in_f32).
     // Must be called for all 4 ranks without intervening host synchronizations between ranks.
-    void allreduce_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream);
+    void allreduce_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream,
+                       const float* d_extra_in = nullptr);
 
     // Fused AllReduce + HyperConnection post-residual update:
-    //   y[t, d] = sum_r d_in_r[t, d]
+    //   y[t, d] = sum_r d_in_r[t, d] (+ d_extra_in[t, d] on rank 0 if non-null, e.g. mapped host CPU-cold sum)
     //   h[t, s, d] = post[t, s] * y[t, d] + sum_k comb[t, k, s] * h[t, k, d]
     void allreduce_hc_post_f32(
         int rank, const float* d_in, float* d_h,
         const float* d_post, const float* d_comb,
-        int T, int hc, cudaStream_t stream
+        int T, int hc, cudaStream_t stream,
+        const float* d_extra_in = nullptr
     );
 
     // Fast broadcast of arbitrary float buffer (n_floats <= kMaxTokensFast * 4 * kHidden) from src_rank to all ranks.
@@ -94,6 +98,7 @@ private:
     bool ar_bf16_ = false;
     bool ar_int16_ = false;
     bool ar_large_bf16_ = false;
+    int  ar_2shot_min_t_ = 2; // Asymmetric Fast-Rank 2-Shot FP32 AR for T >= min_t (0 = disabled)
     int gpus_[kRanks] = {};
     size_t host_bytes_ = 0;
     void* h_base_ = nullptr;

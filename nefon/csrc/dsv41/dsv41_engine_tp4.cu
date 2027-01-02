@@ -568,7 +568,9 @@ void Dsv41Engine::init_tp4() {
     }
     HF_CUDA_CHECK(cudaHostAlloc(&h_ragged_keep_pin_, kDsv41RaggedMaxSlots * sizeof(int32_t), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaHostAlloc(&h_x_cpu_f16_, static_cast<size_t>(32) * H * sizeof(half), cudaHostAllocPortable));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_y_cpu_f32_, static_cast<size_t>(32) * H * sizeof(float), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_y_cpu_f32_, static_cast<size_t>(32) * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped));
+    HF_CUDA_CHECK(cudaSetDevice(gpus[0]));
+    HF_CUDA_CHECK(cudaHostGetDevicePointer(&d_y_cpu_mapped_, h_y_cpu_f32_, 0));
 
     // Detect per-GPU effective PCIe DMA rate (MiB/ms) including actual link speed AND link width (e.g. Gen3 x8 vs x16)
     for (int r = 0; r < ng; ++r) {
@@ -1880,7 +1882,7 @@ void Dsv41Engine::release_tp4() {
     }
     if (h_ragged_keep_pin_) { cudaFreeHost(h_ragged_keep_pin_); h_ragged_keep_pin_ = nullptr; }
     if (h_x_cpu_f16_)       { cudaFreeHost(h_x_cpu_f16_); h_x_cpu_f16_ = nullptr; }
-    if (h_y_cpu_f32_)       { cudaFreeHost(h_y_cpu_f32_); h_y_cpu_f32_ = nullptr; }
+    if (h_y_cpu_f32_)       { cudaFreeHost(h_y_cpu_f32_); h_y_cpu_f32_ = nullptr; d_y_cpu_mapped_ = nullptr; }
     if (h_x_pf_f16_)        { cudaFreeHost(h_x_pf_f16_);  h_x_pf_f16_  = nullptr; }
     if (h_y_pf_f32_)        { cudaFreeHost(h_y_pf_f32_);  h_y_pf_f32_  = nullptr; }
     h_pf_cpu_cap_t_ = 0;
@@ -2796,7 +2798,7 @@ void Dsv41Engine::run_layer_range_tp4(
                 tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.h, b.a_post, b.a_comb, T, hc, s);
             } else {
                 auto taar0 = std::chrono::steady_clock::now();
-                tp4_comm_.allreduce_large_host_f32(r, b.y_f32, b.y_f32, T, s, b.x_f32);
+                tp4_comm_.allreduce_large_host_f32(r, b.y_f32, b.y_f32, T, s, b.x_f32, ws_[r].copy_stream);
                 if (do_prof && r == 0 && T > 8) t_aar += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - taar0).count();
                 launch_dsv41_hc_post(b.y_f32, b.h, b.a_post, b.a_comb, T, H, hc, b.h, s);
             }
@@ -2881,13 +2883,13 @@ void Dsv41Engine::run_layer_range_tp4(
 
             if (!sidecar_baked_in_graph && (core_sidecar_.loaded || (unbound_sidecar_.loaded && solo_ub_alpha > 0.0f))) {
                 apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, b.x_f16, b.y_f32, T, H, 0.25f,
-                                        solo_ub_alpha, nullptr, s, solo_vl_iso, 0u);
+                                        solo_ub_alpha, nullptr, s, solo_vl_iso, 0u, ws_[r].cublas);
             }
             if (T <= Dsv41Tp4Comm::kMaxTokensFast) {
                 tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.h, b.f_post, b.f_comb, T, hc, s);
             } else {
                 auto tmar0 = std::chrono::steady_clock::now();
-                tp4_comm_.allreduce_large_host_f32(r, b.y_f32, b.y_f32, T, s, b.x_f32);
+                tp4_comm_.allreduce_large_host_f32(r, b.y_f32, b.y_f32, T, s, b.x_f32, ws_[r].copy_stream);
                 if (do_prof && r == 0 && T > 8) t_mar += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tmar0).count();
                 launch_dsv41_hc_post(b.y_f32, b.h, b.f_post, b.f_comb, T, H, hc, b.h, s);
             }
@@ -5896,6 +5898,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                 ws_[r].flush_ptr_patches(s);
             }
             bool sidecar_baked_d = false;
+            const float* d_cpu_ar_extra = nullptr;
             // Sidecar gate_bias pointers are invalidated before reload via invalidate_tp4_graphs() -> safe to graph!
             if (g_ok && dsv41_moe_dev_eligible(ws_[r], lw, false, M_pad, cfg.num_experts_per_tok)) {
                 const bool has_any_routed = !lw.expert_vram_ptrs.empty() &&
@@ -6066,9 +6069,14 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                             if (rprof) {
                                 cold_bar.total_cpu_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
                             }
-                            const int n_elems = M_pad * H;
-                            HF_CUDA_CHECK(cudaMemcpyAsync(gb.d_y_cpu_f32, h_y_cpu_f32_, static_cast<size_t>(n_elems) * sizeof(float), cudaMemcpyHostToDevice, s));
-                            k_tp4_add_f32<<<(n_elems + 255) / 256, 256, 0, s>>>(gb.d_y_cpu_f32, gb.y_f32, n_elems);
+                            if (d_y_cpu_mapped_) {
+                                // Zero-H2D CPU-Fused AR: Rank 0 reads h_y_cpu_f32_ directly inside allreduce_hc_post_f32!
+                                d_cpu_ar_extra = d_y_cpu_mapped_;
+                            } else {
+                                const int n_elems = M_pad * H;
+                                HF_CUDA_CHECK(cudaMemcpyAsync(gb.d_y_cpu_f32, h_y_cpu_f32_, static_cast<size_t>(n_elems) * sizeof(float), cudaMemcpyHostToDevice, s));
+                                k_tp4_add_f32<<<(n_elems + 255) / 256, 256, 0, s>>>(gb.d_y_cpu_f32, gb.y_f32, n_elems);
+                            }
                         }
                     } else {
                         launch_dsv41_moe_dev_drain_cold(ws_[r], lw, gb.x_f16, H, inter_r, cfg.swiglu_limit, gb.y_f32, s);
@@ -6093,9 +6101,9 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             if (!sidecar_baked_d && (core_sidecar_.loaded || (any_unbound_dec && unbound_sidecar_.loaded))) {
                 apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, gb.x_f16, gb.y_f32, M_pad, H, 0.25f,
                                         0.0f, (any_unbound_dec && unbound_sidecar_.loaded) ? gb.d_row_alphas : nullptr, s,
-                                        false, vl_row_mask);
+                                        false, vl_row_mask, ws_[r].cublas);
             }
-            tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_pad, hc, s);
+            tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_pad, hc, s, d_cpu_ar_extra);
             if (any_unbound_dec && unbound_sidecar_.loaded) {
                 apply_dsv41_sidecar_unbound_proj(unbound_sidecar_, r, li, gb.h, M_pad, H, hc, 0.0f, gb.d_row_alphas, s);
             }
@@ -6875,6 +6883,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                 if (need_compact) {
                     const size_t h_row_b = static_cast<size_t>(hc) * H * sizeof(float);
                     const size_t p_row_b = static_cast<size_t>(hc) * sizeof(float);
+                    const size_t t_row_b = static_cast<size_t>(cfg.index_topk) * sizeof(int32_t);
+                    const size_t c_row_b = static_cast<size_t>(gb.cand_stride);
                     for (int k = 0; k < K; ++k) {
                         if (new_len[k] <= 0) continue;
                         shift_left_d2d(reinterpret_cast<uint8_t*>(gb.h),
@@ -6885,6 +6895,18 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                                        static_cast<size_t>(new_off[k]) * p_row_b,
                                        static_cast<size_t>(src_off[k]) * p_row_b,
                                        static_cast<size_t>(new_len[k]) * p_row_b, s);
+                        if (gb.topk_idx && t_row_b > 0) {
+                            shift_left_d2d(reinterpret_cast<uint8_t*>(gb.topk_idx),
+                                           static_cast<size_t>(new_off[k]) * t_row_b,
+                                           static_cast<size_t>(src_off[k]) * t_row_b,
+                                           static_cast<size_t>(new_len[k]) * t_row_b, s);
+                        }
+                        if (gb.cand_mask && c_row_b > 0) {
+                            shift_left_d2d(gb.cand_mask,
+                                           static_cast<size_t>(new_off[k]) * c_row_b,
+                                           static_cast<size_t>(src_off[k]) * c_row_b,
+                                           static_cast<size_t>(new_len[k]) * c_row_b, s);
+                        }
                         if (any_vis_batch) {
                             shift_left_d2d(gb.d_is_vis,
                                            static_cast<size_t>(new_off[k]),
@@ -7355,7 +7377,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
             }
             if (core_sidecar_.loaded || (any_unbound_batch && unbound_sidecar_.loaded)) {
                 apply_dsv41_sidecar_ffn(core_sidecar_, unbound_sidecar_, r, li, gb.x_f16, gb.y_f32, M_cur, H, 0.25f,
-                                        0.0f, (any_unbound_batch && unbound_sidecar_.loaded) ? gb.d_row_alphas : nullptr, s);
+                                        0.0f, (any_unbound_batch && unbound_sidecar_.loaded) ? gb.d_row_alphas : nullptr, s,
+                                        false, 0u, ws_[r].cublas);
             }
             pp_mark(pp_moe[r], pp_ts);
             if (M_cur <= Dsv41Tp4Comm::kMaxTokensFast) {

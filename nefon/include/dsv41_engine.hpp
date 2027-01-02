@@ -672,7 +672,8 @@ private:
     Dsv41RaggedMeta* h_ragged_meta_pin_[4] = {};
     int32_t*         h_ragged_keep_pin_ = nullptr;
     half*            h_x_cpu_f16_ = nullptr;  // pinned [32, H] D2H MoE input for CPU cold pool
-    float*           h_y_cpu_f32_ = nullptr;  // pinned [32, H] CPU cold-expert partial sum
+    float*           h_y_cpu_f32_ = nullptr;  // pinned+mapped [32, H] CPU cold-expert partial sum
+    float*           d_y_cpu_mapped_ = nullptr; // GPU-0 zero-copy mapped ptr into h_y_cpu_f32_
     half*            h_x_pf_f16_ = nullptr;   // lazily allocated pinned [h_pf_cpu_cap_t_, H] for NEF-06 hybrid prefill
     float*           h_y_pf_f32_ = nullptr;   // lazily allocated pinned [h_pf_cpu_cap_t_, H] for NEF-06 hybrid prefill
     int              h_pf_cpu_cap_t_ = 0;
