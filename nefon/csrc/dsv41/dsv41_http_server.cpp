@@ -1009,6 +1009,8 @@ struct Dsv41HttpServer::BatchJob {
     int pf_done = 0;
     int pf_orig_hit = 0;
     bool pf_had_l20_only = false;
+    int wait_leader_slot = -1;
+    int wait_target_pos = 0;
     std::chrono::steady_clock::time_point pf_start{};
     WorkspaceSymbolMatcher suffix;
     DsmlDraftTracker dsml_tracker;
@@ -1134,6 +1136,12 @@ void Dsv41HttpServer::batch_loop() {
     auto finish_slot = [&](int s, const std::string& reason, const std::string& err = "", bool save_pc = true) {
         auto job = active[s];
         if (!job) return;
+        for (int fs = 0; fs < max_b; ++fs) {
+            if (active[fs] && active[fs]->wait_leader_slot == s) {
+                active[fs]->wait_leader_slot = -1;
+                active[fs]->wait_target_pos = 0;
+            }
+        }
         if (save_pc && err.empty() && !job->res.aborted && job->phase == BatchJob::Phase::Decoding) {
             try { engine_.save_slot_prefix_cache(s); } catch (...) {}
         }
@@ -1142,6 +1150,71 @@ void Dsv41HttpServer::batch_loop() {
         active[s].reset();
         --active_cnt;
         active_batch_.store(active_cnt, std::memory_order_relaxed);
+    };
+
+    // V9-12: Attach a newly admitted PrefillChunking slot `fs` to an already-active in-flight leader slot `ls`
+    // sharing >= 1024 uncached prefix tokens so staggered subagent swarms prefill shared prefixes ONCE!
+    auto try_attach_inflight_leader = [&](int fs) -> bool {
+        if (!active[fs] || active[fs]->phase != BatchJob::Phase::PrefillChunking || !active[fs]->ov_pos.empty()) return false;
+        if (active[fs]->wait_leader_slot >= 0) return true;
+        const auto& tf = active[fs]->prompt_ids;
+        const int pf_f = active[fs]->pf_done;
+        int best_ls = -1;
+        int best_gain = 0;
+        int best_target = 0;
+        for (int ls = 0; ls < max_b; ++ls) {
+            if (ls == fs || !active[ls] || active[ls]->phase != BatchJob::Phase::PrefillChunking) continue;
+            if (active[ls]->wait_leader_slot >= 0 || !active[ls]->ov_pos.empty()) continue;
+            if (std::fabs(active[ls]->params.unbound_alpha - active[fs]->params.unbound_alpha) > 1e-6f) continue;
+            const auto& tl = active[ls]->prompt_ids;
+            const int nlim = std::min(static_cast<int>(tl.size()), static_cast<int>(tf.size())) - 1;
+            if (nlim <= pf_f + 1024) continue;
+            const int common_done = std::min(active[ls]->pf_done, pf_f);
+            if (common_done > 0 && std::memcmp(tl.data(), tf.data(), static_cast<size_t>(common_done) * sizeof(int32_t)) != 0) continue;
+            int lcp = common_done;
+            while (lcp < nlim && tl[static_cast<size_t>(lcp)] == tf[static_cast<size_t>(lcp)]) ++lcp;
+            const int gain = lcp - pf_f;
+            if (gain < 1024 || lcp <= active[ls]->pf_done) continue;
+            // Ensure leader can produce exact 40-layer sliding rings at `lcp` (>= kConeBase remaining if leader ran L0..L20-only)
+            const bool cone_safe = (!active[ls]->pf_had_l20_only) || (active[ls]->pf_done <= lcp - kConeBase);
+            if (!cone_safe) continue;
+            if (gain > best_gain) {
+                best_gain = gain;
+                best_ls = ls;
+                best_target = lcp;
+            }
+        }
+        if (best_ls >= 0) {
+            active[fs]->wait_leader_slot = best_ls;
+            active[fs]->wait_target_pos = best_target;
+            return true;
+        }
+        return false;
+    };
+
+    auto wake_attached_followers = [&](int leader_s, int reached_pos) {
+        for (int fs = 0; fs < max_b; ++fs) {
+            if (fs == leader_s || !active[fs] || active[fs]->phase != BatchJob::Phase::PrefillChunking) continue;
+            if (active[fs]->wait_leader_slot != leader_s || active[fs]->wait_target_pos > reached_pos) continue;
+            const int tgt = active[fs]->wait_target_pos;
+            active[fs]->wait_leader_slot = -1;
+            active[fs]->wait_target_pos = 0;
+            try {
+                // Direct 0.04ms GPU-to-GPU zero-copy COW fork when leader is sitting right at `tgt` with full L0..39 rings!
+                if (engine_.slot_pos(leader_s) == tgt && engine_.fork_slot_cow_tp4(leader_s, fs)) {
+                    active[fs]->pf_done = tgt;
+                    active[fs]->pf_orig_hit = std::max(active[fs]->pf_orig_hit, tgt);
+                    active[fs]->pf_had_l20_only = false;
+                } else {
+                    const int new_hit = engine_.prepare_slot_prefix_tp4(fs, active[fs]->prompt_ids, nullptr, tgt);
+                    if (new_hit > active[fs]->pf_done) {
+                        active[fs]->pf_done = new_hit;
+                        active[fs]->pf_orig_hit = std::max(active[fs]->pf_orig_hit, new_hit);
+                        active[fs]->pf_had_l20_only = false;
+                    }
+                }
+            } catch (...) {}
+        }
     };
 
     auto observe_job_dsml = [&](BatchJob& job, int32_t tk) {
@@ -1497,7 +1570,9 @@ void Dsv41HttpServer::batch_loop() {
                     // 100% cache hit -> straight to Decoding!
                     transition_to_decoding(free_s, exact_logits, false);
                 } else {
-                    newly_admitted.push_back(free_s);
+                    if (!try_attach_inflight_leader(free_s)) {
+                        newly_admitted.push_back(free_s);
+                    }
                 }
             } catch (const std::exception& ex) {
                 if (active[free_s]) finish_slot(free_s, "error", ex.what(), false);
@@ -1509,8 +1584,9 @@ void Dsv41HttpServer::batch_loop() {
         }
 
         // =====================================================================
-        // Stage B: Singleflight Shared Cold-Prefix Lock (for newly admitted bursts!)
-        // If >=2 newly admitted slots share >=512 uncached prefix tokens, prefill ONCE & COW-fork!
+        // Stage B: Non-Blocking Singleflight Shared Cold-Prefix Attachment (for newly admitted bursts!)
+        // If >=2 newly admitted slots share >=512 uncached prefix tokens, elect leader_s & attach followers
+        // so Stage C steps leader_s tick-by-tick without blocking active decoders, then COW-forks followers!
         // =====================================================================
         if (newly_admitted.size() >= 2) {
             int leader_s = -1;
@@ -1518,15 +1594,16 @@ void Dsv41HttpServer::batch_loop() {
             std::vector<int> followers;
             for (size_t i = 0; i < newly_admitted.size(); ++i) {
                 const int s0 = newly_admitted[i];
-                if (!active[s0] || active[s0]->phase != BatchJob::Phase::PrefillChunking) continue;
+                if (!active[s0] || active[s0]->phase != BatchJob::Phase::PrefillChunking || active[s0]->wait_leader_slot >= 0) continue;
                 const auto& t0 = active[s0]->prompt_ids;
                 const int p0 = active[s0]->pf_done;
                 std::vector<int> grp;
                 int min_lcp = static_cast<int>(t0.size()) - 1; // keep >= 1 suffix token for clean logits
                 for (size_t j = i + 1; j < newly_admitted.size(); ++j) {
                     const int s1 = newly_admitted[j];
-                    if (!active[s1] || active[s1]->phase != BatchJob::Phase::PrefillChunking) continue;
+                    if (!active[s1] || active[s1]->phase != BatchJob::Phase::PrefillChunking || active[s1]->wait_leader_slot >= 0) continue;
                     if (active[s1]->pf_done != p0) continue;
+                    if (std::fabs(active[s1]->params.unbound_alpha - active[s0]->params.unbound_alpha) > 1e-6f) continue;
                     const auto& t1 = active[s1]->prompt_ids;
                     const int nlim = std::min(static_cast<int>(t0.size()), static_cast<int>(t1.size())) - 1;
                     int lcp = p0;
@@ -1543,42 +1620,11 @@ void Dsv41HttpServer::batch_loop() {
                 }
             }
             if (leader_s >= 0 && best_lcp >= 512) {
-                auto& ljob = *active[leader_s];
-                const int target_pos = ljob.pf_done + best_lcp;
-                try {
-                    // Prefill shared cold prefix ONCE on leader_s (chunked L0..L20 + final L0..L39 so rings are valid!)
-                    while (ljob.pf_done < target_pos) {
-                        const int rem = target_pos - ljob.pf_done;
-                        const bool is_last = (rem <= full_pf_chunk);
-                        int take = rem;
-                        bool run_l21 = true;
-                        if (!is_last) {
-                            take = std::min(full_pf_chunk, std::max(1, rem - kConeBase));
-                            run_l21 = false;
-                        }
-                        Dsv41Engine::MultiPrefillReq rq;
-                        rq.slot = leader_s;
-                        rq.tokens = ljob.prompt_ids.data() + ljob.pf_done;
-                        rq.len = take;
-                        rq.run_l21_39 = run_l21;
-                        engine_.prefill_multi_tp4(&rq, 1);
-                        ljob.pf_done += take;
-                    }
-                    std::vector<float> empty_lg;
-                    engine_.finalize_slot_prefill_tp4(leader_s, target_pos, ljob.pf_orig_hit, empty_lg, true, false);
-                    // Zero-copy COW fork for every sibling sharing that prefix!
-                    for (int fs : followers) {
-                        if (!active[fs] || active[fs]->phase != BatchJob::Phase::PrefillChunking) continue;
-                        const int new_hit = engine_.prepare_slot_prefix_tp4(fs, active[fs]->prompt_ids, nullptr, target_pos);
-                        if (new_hit > active[fs]->pf_done) {
-                            active[fs]->pf_done = new_hit;
-                            active[fs]->pf_orig_hit = std::max(active[fs]->pf_orig_hit, new_hit);
-                        }
-                    }
-                } catch (const std::exception& ex) {
-                    finish_slot(leader_s, "error", ex.what(), false);
-                } catch (...) {
-                    finish_slot(leader_s, "error", "Unknown singleflight prefix error", false);
+                const int target_pos = active[leader_s]->pf_done + best_lcp;
+                for (int fs : followers) {
+                    if (!active[fs] || active[fs]->phase != BatchJob::Phase::PrefillChunking) continue;
+                    active[fs]->wait_leader_slot = leader_s;
+                    active[fs]->wait_target_pos = target_pos;
                 }
             }
         }
@@ -1592,23 +1638,44 @@ void Dsv41HttpServer::batch_loop() {
         // Stage C: Super-Batch / Chunked Prefill Tick (3-Lane Priority + Interleave!)
         // =====================================================================
         if (n_pf > 0) {
-            // Collect all PrefillChunking slots ordered by lane (Lane 0 -> Lane 1 -> Lane 2)
-            struct PfCand { int slot; int lane; int rem; };
+            // Collect runnable PrefillChunking slots (skip attached followers waiting on an in-flight leader!)
+            struct PfCand { int slot; int lane; int rem; int eff_end; bool is_ckpt; };
             std::vector<PfCand> cands;
             for (int s = 0; s < max_b; ++s) {
                 if (!active[s] || active[s]->phase != BatchJob::Phase::PrefillChunking) continue;
-                const int rem = static_cast<int>(active[s]->prompt_ids.size()) - active[s]->pf_done;
-                const int lane = classify_lane(*active[s], static_cast<size_t>(std::max(0, rem)));
-                cands.push_back({s, lane, rem});
+                if (active[s]->wait_leader_slot >= 0) {
+                    const int ls = active[s]->wait_leader_slot;
+                    if (ls >= 0 && ls < max_b && active[ls] && active[ls]->phase == BatchJob::Phase::PrefillChunking) {
+                        continue; // leader is actively prefilling shared prefix -> zero redundant compute!
+                    }
+                    active[s]->wait_leader_slot = -1;
+                    active[s]->wait_target_pos = 0;
+                }
+                const int full_end = static_cast<int>(active[s]->prompt_ids.size());
+                int eff_end = full_end;
+                bool is_ckpt = false;
+                for (int fs = 0; fs < max_b; ++fs) {
+                    if (fs != s && active[fs] && active[fs]->phase == BatchJob::Phase::PrefillChunking &&
+                        active[fs]->wait_leader_slot == s &&
+                        active[fs]->wait_target_pos > active[s]->pf_done &&
+                        active[fs]->wait_target_pos < eff_end) {
+                        eff_end = active[fs]->wait_target_pos;
+                        is_ckpt = true;
+                    }
+                }
+                const int rem = eff_end - active[s]->pf_done;
+                const int full_rem = full_end - active[s]->pf_done;
+                const int lane = classify_lane(*active[s], static_cast<size_t>(std::max(0, full_rem)));
+                cands.push_back({s, lane, rem, eff_end, is_ckpt});
             }
             std::stable_sort(cands.begin(), cands.end(), [](const PfCand& a, const PfCand& b) {
                 if (a.lane != b.lane) return a.lane < b.lane;
                 return a.rem < b.rem;
             });
 
-            // If decoders are active and only heavy Lane 2 / large chunks wait, let decoders run a burst
-            // of decode_burst_steps between 4K chunks so ITL P99 stays low and decode stays ~25-40 tok/s!
-            const bool urgent_pf = !cands.empty() && (cands[0].lane <= 1 || cands[0].rem <= 256);
+            // V9-12c: Protect active decode ITL! Only Lane 0 or short <=512-token continuations preempt decode_burst_steps;
+            // larger Lane 1/2 prefills interleave cleanly between decode bursts.
+            const bool urgent_pf = !cands.empty() && (cands[0].lane == 0 || cands[0].rem <= 512);
             const bool run_pf_now = (n_dec == 0) || urgent_pf || (dec_steps_since_pf >= decode_burst_steps);
 
             // When n_dec == 0 and >= 2 medium spawns (rem <= kConeBase) are queued, cap tick to ~4500
@@ -1622,13 +1689,12 @@ void Dsv41HttpServer::batch_loop() {
             Dsv41Engine::MultiPrefillReq reqs[Dsv41Engine::kMaxBatchSlots];
             std::vector<float> req_logits[Dsv41Engine::kMaxBatchSlots];
             int req_slots[Dsv41Engine::kMaxBatchSlots] = {};
+            bool req_is_ckpt[Dsv41Engine::kMaxBatchSlots] = {};
             int K_pf = 0;
             int M_used = 0;
             bool tick_has_l21 = false;
 
-            // If top-priority candidate is Lane 0 or small interactive Lane 1 (rem <= full_pf_chunk),
-            // prefer finishing it immediately (and super-batching same-lane siblings!).
-            const int top_lane = cands[0].lane;
+            const int top_lane = cands.empty() ? 0 : cands[0].lane;
             for (const auto& c : cands) {
                 if (K_pf >= Dsv41Engine::kMaxBatchSlots) break;
                 // Don't mix heavy Lane 2 into an urgent Lane 0 micro-tick
@@ -1638,12 +1704,12 @@ void Dsv41HttpServer::batch_loop() {
                 const int rem = c.rem;
                 if (rem <= 0) continue;
 
-                // Determine whether this slot can finish in one run_l21_39=true shot or needs an L0..L20 chunk
+                // Determine whether this slot can finish eff_end in one run_l21_39=true shot or needs an L0..L20 chunk
                 int take = 0;
                 bool run_l21 = false;
 
                 if (rem <= tick_budget && (M_used + rem <= full_pf_chunk)) {
-                    // Fits completely in this tick -> final L0..L39 shot!
+                    // Fits completely in this tick -> final L0..L39 shot (either full prompt end or leader COW checkpoint)!
                     if (n_dec > 0 && M_used > 0 && M_used + rem > tick_budget) continue;
                     take = rem;
                     run_l21 = true;
@@ -1652,7 +1718,6 @@ void Dsv41HttpServer::batch_loop() {
                     const int max_l20 = rem - kConeBase;
                     const int avail = std::max(0, tick_budget - M_used);
                     if (avail <= 0 && M_used > 0) break;
-                    // Share budget evenly among remaining L20-chunkable siblings in this tick
                     int n_sib = 0;
                     for (const auto& cc : cands) {
                         if (cc.rem > kConeBase) ++n_sib;
@@ -1672,13 +1737,15 @@ void Dsv41HttpServer::batch_loop() {
                 // Don't mix L0..L20-only with L21..L39 when n_dec > 0 (keep each interleave tick crisp!)
                 if (n_dec > 0 && K_pf > 0 && run_l21 != tick_has_l21) continue;
 
+                const bool reaches_full_end = (job.pf_done + take >= static_cast<int>(job.prompt_ids.size()));
                 reqs[K_pf].slot = c.slot;
                 reqs[K_pf].tokens = job.prompt_ids.data() + job.pf_done;
                 reqs[K_pf].len = take;
                 reqs[K_pf].run_l21_39 = run_l21;
-                reqs[K_pf].out_last_logits = run_l21 ? &req_logits[K_pf] : nullptr;
+                reqs[K_pf].out_last_logits = (run_l21 && reaches_full_end) ? &req_logits[K_pf] : nullptr;
                 reqs[K_pf].embed_overrides = nullptr;
                 req_slots[K_pf] = c.slot;
+                req_is_ckpt[K_pf] = (run_l21 && !reaches_full_end);
                 if (run_l21) tick_has_l21 = true;
                 M_used += take;
                 ++K_pf;
@@ -1696,13 +1763,19 @@ void Dsv41HttpServer::batch_loop() {
                         active[sl]->pf_done += reqs[i].len;
                         if (!reqs[i].run_l21_39) {
                             active[sl]->pf_had_l20_only = true;
+                        } else if (req_is_ckpt[i]) {
+                            // Leader reached shared-prefix checkpoint -> publish Radix & 0.04ms GPU zero-copy COW fork followers!
+                            active[sl]->pf_had_l20_only = false;
+                            engine_.publish_slot_radix_tp4(sl, false);
+                            wake_attached_followers(sl, active[sl]->pf_done);
                         } else {
-                            // Prefill complete -> publish Radix + snapshot & transition to Decoding!
+                            // Full prefill complete -> publish Radix + snapshot, wake any followers, & transition to Decoding!
                             const bool pin_r = (active[sl]->params.harness_prefix_tokens >= 256 &&
                                                 active[sl]->pf_done <= active[sl]->params.harness_prefix_tokens + 64);
                             engine_.finalize_slot_prefill_tp4(
                                 sl, static_cast<int>(active[sl]->prompt_ids.size()),
                                 active[sl]->pf_orig_hit, req_logits[i], true, pin_r);
+                            wake_attached_followers(sl, active[sl]->pf_done);
                             transition_to_decoding(sl, req_logits[i], false);
                         }
                     }
@@ -1754,9 +1827,17 @@ void Dsv41HttpServer::batch_loop() {
         }
         const int max_m_step = any_vis_step ? 32 : std::clamp(max_ragged_m_.load(std::memory_order_relaxed), 16, kDsv41RaggedMaxRows);
         const int base_k_cap = std::min(7, std::max(0, (max_m_step / B) - 1));
+        // V9-14: Knapsack candidate horizon allows high-confidence DsmlTrie / Suffix / DSpark slots to draft up to 7 tokens
+        // even at B=4..16, then allocates the shared max_m_step - B verify budget by marginal expected survival!
+        static const bool no_knapsack_spec = (std::getenv("NEFON_DSV41_NO_KNAPSACK_SPEC") && std::getenv("NEFON_DSV41_NO_KNAPSACK_SPEC")[0] == '1');
+        const int cand_k_cap = (B == 1 || no_knapsack_spec)
+            ? base_k_cap
+            : std::min(7, std::max(base_k_cap, std::min(6, std::max(0, max_m_step - B))));
         const int widecopy_cap = std::clamp(widecopy_max_k_.load(std::memory_order_relaxed), base_k_cap, Dsv41KvState::kMaxSpecBackup - 1);
         const bool allow_wide_step = (B == 1) && (widecopy_cap > base_k_cap);
-        int budget_rem = std::max(0, max_m_step - B);
+        const int total_spec_budget = std::max(0, max_m_step - B);
+        int budget_rem = total_spec_budget;
+        int slot_hard_cap[Dsv41Engine::kMaxBatchSlots] = {};
 
         const auto td0 = std::chrono::steady_clock::now();
         for (int b = 0; b < B; ++b) {
@@ -1827,7 +1908,8 @@ void Dsv41HttpServer::batch_loop() {
 
             const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
             const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
-            const int max_k_b = std::min({base_k_cap, budget_rem, std::max(0, rem_toks - 1), std::max(0, room_seq - 1)});
+            const int max_k_b = std::min({cand_k_cap, total_spec_budget, std::max(0, rem_toks - 1), std::max(0, room_seq - 1)});
+            slot_hard_cap[b] = max_k_b;
 
             // Active Constrained JSON grammar:
             //   1. GaaD-lite forced-token jump-forward whenever deterministic tokens exist (`fcnt > 0`).
@@ -1903,9 +1985,7 @@ void Dsv41HttpServer::batch_loop() {
                     in.confs.clear();
                 }
             }
-            if (drafted) {
-                budget_rem -= static_cast<int>(in.drafts.size());
-            } else {
+            if (!drafted) {
                 ds_indices[n_ds] = b;
                 ds_slots[n_ds] = s;
                 ds_prev[n_ds] = job->cur_tok;
@@ -1932,19 +2012,80 @@ void Dsv41HttpServer::batch_loop() {
                 const int nb = std::min(8, n_ds - off);
                 std::vector<int32_t> ds_toks[8];
                 std::vector<float> ds_confs[8];
-                engine_.dspark_draft_batch_tp4(ds_slots + off, ds_prev + off, nb, ds_toks, ds_confs, std::min(5, base_k_cap));
+                const int ds_k_req = (B == 1 || no_knapsack_spec)
+                    ? std::min(5, base_k_cap)
+                    : std::min(5, std::max(1, std::min(cand_k_cap, 40 / std::max(1, nb))));
+                engine_.dspark_draft_batch_tp4(ds_slots + off, ds_prev + off, nb, ds_toks, ds_confs, ds_k_req);
                 for (int j = 0; j < nb; ++j) {
                     const int b = ds_indices[off + j];
-                    const int s = step_slots[b];
-                    auto& job = active[s];
-                    const int rem_toks = std::max(0, job->params.max_tokens - static_cast<int>(job->res.gen_ids.size()));
-                    const int room_seq = std::max(0, (max_seq - 8) - engine_.slot_pos(s));
-                    const int max_k_b = std::min({base_k_cap, budget_rem, std::max(0, rem_toks - 1), std::max(0, room_seq - 1)});
+                    const int max_k_b = slot_hard_cap[b];
                     if (max_k_b > 0 && !ds_toks[j].empty()) {
                         const int take = std::min(max_k_b, static_cast<int>(ds_toks[j].size()));
                         spec_in[b].drafts.assign(ds_toks[j].begin(), ds_toks[j].begin() + take);
                         spec_in[b].confs.assign(ds_confs[j].begin(), ds_confs[j].begin() + take);
-                        budget_rem -= take;
+                    }
+                }
+            }
+
+            // V9-14: Knapsack Optimal Marginal-Utility Dynamic Speculative Token Allocation for B >= 2!
+            // Allocates total_spec_budget (max_m_step - B) greedily to whichever (slot b, next_j) has the highest
+            // cumulative survival U_{b,j} = prod_{m=0..j} p_{b,m}, pruning low-utility tails (< min_u) at B >= 4
+            // so uncertain reasoning guesses never thrash cold-expert PCIe bandwidth for high-confidence peers!
+            if (B >= 2) {
+                if (no_knapsack_spec) {
+                    int rem_b = total_spec_budget;
+                    for (int b = 0; b < B; ++b) {
+                        const int take = std::min({static_cast<int>(spec_in[b].drafts.size()), base_k_cap, rem_b});
+                        spec_in[b].drafts.resize(static_cast<size_t>(take));
+                        spec_in[b].confs.resize(static_cast<size_t>(take));
+                        rem_b -= take;
+                    }
+                } else {
+                    int keep_k[Dsv41Engine::kMaxBatchSlots] = {};
+                    float cum_u[Dsv41Engine::kMaxBatchSlots] = {};
+                    float emp_scale[Dsv41Engine::kMaxBatchSlots] = {};
+                    int used_k = 0;
+                    for (int b = 0; b < B; ++b) {
+                        cum_u[b] = 1.0f;
+                        const auto& jres = active[step_slots[b]]->res;
+                        // Blend prior 1.0 with empirical per-slot acceptance ratio once >= 12 tokens drafted
+                        if (used_dsml_b[b] || forced_cnt_b[b] > 0) {
+                            emp_scale[b] = 1.0f;
+                        } else if (jres.spec_drafted >= 12) {
+                            const float emp = static_cast<float>(jres.spec_accepted) / static_cast<float>(jres.spec_drafted);
+                            emp_scale[b] = std::clamp(0.55f + 0.65f * emp, 0.55f, 1.08f);
+                        } else {
+                            emp_scale[b] = 1.0f;
+                        }
+                        // Unconditionally keep GaaD deterministic grammar-forced tokens (p = 1.0)
+                        const int f_keep = std::min({forced_cnt_b[b], static_cast<int>(spec_in[b].drafts.size()), total_spec_budget - used_k});
+                        keep_k[b] = f_keep;
+                        used_k += f_keep;
+                    }
+                    const float min_u = (B >= 8) ? 0.26f : ((B >= 4) ? 0.22f : 0.16f);
+                    while (used_k < total_spec_budget) {
+                        int best_b = -1;
+                        float best_u = -1.0f;
+                        for (int b = 0; b < B; ++b) {
+                            const int j = keep_k[b];
+                            if (j >= static_cast<int>(spec_in[b].drafts.size())) continue;
+                            const float raw_c = (j < static_cast<int>(spec_in[b].confs.size())) ? spec_in[b].confs[j] : 0.5f;
+                            const float p_bj = std::clamp(raw_c * emp_scale[b], 0.05f, 0.99f);
+                            const float next_u = cum_u[b] * p_bj;
+                            if (j > 0 && next_u < min_u) continue;
+                            if (next_u > best_u) {
+                                best_u = next_u;
+                                best_b = b;
+                            }
+                        }
+                        if (best_b < 0) break;
+                        cum_u[best_b] = best_u;
+                        ++keep_k[best_b];
+                        ++used_k;
+                    }
+                    for (int b = 0; b < B; ++b) {
+                        spec_in[b].drafts.resize(static_cast<size_t>(keep_k[b]));
+                        spec_in[b].confs.resize(static_cast<size_t>(keep_k[b]));
                     }
                 }
             }

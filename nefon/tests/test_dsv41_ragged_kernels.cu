@@ -821,6 +821,104 @@ static void test_engram_rank1_and_fast_rope_bitexact(cudaStream_t s) {
     std::printf("[PASS] test_engram_rank1_and_fast_rope_bitexact (Engram 4x Rank-1 + RoPE64/o_attn_f16 0-ULP exact)\n");
 }
 
+static void test_merge_2way_and_tp4_pairs_bitexact(cudaStream_t s) {
+    constexpr int T = 6;
+    constexpr int K = 512;
+    auto i2f = [](int32_t v) -> float {
+        float f = 0.0f;
+        std::memcpy(&f, &v, sizeof(float));
+        return f;
+    };
+    auto f2i = [](float f) -> int32_t {
+        int32_t v = 0;
+        std::memcpy(&v, &f, sizeof(int32_t));
+        return v;
+    };
+
+    // 4 shards [4, T, 2*K] for shared prefix [0..12288) + 1 tail [T, 2*K] for [12288..12600) (partial < K!)
+    std::vector<float> h_gath(4 * T * 2 * K);
+    std::vector<float> h_tail(T * 2 * K);
+    std::vector<std::vector<std::pair<float, int32_t>>> all_cands(T);
+    uint64_t rng = 0xD54199AA5511ULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return static_cast<uint32_t>(rng);
+    };
+
+    for (int sr = 0; sr < 4; ++sr) {
+        for (int t = 0; t < T; ++t) {
+            for (int j = 0; j < K; ++j) {
+                const int32_t gi = sr * 3072 + j * 3 + (t % 3);
+                const float sc = static_cast<float>(static_cast<int>(next_u32() % 200000) - 100000) * 1e-3f + gi * 1e-7f;
+                h_gath[((sr * T + t) * K + j) * 2 + 0] = sc;
+                h_gath[((sr * T + t) * K + j) * 2 + 1] = i2f(gi);
+                all_cands[t].push_back({sc, gi});
+            }
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        for (int j = 0; j < K; ++j) {
+            float* dst = &h_tail[(t * K + j) * 2];
+            if (j < 180) {
+                const int32_t gi = 12288 + j;
+                const float sc = static_cast<float>(static_cast<int>(next_u32() % 220000) - 90000) * 1e-3f + gi * 1e-7f;
+                dst[0] = sc;
+                dst[1] = i2f(gi);
+                all_cands[t].push_back({sc, gi});
+            } else {
+                dst[0] = -1e30f;
+                dst[1] = i2f(-1);
+            }
+        }
+    }
+
+    float *d_gath = nullptr, *d_sh_pairs = nullptr, *d_tail = nullptr;
+    int32_t *d_out_idx = nullptr, *d_out_sh_only = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_gath, h_gath.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_sh_pairs, T * 2 * K * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_tail, h_tail.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_out_idx, T * K * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_out_sh_only, T * K * sizeof(int32_t)));
+    CHECK_CUDA(cudaMemcpyAsync(d_gath, h_gath.data(), h_gath.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    CHECK_CUDA(cudaMemcpyAsync(d_tail, h_tail.data(), h_tail.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+
+    launch_dsv41_merge_tp4_topk(d_gath, T, K, nullptr, nullptr, 0, 0, s, d_sh_pairs);
+    launch_dsv41_merge_2way_topk(d_sh_pairs, nullptr, T, K, d_out_sh_only, nullptr, 0, 0, s);
+    launch_dsv41_merge_2way_topk(d_sh_pairs, d_tail, T, K, d_out_idx, nullptr, 0, 0, s);
+    CHECK_CUDA(cudaStreamSynchronize(s));
+
+    std::vector<float> h_sh_pairs(T * 2 * K);
+    std::vector<int32_t> h_out(T * K), h_sh_only(T * K);
+    CHECK_CUDA(cudaMemcpy(h_sh_pairs.data(), d_sh_pairs, h_sh_pairs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_out.data(), d_out_idx, h_out.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_sh_only.data(), d_out_sh_only, h_sh_only.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+    for (int t = 0; t < T; ++t) {
+        std::vector<int32_t> s1, s2;
+        for (int j = 0; j < K; ++j) {
+            s1.push_back(f2i(h_sh_pairs[(t * K + j) * 2 + 1]));
+            s2.push_back(h_sh_only[t * K + j]);
+        }
+        std::sort(s1.begin(), s1.end());
+        std::sort(s2.begin(), s2.end());
+        CHECK_EQ(static_cast<int>(s1 == s2), 1, "2-way null-tail unpack 0-ULP exact");
+
+        std::sort(all_cands[t].begin(), all_cands[t].end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::vector<int32_t> exp_ids(K), got_ids(K);
+        for (int j = 0; j < K; ++j) {
+            exp_ids[j] = all_cands[t][j].second;
+            got_ids[j] = h_out[t * K + j];
+        }
+        std::sort(exp_ids.begin(), exp_ids.end());
+        std::sort(got_ids.begin(), got_ids.end());
+        CHECK_EQ(static_cast<int>(exp_ids == got_ids), 1, "Shared-Prefix Cascade 4-way + 2-way Top-512 0-ULP exact");
+    }
+
+    cudaFree(d_gath); cudaFree(d_sh_pairs); cudaFree(d_tail); cudaFree(d_out_idx); cudaFree(d_out_sh_only);
+    std::printf("[PASS] test_merge_2way_and_tp4_pairs_bitexact (4-way + 2-way Cascade Top-512 0-ULP exact)\n");
+}
+
 int main() {
     CHECK_CUDA(cudaSetDevice(0));
     cudaStream_t s = nullptr;
@@ -832,6 +930,7 @@ int main() {
     test_hc_mix_tiled_parity(s);
     test_watermark_ephemeral_lru();
     test_engram_rank1_and_fast_rope_bitexact(s);
+    test_merge_2way_and_tp4_pairs_bitexact(s);
     CHECK_CUDA(cudaStreamDestroy(s));
     std::printf("ALL C07 RAGGED KERNEL TESTS PASSED!\n");
     return 0;

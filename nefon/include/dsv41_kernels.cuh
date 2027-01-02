@@ -596,9 +596,19 @@ void launch_dsv41_indexer_topk_pos(
 );
 
 // Merge 4 TP-sharded local top-K (score, global_idx) streams [4, T, 2*K] into exact global top-K.
-// Writes either d_out_idx [T, K] (when non-null) or d_out_cand_mask [T, cand_stride] (when non-null).
+// Writes d_out_idx [T, K] (when non-null), d_out_cand_mask [T, cand_stride] (when non-null),
+// and/or d_out_pairs [T, 2*K] packed (score, __int_as_float(global_idx)) (when non-null).
 void launch_dsv41_merge_tp4_topk(
     const float* d_gathered_pairs, int T, int K,
+    int32_t* d_out_idx, uint8_t* d_out_cand_mask, int cand_stride, int nb_total,
+    cudaStream_t stream,
+    float* d_out_pairs = nullptr
+);
+
+// V9-13: Merge 2 disjoint key-range top-K (score, global_idx) streams ([T, 2*K] shared prefix + optional [T, 2*K] private tail)
+// into exact global top-K (0-ULP bit-exact). If d_pairs_b == nullptr, unpacks d_pairs_a directly.
+void launch_dsv41_merge_2way_topk(
+    const float* d_pairs_a, const float* d_pairs_b, int T, int K,
     int32_t* d_out_idx, uint8_t* d_out_cand_mask, int cand_stride, int nb_total,
     cudaStream_t stream
 );

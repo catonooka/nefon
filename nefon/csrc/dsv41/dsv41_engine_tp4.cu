@@ -1003,6 +1003,8 @@ bool Dsv41Engine::fork_slot_cow_tp4(int src_slot, int dst_slot) {
     const int sfimg = (src_slot == active_slot_) ? live_first_img_pos_ : batch_slots_[src_slot].live_first_img_pos;
 
     dhist.assign(shist.begin(), shist.begin() + std::min(static_cast<size_t>(spos), shist.size()));
+    slot_l20_only_[dst_slot] = slot_l20_only_[src_slot];
+    live_slot_kv_salt_[dst_slot] = live_slot_kv_salt_[src_slot];
     if (dst_slot == active_slot_) {
         kv_.pos = spos;
         kv_.dspark_pos = sdp;
@@ -1197,18 +1199,18 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
         ? (pending_img_spans_.empty() || pending_img_spans_.front().start >= kv_.pos)
         : (allow_mm && dsv41_img_spans_match_limit(live_img_spans_, pending_img_spans_, kv_.pos) == kv_.pos);
     const uint64_t cur_salt = slot_mode_salt_[active_slot_];
-    if (live_slot_kv_salt_[active_slot_] == cur_salt && live_imgs_ok && kv_.pos >= 64 && kv_.pos <= cap_n && kv_.pos <= static_cast<int>(token_history_.size()) &&
+    int live_match_pos = 0;
+    const bool live_cone_ok = (!slot_l20_only_[active_slot_]) || ((N - kv_.pos) >= 2561);
+    if (live_slot_kv_salt_[active_slot_] == cur_salt && live_imgs_ok && live_cone_ok &&
+        kv_.pos >= 64 && kv_.pos <= cap_n && kv_.pos <= static_cast<int>(token_history_.size()) &&
         std::memcmp(token_history_.data(), tokens, static_cast<size_t>(kv_.pos) * sizeof(int32_t)) == 0) {
-        if (kv_.pos < N) {
-            flush_engram_prefetch();
-            live_last_logits_.clear();
-            live_last_logits_pos_ = -1;
-            return kv_.pos;
-        }
         if (kv_.pos == N && cap_n == N && out_exact_logits && live_last_logits_pos_ == N && !live_last_logits_.empty()) {
             flush_engram_prefetch();
             *out_exact_logits = live_last_logits_;
             return N;
+        }
+        if (kv_.pos < N) {
+            live_match_pos = kv_.pos;
         }
     }
 
@@ -1251,6 +1253,7 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
             const auto& bs = batch_slots_[sl];
             if (live_slot_kv_salt_[sl] != cur_salt) continue;
             if (bs.pos < 64 || bs.pos > cap_n || bs.pos > static_cast<int>(bs.token_history.size())) continue;
+            if (slot_l20_only_[sl] && (N - bs.pos) < 2561) continue;
             if (bs.pos < cow_pos) continue;
             if (bs.pos == N && !(out_exact_logits && bs.live_last_logits_pos == N && !bs.live_last_logits.empty())) continue;
             const bool sclean = bs.live_img_spans.empty() || bs.live_img_spans.front().start >= bs.pos;
@@ -1263,6 +1266,13 @@ int Dsv41Engine::try_restore_prefix_tp4(const int32_t* tokens, int N, std::vecto
                 cow_pos = bs.pos;
             }
         }
+    }
+    // Only keep existing active_slot_ KV state if it is ALREADY >= both cow_pos and best_pos!
+    if (live_match_pos > 0 && live_match_pos >= cow_pos && live_match_pos >= best_pos) {
+        flush_engram_prefetch();
+        live_last_logits_.clear();
+        live_last_logits_pos_ = -1;
+        return live_match_pos;
     }
     if (cow_slot >= 0 && cow_pos >= best_pos && cow_pos > 0) {
         flush_engram_prefetch();
@@ -4932,6 +4942,7 @@ void Dsv41Engine::decode_batch_tp4(
         if (sl == active_slot_) kv_.pos = np;
         else batch_slots_[sl].pos = np;
         for (int r = 0; r < 4; ++r) get_kv(sl, r).pos = np;
+        slot_l20_only_[sl] = 0u;
     }
 
     if (all_greedy && out_argmax) {
@@ -5570,6 +5581,43 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         double total_cpu_wait_ms = 0.0;
     } cold_bar;
 
+    // V9-13: Detect common leading physical Radix KV pages across all B active slots for Shared-Prefix Cascade Indexer!
+    int shared_pages_ks[Dsv41KvState::kNumKvSrc] = {};
+    static const bool no_cascade_idx = (std::getenv("NEFON_DSV41_NO_CASCADE_IDX") && std::getenv("NEFON_DSV41_NO_CASCADE_IDX")[0] == '1');
+    if (B >= 2 && !is_tree_step && paged_kv_enabled_ && !no_cascade_idx && M_tot <= 32) {
+        for (int ks = 0; ks < Dsv41KvState::kNumKvSrc; ++ks) {
+            bool all_ok = true;
+            const auto& p0_vec = slot_pages_cref(slots_arr[0], ks);
+            int min_full_pages = static_cast<int>(p0_vec.size());
+            for (int b = 0; b < B; ++b) {
+                const auto& cb_b = get_kv(slots_arr[b], 0).comp[ks];
+                if (!cb_b.paged || !cb_b.use_fp4 || cb_b.causal_offset != 0 || cb_b.clen < cfg.index_topk ||
+                    h_ragged_meta_pin_[0]->slot_topk_cnt[ks][b] != cfg.index_topk) {
+                    all_ok = false;
+                    break;
+                }
+                const auto& pb_vec = slot_pages_cref(slots_arr[b], ks);
+                min_full_pages = std::min({min_full_pages, cb_b.clen / Dsv41PagedKvPool::kPageSize, static_cast<int>(pb_vec.size())});
+            }
+            if (!all_ok || min_full_pages < 4) continue;
+            int p_sh = 0;
+            while (p_sh < min_full_pages) {
+                const int32_t pid = p0_vec[static_cast<size_t>(p_sh)];
+                if (pid < 0) break;
+                bool match = true;
+                for (int b = 1; b < B; ++b) {
+                    if (slot_pages_cref(slots_arr[b], ks)[static_cast<size_t>(p_sh)] != pid) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (!match) break;
+                ++p_sh;
+            }
+            if (p_sh >= 4) shared_pages_ks[ks] = p_sh; // >= 1024 shared compressed keys (>= 2048 raw tokens)
+        }
+    }
+
     run_tp4_parallel([&](int r) {
         auto& gb = gb_[r];
         auto s = ws_[r].compute_stream;
@@ -5829,46 +5877,205 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                                     cfg.qk_rope_head_dim, fc, gb.d_ragged_meta->row_pos, 0, nh_r, 1, false,
                                     Dsv41QuantMode::NONE, nullptr, s);
 
-            // 3. Per-slot tiled FP4 sparse indexer (L0..L20 only; len_b = 1+K_b hits tiled dp4a kernel!)
+            // 3. V9-13: Shared-Prefix Cascade Indexer (B >= 2) + 4-Way Weighted TP4 Sharded Decode Indexer!
             if (lw.indexer.present && ratio > 0 && active_kv_src >= 0) {
-                for (int b = 0; b < B; ++b) {
-                    auto& kv = get_kv(slots_arr[b], r);
-                    const auto& cb = kv.comp[active_kv_src];
-                    const int pb = pos0_arr[b];
-                    const int off = slot_off[b];
-                    const int len = slot_len[b];
-                    const int tk_b = h_ragged_meta_pin_[r]->slot_topk_cnt[active_kv_src][b];
-                    if (tk_b <= 0) continue;
-                    const bool reuse_step0 = !is_tree_step && use_idx_reuse_d && (len >= 2) && (len <= 16) && (cb.clen >= 24576);
-                    const int idx_len = reuse_step0 ? 1 : len;
-                    int32_t* tk_base = gb.topk_idx + static_cast<size_t>(off) * cfg.index_topk;
-                    uint8_t* cm_base = gb.cand_mask + static_cast<size_t>(off) * gb.cand_stride;
-                    launch_dsv41_indexer_topk_pos(
-                        ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
-                        gb.x_f16 + static_cast<size_t>(off) * H,
-                        gb.qr + static_cast<size_t>(off) * cfg.q_lora_rank,
-                        nullptr, gb.rope_comp,
-                        is_tree_step ? gb.d_ragged_meta->row_pos : nullptr, 0,
-                        pb, pb - cb.causal_offset, ratio, idx_len, cb.clen, 0, tk_b,
-                        comp_cand_layer, use_cand_layer,
-                        cfg.candidate_topk_blocks, cfg.candidate_block_size,
-                        cm_base, gb.cand_stride,
-                        tk_base,
-                        gb.idx_work, gb.idx_work_elems, nullptr, s,
-                        cb.ik_codes, cb.ik_scales, cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max,
-                        nullptr, nullptr, 0, nullptr,
-                        cb.paged ? cb.d_page_table : nullptr,
-                        is_tree_step ? tree_old_clen_host[active_kv_src] : -1,
-                        is_tree_step ? (gb.d_tree_comp_mask + static_cast<size_t>(active_kv_src) * 8) : nullptr);
-                    if (reuse_step0) {
-                        for (int lt = 1; lt < len; ++lt) {
-                            HF_CUDA_CHECK(cudaMemcpyAsync(
-                                tk_base + static_cast<size_t>(lt) * tk_b, tk_base,
-                                static_cast<size_t>(tk_b) * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+                static const bool no_shard_idx_dec = (std::getenv("NEFON_DSV41_NO_SHARD_IDX_DEC") && std::getenv("NEFON_DSV41_NO_SHARD_IDX_DEC")[0] == '1');
+                // Asymmetric TP4 key-scoring split [30, 30, 15, 25]: 135W GPU 2 scores 2x fewer keys than 250W GPUs 0/1!
+                static constexpr int kIdxCumW[5] = {0, 30, 60, 75, 100};
+                auto split_clen_256 = [](int total_c, int rr, int& k0_out, int& k1_out) {
+                    k0_out = ((total_c * kIdxCumW[rr]) / 100) & ~255;
+                    k1_out = (rr == 3) ? total_c : (((total_c * kIdxCumW[rr + 1]) / 100) & ~255);
+                };
+
+                const int p_sh = shared_pages_ks[active_kv_src];
+                if (p_sh >= 4) {
+                    // Shared-Prefix Cascade: score [0, K_sh) ONCE across all M_tot packed query rows (wide T_TILE=16/32 INT8-TC!),
+                    // optionally sharded 4-way across TP4 GPUs when K_sh >= 8192, then merge each slot's private tail [K_sh, clen_b)!
+                    const int K_sh = p_sh * Dsv41PagedKvPool::kPageSize;
+                    const auto& cb0 = get_kv(slots_arr[0], r).comp[active_kv_src];
+                    const int tk_k = cfg.index_topk;
+                    const int cb_blks = cfg.candidate_topk_blocks;
+                    const int cand_byte_denom = cfg.candidate_block_size * 8;
+                    // High-offset scratch [18..31 MiB] inside 32 MiB exl3_scratch (iw.wq_b uses < 5 MiB at offset 0 for T <= 32)
+                    uint8_t* sc_hi    = reinterpret_cast<uint8_t*>(ws_[r].exl3_scratch) + (18ULL << 20);
+                    float* d_sh_tk    = reinterpret_cast<float*>(sc_hi);                       // [32, 2*512] = 128 KiB
+                    float* d_sh_cd    = comp_cand_layer ? reinterpret_cast<float*>(sc_hi + (256ULL << 10)) : nullptr; // [32, 2*2048] = 512 KiB
+                    float* d_loc_tk   = reinterpret_cast<float*>(sc_hi + (1ULL << 20));        // 128 KiB
+                    float* d_gath_tk  = reinterpret_cast<float*>(sc_hi + (2ULL << 20));        // 512 KiB
+                    float* d_loc_cd   = comp_cand_layer ? reinterpret_cast<float*>(sc_hi + (3ULL << 20)) : nullptr;   // 512 KiB
+                    float* d_gath_cd  = comp_cand_layer ? reinterpret_cast<float*>(sc_hi + (4ULL << 20)) : nullptr;   // 2 MiB
+                    int32_t* d_tmp_ci = comp_cand_layer ? reinterpret_cast<int32_t*>(sc_hi + (7ULL << 20)) : nullptr; // 256 KiB
+                    int32_t* d_tmp_tk = reinterpret_cast<int32_t*>(sc_hi + (8ULL << 20));      // 64 KiB
+
+                    const bool shard_sh = !no_shard_idx_dec && (K_sh >= 8192);
+                    if (shard_sh) {
+                        int k0 = 0, k1 = 0;
+                        split_clen_256(K_sh, r, k0, k1);
+                        const int local_clen = k1 - k0;
+                        uint8_t* cand_sh = use_cand_layer ? (gb.cand_mask + (k0 / cand_byte_denom)) : nullptr;
+                        launch_dsv41_indexer_topk_pos(
+                            ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
+                            gb.x_f16, gb.qr, nullptr, gb.rope_comp,
+                            gb.d_ragged_meta->row_pos, 0,
+                            0, K_sh * ratio + 16, ratio, M_tot, local_clen, 0, tk_k,
+                            comp_cand_layer, use_cand_layer,
+                            cb_blks, cfg.candidate_block_size,
+                            cand_sh, gb.cand_stride, d_tmp_tk,
+                            gb.idx_work, gb.idx_work_elems, nullptr, s,
+                            cb0.ik_codes, cb0.ik_scales, cb0.ik_bmin, cb0.ik_bmax, cb0.ik_b256_min, cb0.ik_b256_max,
+                            d_loc_tk, d_loc_cd, k0, d_tmp_ci, cb0.d_page_table);
+                        tp4_comm_.allgather_fast_f32(r, d_loc_tk, d_gath_tk, M_tot * tk_k * 2, s);
+                        launch_dsv41_merge_tp4_topk(d_gath_tk, M_tot, tk_k, nullptr, nullptr, 0, 0, s, d_sh_tk);
+                        if (comp_cand_layer) {
+                            tp4_comm_.allgather_fast_f32(r, d_loc_cd, d_gath_cd, M_tot * cb_blks * 2, s);
+                            launch_dsv41_merge_tp4_topk(d_gath_cd, M_tot, cb_blks, nullptr, nullptr, 0, 0, s, d_sh_cd);
+                        }
+                    } else {
+                        uint8_t* cand_sh = use_cand_layer ? gb.cand_mask : nullptr;
+                        launch_dsv41_indexer_topk_pos(
+                            ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
+                            gb.x_f16, gb.qr, nullptr, gb.rope_comp,
+                            gb.d_ragged_meta->row_pos, 0,
+                            0, K_sh * ratio + 16, ratio, M_tot, K_sh, 0, tk_k,
+                            comp_cand_layer, use_cand_layer,
+                            cb_blks, cfg.candidate_block_size,
+                            cand_sh, gb.cand_stride, d_tmp_tk,
+                            gb.idx_work, gb.idx_work_elems, nullptr, s,
+                            cb0.ik_codes, cb0.ik_scales, cb0.ik_bmin, cb0.ik_bmax, cb0.ik_b256_min, cb0.ik_b256_max,
+                            d_sh_tk, d_sh_cd, 0, d_tmp_ci, cb0.d_page_table);
+                    }
+
+                    // Per-slot private tail [K_sh, cb.clen) + exact 2-way merge!
+                    for (int b = 0; b < B; ++b) {
+                        auto& kv = get_kv(slots_arr[b], r);
+                        const auto& cb = kv.comp[active_kv_src];
+                        const int pb = pos0_arr[b];
+                        const int off = slot_off[b];
+                        const int len = slot_len[b];
+                        int32_t* tk_base = gb.topk_idx + static_cast<size_t>(off) * tk_k;
+                        uint8_t* cm_base = gb.cand_mask + static_cast<size_t>(off) * gb.cand_stride;
+                        const int tail_clen = cb.clen - K_sh;
+                        if (tail_clen <= 0) {
+                            launch_dsv41_merge_2way_topk(
+                                d_sh_tk + static_cast<size_t>(off) * (2 * tk_k), nullptr,
+                                len, tk_k, tk_base, nullptr, 0, 0, s);
                             if (comp_cand_layer) {
+                                const int nb_tot = (cb.clen + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                                launch_dsv41_merge_2way_topk(
+                                    d_sh_cd + static_cast<size_t>(off) * (2 * cb_blks), nullptr,
+                                    len, cb_blks, nullptr, cm_base, gb.cand_stride, nb_tot, s);
+                            }
+                        } else {
+                            uint8_t* cand_tail = use_cand_layer ? (cm_base + (K_sh / cand_byte_denom)) : nullptr;
+                            launch_dsv41_indexer_topk_pos(
+                                ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
+                                gb.x_f16 + static_cast<size_t>(off) * H,
+                                gb.qr + static_cast<size_t>(off) * cfg.q_lora_rank,
+                                nullptr, gb.rope_comp,
+                                nullptr, 0,
+                                pb, (pb - cb.causal_offset) - K_sh * ratio, ratio, len, tail_clen, 0, tk_k,
+                                comp_cand_layer, use_cand_layer,
+                                cb_blks, cfg.candidate_block_size,
+                                cand_tail, gb.cand_stride, d_tmp_tk,
+                                gb.idx_work, gb.idx_work_elems, nullptr, s,
+                                cb.ik_codes, cb.ik_scales, cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max,
+                                d_loc_tk, d_loc_cd, K_sh, d_tmp_ci, cb.d_page_table);
+                            launch_dsv41_merge_2way_topk(
+                                d_sh_tk + static_cast<size_t>(off) * (2 * tk_k), d_loc_tk,
+                                len, tk_k, tk_base, nullptr, 0, 0, s);
+                            if (comp_cand_layer) {
+                                const int nb_tot = (cb.clen + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                                launch_dsv41_merge_2way_topk(
+                                    d_sh_cd + static_cast<size_t>(off) * (2 * cb_blks), d_loc_cd,
+                                    len, cb_blks, nullptr, cm_base, gb.cand_stride, nb_tot, s);
+                            }
+                        }
+                    }
+                } else {
+                    for (int b = 0; b < B; ++b) {
+                        auto& kv = get_kv(slots_arr[b], r);
+                        const auto& cb = kv.comp[active_kv_src];
+                        const int pb = pos0_arr[b];
+                        const int off = slot_off[b];
+                        const int len = slot_len[b];
+                        const int tk_b = h_ragged_meta_pin_[r]->slot_topk_cnt[active_kv_src][b];
+                        if (tk_b <= 0) continue;
+                        const bool reuse_step0 = !is_tree_step && use_idx_reuse_d && (len >= 2) && (len <= 16) && (cb.clen >= 24576);
+                        const int idx_len = reuse_step0 ? 1 : len;
+                        int32_t* tk_base = gb.topk_idx + static_cast<size_t>(off) * cfg.index_topk;
+                        uint8_t* cm_base = gb.cand_mask + static_cast<size_t>(off) * gb.cand_stride;
+                        const bool shard_dec = !is_tree_step && !no_shard_idx_dec && (idx_len <= 16) &&
+                                               (cb.clen >= 8192) && (tk_b == cfg.index_topk) &&
+                                               (cb.ik_codes != nullptr) && (cb.ik_scales != nullptr);
+                        if (shard_dec) {
+                            int k0 = 0, k1 = 0;
+                            split_clen_256(cb.clen, r, k0, k1);
+                            const int local_clen = k1 - k0;
+                            const int cand_byte_denom = cfg.candidate_block_size * 8;
+                            uint8_t* sc_base  = reinterpret_cast<uint8_t*>(ws_[r].exl3_scratch) + (16ULL << 20);
+                            float* d_loc_tk   = reinterpret_cast<float*>(sc_base);
+                            float* d_gath_tk  = reinterpret_cast<float*>(sc_base + (1ULL << 20));
+                            float* d_loc_cd   = comp_cand_layer ? reinterpret_cast<float*>(sc_base + (5ULL << 20)) : nullptr;
+                            float* d_gath_cd  = comp_cand_layer ? reinterpret_cast<float*>(sc_base + (6ULL << 20)) : nullptr;
+                            int32_t* d_tmp_ci = comp_cand_layer ? reinterpret_cast<int32_t*>(sc_base + (10ULL << 20)) : nullptr;
+                            uint8_t* cand_sub = use_cand_layer ? (cm_base + (k0 / cand_byte_denom)) : nullptr;
+                            const int32_t* d_pt_i = cb.paged ? cb.d_page_table : nullptr;
+                            const half* sh_bmin  = d_pt_i ? cb.ik_bmin     : (cb.ik_bmin     ? (cb.ik_bmin     + static_cast<size_t>(k0 / 64)  * cfg.index_head_dim) : nullptr);
+                            const half* sh_bmax  = d_pt_i ? cb.ik_bmax     : (cb.ik_bmax     ? (cb.ik_bmax     + static_cast<size_t>(k0 / 64)  * cfg.index_head_dim) : nullptr);
+                            const half* sh_b2min = d_pt_i ? cb.ik_b256_min : (cb.ik_b256_min ? (cb.ik_b256_min + static_cast<size_t>(k0 / 256) * cfg.index_head_dim) : nullptr);
+                            const half* sh_b2max = d_pt_i ? cb.ik_b256_max : (cb.ik_b256_max ? (cb.ik_b256_max + static_cast<size_t>(k0 / 256) * cfg.index_head_dim) : nullptr);
+                            launch_dsv41_indexer_topk_pos(
+                                ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
+                                gb.x_f16 + static_cast<size_t>(off) * H,
+                                gb.qr + static_cast<size_t>(off) * cfg.q_lora_rank,
+                                nullptr, gb.rope_comp,
+                                nullptr, 0,
+                                pb, (pb - cb.causal_offset) - k0 * ratio, ratio, idx_len, local_clen, 0, tk_b,
+                                comp_cand_layer, use_cand_layer,
+                                cfg.candidate_topk_blocks, cfg.candidate_block_size,
+                                cand_sub, gb.cand_stride, tk_base,
+                                gb.idx_work, gb.idx_work_elems, nullptr, s,
+                                d_pt_i ? cb.ik_codes  : (cb.ik_codes  + static_cast<size_t>(k0) * kDsv41IkCodeBytes),
+                                d_pt_i ? cb.ik_scales : (cb.ik_scales + static_cast<size_t>(k0) * kDsv41IkScaleBytes),
+                                sh_bmin, sh_bmax, sh_b2min, sh_b2max,
+                                d_loc_tk, d_loc_cd, k0, d_tmp_ci, d_pt_i);
+                            tp4_comm_.allgather_fast_f32(r, d_loc_tk, d_gath_tk, idx_len * tk_b * 2, s);
+                            launch_dsv41_merge_tp4_topk(d_gath_tk, idx_len, tk_b, tk_base, nullptr, 0, 0, s);
+                            if (comp_cand_layer) {
+                                const int nb_tot = (cb.clen + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                                tp4_comm_.allgather_fast_f32(r, d_loc_cd, d_gath_cd, idx_len * cfg.candidate_topk_blocks * 2, s);
+                                launch_dsv41_merge_tp4_topk(d_gath_cd, idx_len, cfg.candidate_topk_blocks, nullptr,
+                                                            cm_base, gb.cand_stride, nb_tot, s);
+                            }
+                        } else {
+                            launch_dsv41_indexer_topk_pos(
+                                ws_[r].cublas, lw.indexer, ws_[r].exl3_scratch,
+                                gb.x_f16 + static_cast<size_t>(off) * H,
+                                gb.qr + static_cast<size_t>(off) * cfg.q_lora_rank,
+                                nullptr, gb.rope_comp,
+                                is_tree_step ? gb.d_ragged_meta->row_pos : nullptr, 0,
+                                pb, pb - cb.causal_offset, ratio, idx_len, cb.clen, 0, tk_b,
+                                comp_cand_layer, use_cand_layer,
+                                cfg.candidate_topk_blocks, cfg.candidate_block_size,
+                                cm_base, gb.cand_stride,
+                                tk_base,
+                                gb.idx_work, gb.idx_work_elems, nullptr, s,
+                                cb.ik_codes, cb.ik_scales, cb.ik_bmin, cb.ik_bmax, cb.ik_b256_min, cb.ik_b256_max,
+                                nullptr, nullptr, 0, nullptr,
+                                cb.paged ? cb.d_page_table : nullptr,
+                                is_tree_step ? tree_old_clen_host[active_kv_src] : -1,
+                                is_tree_step ? (gb.d_tree_comp_mask + static_cast<size_t>(active_kv_src) * 8) : nullptr);
+                        }
+                        if (reuse_step0) {
+                            for (int lt = 1; lt < len; ++lt) {
                                 HF_CUDA_CHECK(cudaMemcpyAsync(
-                                    cm_base + static_cast<size_t>(lt) * gb.cand_stride, cm_base,
-                                    static_cast<size_t>(gb.cand_stride), cudaMemcpyDeviceToDevice, s));
+                                    tk_base + static_cast<size_t>(lt) * tk_b, tk_base,
+                                    static_cast<size_t>(tk_b) * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+                                if (comp_cand_layer) {
+                                    HF_CUDA_CHECK(cudaMemcpyAsync(
+                                        cm_base + static_cast<size_t>(lt) * gb.cand_stride, cm_base,
+                                        static_cast<size_t>(gb.cand_stride), cudaMemcpyDeviceToDevice, s));
+                                }
                             }
                         }
                     }
@@ -6471,7 +6678,7 @@ int Dsv41Engine::prepare_slot_prefix_tp4(
     if (use_pcache) {
         p_hit = try_restore_prefix_tp4(prompt_tokens.data(), N_prompt, out_exact_logits, max_hit_pos);
     }
-    if (p_hit == 0) reset();
+    if (p_hit == 0) { reset(); slot_l20_only_[slot] = 0u; }
     live_slot_kv_salt_[slot] = slot_mode_salt_[slot];
     return p_hit;
 }
@@ -6482,6 +6689,7 @@ void Dsv41Engine::finalize_slot_prefill_tp4(
     bool save_snapshot, bool pin_root
 ) {
     set_active_slot(slot);
+    slot_l20_only_[slot] = 0u;
     if (weights_.is_tp() && !last_logits.empty()) {
         live_last_logits_ = last_logits;
         live_last_logits_pos_ = N_prompt;
@@ -7517,7 +7725,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
         sync_dev_moe_tables_tp4();
     }
 
-    // 5. Update slot positions on all 4 GPUs + host (+ capture L0..L20 mid-ckpts for prefix restore)
+    // 5. Update slot positions on all 4 GPUs + host (+ incremental Radix publish + L0..L20 mid-ckpts)
     for (int k = 0; k < K; ++k) {
         if (req_len[k] <= 0) continue;
         const int sl = reqs[k].slot;
@@ -7525,6 +7733,10 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
         if (sl == active_slot_) kv_.pos = np;
         else batch_slots_[sl].pos = np;
         for (int r = 0; r < 4; ++r) get_kv(sl, r).pos = np;
+        slot_l20_only_[sl] = reqs[k].run_l21_39 ? 0u : 1u;
+        if (paged_kv_enabled_ && np >= Dsv41PagedKvPool::kPageSize * 2) {
+            publish_slot_radix_tp4(sl, false);
+        }
         if (!reqs[k].run_l21_39 && (np & 1) == 0 && np >= 2048) {
             capture_mid_ckpt_slot_tp4(sl, np);
         }

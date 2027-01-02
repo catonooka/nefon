@@ -336,6 +336,8 @@ public:
     void finalize_slot_prefill_tp4(int slot, int N_prompt, int p_hit,
                                    const std::vector<float>& last_logits,
                                    bool save_snapshot = true, bool pin_root = false);
+    void publish_slot_radix_tp4(int slot, bool pin_root);
+    bool fork_slot_cow_tp4(int src_slot, int dst_slot);
     void dspark_seed_slot_tp4(int slot, int p0, int n_rows, int tap_row_offset);
 
     int slot_pos(int slot) const;
@@ -654,8 +656,6 @@ private:
     void sync_slot_page_table_tp4(int slot, int ks);
     void prepare_slot_pages_for_write_tp4(int slot, int ks, int old_clen, int new_clen);
     void clear_slot_pages_tp4(int slot);
-    void publish_slot_radix_tp4(int slot, bool pin_root);
-    bool fork_slot_cow_tp4(int src_slot, int dst_slot);
     __nv_bfloat16* h_embed_stage_ = nullptr;
     uint8_t* h_is_vis_stage_ = nullptr;
     float*   h_row_alphas_stage_ = nullptr;
@@ -665,6 +665,7 @@ private:
     uint64_t sidecar_epoch_ = 0;
     float    slot_unbound_alpha_[kMaxBatchSlots] = {};
     uint8_t  slot_has_vision_[kMaxBatchSlots] = {};
+    uint8_t  slot_l20_only_[kMaxBatchSlots] = {};
     uint64_t slot_mode_salt_[kMaxBatchSlots] = {};
     uint64_t live_slot_kv_salt_[kMaxBatchSlots] = {};
     static uint64_t compute_mode_salt(uint64_t epoch, float unbound_alpha);

@@ -3671,7 +3671,8 @@ __global__ void k_dsv41_merge_tp4_topk(
     const float* __restrict__ gathered, // [4, T, 2 * K]
     int T, int K,
     int32_t* __restrict__ out_idx,
-    uint8_t* __restrict__ out_mask, int cand_stride, int nb_total
+    uint8_t* __restrict__ out_mask, int cand_stride, int nb_total,
+    float* __restrict__ out_pairs = nullptr
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -3682,8 +3683,17 @@ __global__ void k_dsv41_merge_tp4_topk(
         uint32_t* mw = reinterpret_cast<uint32_t*>(out_mask + static_cast<size_t>(t) * cand_stride);
         for (int w = tid; w < n_words; w += blockDim.x) mw[w] = 0u;
     } else {
-        int32_t* oi = out_idx + static_cast<size_t>(t) * K;
-        for (int j = tid; j < K; j += blockDim.x) oi[j] = -1;
+        if (out_idx != nullptr) {
+            int32_t* oi = out_idx + static_cast<size_t>(t) * K;
+            for (int j = tid; j < K; j += blockDim.x) oi[j] = -1;
+        }
+        if (out_pairs != nullptr) {
+            float* op = out_pairs + static_cast<size_t>(t) * (2 * K);
+            for (int j = tid; j < K; j += blockDim.x) {
+                op[2 * j + 0] = -1e30f;
+                op[2 * j + 1] = __int_as_float(-1);
+            }
+        }
     }
 
     __shared__ uint32_t s_hist[256];
@@ -3697,10 +3707,171 @@ __global__ void k_dsv41_merge_tp4_topk(
     }
     __syncthreads();
 
-    auto load_pair = [&](int i, uint32_t& uval, int32_t& gi) {
+    auto load_pair = [&](int i, uint32_t& uval, int32_t& gi, float& v_out) {
         const int sr = i / K;
         const int j  = i - sr * K;
         const float* p = gathered + (static_cast<size_t>(sr) * T + t) * (2 * K) + 2 * j;
+        const float v = p[0];
+        v_out = v;
+        gi = __float_as_int(p[1]);
+        uval = (gi >= 0 && v > -1e29f) ? float_to_ordered_u32(v) : 0u;
+    };
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        s_hist[tid] = 0u;
+        __syncthreads();
+        const uint32_t mask = (shift == 24) ? 0u : ~((1u << (shift + 8)) - 1u);
+        const uint32_t pref = s_prefix;
+        for (int i = tid; i < total; i += blockDim.x) {
+            uint32_t u; int32_t gi; float v;
+            load_pair(i, u, gi, v);
+            if ((u & mask) == pref) {
+                atomicAdd(&s_hist[(u >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int32_t rem = s_rem;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t c = s_hist[b];
+                if (rem <= static_cast<int32_t>(c)) {
+                    chosen = static_cast<uint32_t>(b);
+                    break;
+                }
+                rem -= static_cast<int32_t>(c);
+            }
+            s_prefix = pref | (chosen << shift);
+            s_rem = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    // Pass 1: strictly greater than thresh (valid only, u > 0)
+    for (int i = tid; i < total; i += blockDim.x) {
+        uint32_t u; int32_t gi; float v;
+        load_pair(i, u, gi, v);
+        if (u > thresh && gi >= 0) {
+            const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+            if (static_cast<int>(pos) < K) {
+                if constexpr (kWriteMask) {
+                    if (gi < nb_total) {
+                        uint32_t* mw = reinterpret_cast<uint32_t*>(out_mask + static_cast<size_t>(t) * cand_stride);
+                        atomicOr(&mw[gi >> 5], 1u << (gi & 31));
+                    }
+                } else {
+                    if (out_idx != nullptr) out_idx[static_cast<size_t>(t) * K + pos] = gi;
+                    if (out_pairs != nullptr) {
+                        float* op = out_pairs + (static_cast<size_t>(t) * K + pos) * 2;
+                        op[0] = v;
+                        op[1] = __int_as_float(gi);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // Pass 2: equal to thresh up to K (valid only, u > 0)
+    if (thresh > 0u) {
+        for (int i = tid; i < total; i += blockDim.x) {
+            uint32_t u; int32_t gi; float v;
+            load_pair(i, u, gi, v);
+            if (u == thresh && gi >= 0) {
+                const uint32_t pos = atomicAdd(&s_out_cnt, 1u);
+                if (static_cast<int>(pos) < K) {
+                    if constexpr (kWriteMask) {
+                        if (gi < nb_total) {
+                            uint32_t* mw = reinterpret_cast<uint32_t*>(out_mask + static_cast<size_t>(t) * cand_stride);
+                            atomicOr(&mw[gi >> 5], 1u << (gi & 31));
+                        }
+                    } else {
+                        if (out_idx != nullptr) out_idx[static_cast<size_t>(t) * K + pos] = gi;
+                        if (out_pairs != nullptr) {
+                            float* op = out_pairs + (static_cast<size_t>(t) * K + pos) * 2;
+                            op[0] = v;
+                            op[1] = __int_as_float(gi);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void launch_dsv41_merge_tp4_topk(
+    const float* d_gathered_pairs, int T, int K,
+    int32_t* d_out_idx, uint8_t* d_out_cand_mask, int cand_stride, int nb_total,
+    cudaStream_t stream,
+    float* d_out_pairs
+) {
+    if (T <= 0 || K <= 0 || !d_gathered_pairs) return;
+    if (d_out_cand_mask != nullptr) {
+        k_dsv41_merge_tp4_topk<true><<<T, 256, 0, stream>>>(
+            d_gathered_pairs, T, K, nullptr, d_out_cand_mask, cand_stride, nb_total, nullptr);
+    } else if (d_out_idx != nullptr || d_out_pairs != nullptr) {
+        k_dsv41_merge_tp4_topk<false><<<T, 256, 0, stream>>>(
+            d_gathered_pairs, T, K, d_out_idx, nullptr, 0, 0, d_out_pairs);
+    }
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+}
+
+template <bool kWriteMask>
+__global__ void k_dsv41_merge_2way_topk(
+    const float* __restrict__ pairs_a, // [T, 2 * K]
+    const float* __restrict__ pairs_b, // nullable [T, 2 * K]
+    int T, int K,
+    int32_t* __restrict__ out_idx,
+    uint8_t* __restrict__ out_mask, int cand_stride, int nb_total
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    if constexpr (kWriteMask) {
+        const int n_words = (nb_total + 31) >> 5;
+        uint32_t* mw = reinterpret_cast<uint32_t*>(out_mask + static_cast<size_t>(t) * cand_stride);
+        for (int w = tid; w < n_words; w += blockDim.x) mw[w] = 0u;
+    } else {
+        int32_t* oi = out_idx + static_cast<size_t>(t) * K;
+        for (int j = tid; j < K; j += blockDim.x) oi[j] = -1;
+    }
+
+    if (pairs_b == nullptr) {
+        __syncthreads();
+        const float* row_a = pairs_a + static_cast<size_t>(t) * (2 * K);
+        for (int j = tid; j < K; j += blockDim.x) {
+            const float v = row_a[2 * j + 0];
+            const int32_t gi = __float_as_int(row_a[2 * j + 1]);
+            if (gi >= 0 && v > -1e29f) {
+                if constexpr (kWriteMask) {
+                    if (gi < nb_total) {
+                        uint32_t* mw = reinterpret_cast<uint32_t*>(out_mask + static_cast<size_t>(t) * cand_stride);
+                        atomicOr(&mw[gi >> 5], 1u << (gi & 31));
+                    }
+                } else {
+                    out_idx[static_cast<size_t>(t) * K + j] = gi;
+                }
+            }
+        }
+        return;
+    }
+
+    const int total = 2 * K;
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ int32_t  s_rem;
+    __shared__ uint32_t s_out_cnt;
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_rem = K;
+        s_out_cnt = 0u;
+    }
+    __syncthreads();
+
+    auto load_pair = [&](int i, uint32_t& uval, int32_t& gi) {
+        const float* p = (i < K)
+            ? (pairs_a + static_cast<size_t>(t) * (2 * K) + 2 * i)
+            : (pairs_b + static_cast<size_t>(t) * (2 * K) + 2 * (i - K));
         const float v = p[0];
         gi = __float_as_int(p[1]);
         uval = (gi >= 0 && v > -1e29f) ? float_to_ordered_u32(v) : 0u;
@@ -3737,7 +3908,6 @@ __global__ void k_dsv41_merge_tp4_topk(
     }
 
     const uint32_t thresh = s_prefix;
-    // Pass 1: strictly greater than thresh (valid only, u > 0)
     for (int i = tid; i < total; i += blockDim.x) {
         uint32_t u; int32_t gi;
         load_pair(i, u, gi);
@@ -3756,7 +3926,6 @@ __global__ void k_dsv41_merge_tp4_topk(
         }
     }
     __syncthreads();
-    // Pass 2: equal to thresh up to K (valid only, u > 0)
     if (thresh > 0u) {
         for (int i = tid; i < total; i += blockDim.x) {
             uint32_t u; int32_t gi;
@@ -3778,18 +3947,18 @@ __global__ void k_dsv41_merge_tp4_topk(
     }
 }
 
-void launch_dsv41_merge_tp4_topk(
-    const float* d_gathered_pairs, int T, int K,
+void launch_dsv41_merge_2way_topk(
+    const float* d_pairs_a, const float* d_pairs_b, int T, int K,
     int32_t* d_out_idx, uint8_t* d_out_cand_mask, int cand_stride, int nb_total,
     cudaStream_t stream
 ) {
-    if (T <= 0 || K <= 0 || !d_gathered_pairs) return;
+    if (T <= 0 || K <= 0 || !d_pairs_a) return;
     if (d_out_cand_mask != nullptr) {
-        k_dsv41_merge_tp4_topk<true><<<T, 256, 0, stream>>>(
-            d_gathered_pairs, T, K, nullptr, d_out_cand_mask, cand_stride, nb_total);
+        k_dsv41_merge_2way_topk<true><<<T, 256, 0, stream>>>(
+            d_pairs_a, d_pairs_b, T, K, nullptr, d_out_cand_mask, cand_stride, nb_total);
     } else if (d_out_idx != nullptr) {
-        k_dsv41_merge_tp4_topk<false><<<T, 256, 0, stream>>>(
-            d_gathered_pairs, T, K, d_out_idx, nullptr, 0, 0);
+        k_dsv41_merge_2way_topk<false><<<T, 256, 0, stream>>>(
+            d_pairs_a, d_pairs_b, T, K, d_out_idx, nullptr, 0, 0);
     }
     HF_CUDA_CHECK(cudaPeekAtLastError());
 }
@@ -4038,9 +4207,18 @@ void launch_dsv41_indexer_topk_pos(
                     d_out_topk_pairs + static_cast<size_t>(t0) * (2 * index_topk));
             }
         } else {
+            if (compute_cand && d_out_cand_pairs != nullptr && need_bmax) {
+                float* d_bmax = d_scores + static_cast<size_t>(tb) * total_clen;
+                k_dsv41_compute_bmax<<<dim3((nb + 255) / 256, tb), 256, 0, stream>>>(
+                    d_scores, d_bmax, t0, tb, total_clen, nb, causal_pos0, ratio, cand_block_size);
+                const int blk_off = k_global_offset / cand_block_size;
+                k_dsv41_pack_topk_pairs<<<tb, 256, 0, stream>>>(
+                    d_bmax, nb, nullptr, cand_topk_blocks, blk_off,
+                    d_out_cand_pairs + static_cast<size_t>(t0) * (2 * cand_topk_blocks));
+            }
             k_dsv41_cand_and_topk<<<tb, 256, 0, stream>>>(
                 d_scores, t0, tb, total_clen, causal_pos0, ratio, index_topk,
-                compute_cand, cand_topk_blocks, cand_block_size,
+                (compute_cand && d_out_cand_pairs == nullptr), cand_topk_blocks, cand_block_size,
                 d_cand_mask ? (d_cand_mask + static_cast<size_t>(t0) * cand_stride) : nullptr,
                 cand_stride, d_topk_idx + static_cast<size_t>(t0) * index_topk);
             if (d_out_topk_pairs != nullptr && d_topk_idx != nullptr) {
