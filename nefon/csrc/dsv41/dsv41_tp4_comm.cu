@@ -479,6 +479,33 @@ __global__ void k_dsv41_tp4_broadcast(
     const uint32_t seq = tp4_cta_begin<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(cta_seq, b);
     const uint32_t slot = seq & (Dsv41Tp4Comm::kSlots - 1);
     float* s_buf = ring_data + (static_cast<size_t>(slot) * 4 + src_rank) * stride_elems;
+    const bool vec4_ok = ((n_floats & 3) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(d_src) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(d_dst) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(s_buf) & 15u) == 0u);
+
+    if (vec4_ok) {
+        const int n4 = n_floats >> 2;
+        const float4* src4 = reinterpret_cast<const float4*>(d_src);
+        float4* dst4 = reinterpret_cast<float4*>(d_dst);
+        float4* sb4  = reinterpret_cast<float4*>(s_buf);
+        if (rank == src_rank) {
+            for (int i = gid; i < n4; i += total_threads) {
+                __stwt(&sb4[i], src4[i]);
+            }
+        }
+        tp4_cta_barrier<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(flags, rank, b, seq, slot);
+        if (rank != src_rank) {
+            for (int i = gid; i < n4; i += total_threads) {
+                dst4[i] = __ldcv(&sb4[i]);
+            }
+        } else if (d_dst != d_src) {
+            for (int i = gid; i < n4; i += total_threads) {
+                dst4[i] = src4[i];
+            }
+        }
+        return;
+    }
 
     if (rank == src_rank) {
         for (int i = gid; i < n_floats; i += total_threads) {

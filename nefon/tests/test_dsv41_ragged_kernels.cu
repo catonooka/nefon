@@ -639,6 +639,158 @@ static void test_watermark_ephemeral_lru() {
     std::printf("[PASS] test_watermark_ephemeral_lru (M<=64 0-evict, M=100 partial %d/80 kept, M=16 lossless expand)\n", cap100);
 }
 
+static void test_engram_rank1_and_fast_rope_bitexact(cudaStream_t s) {
+    // 1. V9-05: 0-ULP bit-exactness of Rank-1 Engram (owner pack_delta + peer add_delta == full h broadcast)
+    {
+        cublasHandle_t cb = nullptr;
+        cublasCreate(&cb);
+        constexpr int T = 19, H = 5120, hc = 4;
+        std::mt19937 rng(20270102u);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+        std::vector<uint8_t> h_codes(static_cast<size_t>(T) * 24 * 256);
+        std::vector<uint8_t> h_scales(static_cast<size_t>(T) * 24 * 8);
+        for (auto& c : h_codes)  c = static_cast<uint8_t>(rng() & 0x7Fu);
+        for (auto& e : h_scales) e = static_cast<uint8_t>(124 + (rng() % 6));
+
+        std::vector<half> h_wkv((hc + 1) * H * 6144);
+        for (auto& w : h_wkv) w = __float2half(dist(rng) * 0.05f);
+        std::vector<float> h_qk(hc * H);
+        for (auto& q : h_qk) q = dist(rng);
+        std::vector<float> h_init(static_cast<size_t>(T) * hc * H);
+        for (auto& x : h_init) x = dist(rng);
+
+        Dsv41EngramLayerWeights ew{};
+        ew.present = true;
+        CHECK_CUDA(cudaMalloc(const_cast<half**>(&ew.wkv), h_wkv.size() * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(const_cast<float**>(&ew.qk_prod), h_qk.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(const_cast<half*>(ew.wkv), h_wkv.data(), h_wkv.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(const_cast<float*>(ew.qk_prod), h_qk.data(), h_qk.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        uint8_t *d_codes = nullptr, *d_scales = nullptr;
+        half *d_e16 = nullptr;
+        float *d_kv = nullptr, *d_href = nullptr, *d_hown = nullptr, *d_hpeer = nullptr, *d_delta = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_codes,  h_codes.size()));
+        CHECK_CUDA(cudaMalloc(&d_scales, h_scales.size()));
+        CHECK_CUDA(cudaMalloc(&d_e16,    static_cast<size_t>(T) * 6144 * sizeof(half)));
+        CHECK_CUDA(cudaMalloc(&d_kv,     static_cast<size_t>(T) * (hc + 1) * H * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_href,   h_init.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_hown,   h_init.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_hpeer,  h_init.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_delta,  static_cast<size_t>(T) * (H + hc) * sizeof(float)));
+
+        CHECK_CUDA(cudaMemcpy(d_codes,  h_codes.data(),  h_codes.size(),  cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_scales, h_scales.data(), h_scales.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_href,   h_init.data(),   h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_hown,   h_init.data(),   h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_hpeer,  h_init.data(),   h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        launch_dsv41_engram_apply(cb, ew, d_codes, d_scales, d_e16, d_kv, d_href, 1e-6f, T, H, hc, s);
+        launch_dsv41_engram_apply_pack_delta(
+            cb, ew, d_codes, d_scales, d_e16, d_kv,
+            d_hown, d_delta, d_delta + static_cast<size_t>(T) * H,
+            1e-6f, T, H, hc, s);
+        launch_dsv41_engram_add_delta(
+            d_hpeer, d_delta, d_delta + static_cast<size_t>(T) * H,
+            T, H, hc, s);
+        CHECK_CUDA(cudaStreamSynchronize(s));
+
+        std::vector<uint32_t> u_ref(h_init.size()), u_own(h_init.size()), u_peer(h_init.size());
+        CHECK_CUDA(cudaMemcpy(u_ref.data(),  d_href,  h_init.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(u_own.data(),  d_hown,  h_init.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(u_peer.data(), d_hpeer, h_init.size() * 4, cudaMemcpyDeviceToHost));
+        size_t mm_own = 0, mm_peer = 0;
+        for (size_t i = 0; i < u_ref.size(); ++i) {
+            if (u_own[i] != u_ref[i]) ++mm_own;
+            if (u_peer[i] != u_ref[i]) ++mm_peer;
+        }
+        CHECK_EQ(static_cast<int>(mm_own),  0, "Engram owner pack_delta 0-ULP bit-exact");
+        CHECK_EQ(static_cast<int>(mm_peer), 0, "Engram peer add_delta 0-ULP bit-exact");
+
+        cudaFree(const_cast<half*>(ew.wkv)); cudaFree(const_cast<float*>(ew.qk_prod));
+        cudaFree(d_codes); cudaFree(d_scales); cudaFree(d_e16); cudaFree(d_kv);
+        cudaFree(d_href); cudaFree(d_hown); cudaFree(d_hpeer); cudaFree(d_delta);
+        cublasDestroy(cb);
+    }
+
+    // 2. V9-07: 0-ULP bit-exactness of multi-head shared-sincos RoPE-64 + o_attn_finish_pos_f16 (both decode T=5 & prefill T=128, nh_r=24)
+    {
+        float2* d_rope = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_rope, 32 * sizeof(float2)));
+        launch_dsv41_init_rope_table(d_rope, 65536, 64, 4096, 10000.0f, 40.0f, 32.0f, 1.0f, s);
+        std::mt19937 rng(424242u);
+        std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+
+        for (int T : {5, 128}) {
+            constexpr int nh_r = 24, D = 512;
+            const size_t n = static_cast<size_t>(T) * nh_r * D;
+            std::vector<float> hx(n);
+            for (float& v : hx) v = dist(rng);
+            std::vector<int32_t> hpos(T);
+            for (int t = 0; t < T; ++t) hpos[t] = 1337 + t * 3;
+
+            float *d_q_ref = nullptr, *d_q_fast = nullptr, *d_o_in = nullptr, *d_o_ref_x = nullptr;
+            half *d_of16_ref = nullptr, *d_of16_fast = nullptr;
+            int32_t* d_pos = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_q_ref,     n * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_q_fast,    n * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_o_in,      n * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_o_ref_x,   n * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_of16_ref,  n * sizeof(half)));
+            CHECK_CUDA(cudaMalloc(&d_of16_fast, n * sizeof(half)));
+            CHECK_CUDA(cudaMalloc(&d_pos,       T * sizeof(int32_t)));
+
+            CHECK_CUDA(cudaMemcpy(d_q_ref,   hx.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_q_fast,  hx.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_o_in,    hx.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_o_ref_x, hx.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_pos,   hpos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+            // Reference q RoPE: call 1 token at a time with vpp=1? No: pass pos_step=2 then divide? Better: call per-head vpp=1 with explicit pos!
+            for (int t = 0; t < T; ++t) {
+                for (int h = 0; h < nh_r; ++h) {
+                    launch_dsv41_finish_pos(
+                        d_q_ref + static_cast<size_t>(t * nh_r + h) * D, nullptr, 0.0f,
+                        1, D, 64, reinterpret_cast<const float*>(d_rope), nullptr, hpos[t], 1, 1, false,
+                        Dsv41QuantMode::NONE, nullptr, s);
+                    launch_dsv41_finish_pos(
+                        d_o_ref_x + static_cast<size_t>(t * nh_r + h) * D, nullptr, 0.0f,
+                        1, D, 64, reinterpret_cast<const float*>(d_rope), nullptr, hpos[t], 1, 1, true,
+                        Dsv41QuantMode::FP8_E4M3, d_of16_ref + static_cast<size_t>(t * nh_r + h) * D, s);
+                }
+            }
+            // Fast multi-head RoPE & fast o_attn_finish_pos_f16:
+            launch_dsv41_finish_pos(
+                d_q_fast, nullptr, 0.0f, T * nh_r, D, 64,
+                reinterpret_cast<const float*>(d_rope), d_pos, 0, nh_r, 1, false,
+                Dsv41QuantMode::NONE, nullptr, s);
+            launch_dsv41_o_attn_finish_pos_f16(
+                d_o_in, T, nh_r, D, 64,
+                reinterpret_cast<const float*>(d_rope), d_pos, 0, d_of16_fast, s);
+            CHECK_CUDA(cudaStreamSynchronize(s));
+
+            std::vector<uint32_t> q_ref(n), q_fast(n);
+            std::vector<uint16_t> o_ref(n), o_fast(n);
+            CHECK_CUDA(cudaMemcpy(q_ref.data(),  d_q_ref,     n * 4, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(q_fast.data(), d_q_fast,    n * 4, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(o_ref.data(),  d_of16_ref,  n * 2, cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(o_fast.data(), d_of16_fast, n * 2, cudaMemcpyDeviceToHost));
+            size_t mm_q = 0, mm_o = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (q_ref[i] != q_fast[i]) ++mm_q;
+                if (o_ref[i] != o_fast[i]) ++mm_o;
+            }
+            CHECK_EQ(static_cast<int>(mm_q), 0, "multi-head shared-sincos q RoPE-64 0-ULP bit-exact");
+            CHECK_EQ(static_cast<int>(mm_o), 0, "o_attn_finish_pos_f16 0-ULP bit-exact");
+
+            cudaFree(d_q_ref); cudaFree(d_q_fast); cudaFree(d_o_in); cudaFree(d_o_ref_x);
+            cudaFree(d_of16_ref); cudaFree(d_of16_fast); cudaFree(d_pos);
+        }
+        cudaFree(d_rope);
+    }
+    std::printf("[PASS] test_engram_rank1_and_fast_rope_bitexact (Engram 4x Rank-1 + RoPE64/o_attn_f16 0-ULP exact)\n");
+}
+
 int main() {
     CHECK_CUDA(cudaSetDevice(0));
     cudaStream_t s = nullptr;
@@ -649,6 +801,7 @@ int main() {
     test_ptr_patch_coalesce_order(s);
     test_hc_mix_tiled_parity(s);
     test_watermark_ephemeral_lru();
+    test_engram_rank1_and_fast_rope_bitexact(s);
     CHECK_CUDA(cudaStreamDestroy(s));
     std::printf("ALL C07 RAGGED KERNEL TESTS PASSED!\n");
     return 0;

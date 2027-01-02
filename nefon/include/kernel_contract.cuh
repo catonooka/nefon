@@ -192,6 +192,8 @@ void launch_exl3_linear(
 );
 
 // Regime B (M >= 32) Smem-staged 142-TFLOPS EXL3 mul1 Prefill GEMM with fused WHT-128 + svh epilogue.
+void set_exl3_prefill_cublas(int device_id, cublasHandle_t handle);
+
 void launch_exl3_linear_prefill(
     const half* x,
     void* scratch,

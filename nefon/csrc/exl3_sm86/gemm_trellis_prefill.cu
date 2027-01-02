@@ -12,6 +12,13 @@
 namespace hf {
 
 cublasHandle_t g_exl3_prefill_cublas = nullptr;
+cublasHandle_t g_exl3_prefill_cublas_by_dev[16] = {};
+
+void set_exl3_prefill_cublas(int device_id, cublasHandle_t handle) {
+    if (device_id >= 0 && device_id < 16) {
+        g_exl3_prefill_cublas_by_dev[device_id] = handle;
+    }
+}
 
 __device__ __forceinline__ void cp_async_cg_16_z(void* smem_ptr, const void* gmem_ptr, bool pred) {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -54,9 +61,8 @@ void exl3_prefill_gemm_142t_kernel(
     constexpr int WN_TILES = 8;      // 2 warps along N -> WN = 64 (8 x n8 tiles)
     constexpr int TILE_U32 = exl3_tile_u32<K_BITS>();
 
-#if defined(__HIP_PLATFORM_AMD__)
-    // 2D L2 cache swizzle: group 4 M-tiles across N-tiles so both x_rot (1 MiB)
-    // and trellis tiles (0.5 MiB) stay resident in small L2 caches (e.g. gfx1150 2 MiB).
+    // 2D L2 cache swizzle (CUDA sm_86 6 MiB L2 + HIP): group 4 M-tiles across N-tiles so both
+    // x_rot (4 * 64 * 5120 * 2 = 2.5 MiB) and trellis tiles stay L2-resident (0-ULP bit-identical!).
     constexpr int GROUP_M = 4;
     const int num_n = gridDim.x;
     const int num_m = gridDim.y;
@@ -70,10 +76,6 @@ void exl3_prefill_gemm_142t_kernel(
     const int tile_n = in_group / cur_gm;
     const int bn = tile_n * BN;
     const int bm = tile_m * BM;
-#else
-    const int bn = blockIdx.x * BN;
-    const int bm = blockIdx.y * BM;
-#endif
     if (bn >= N || bm >= M) return;
 
     const int tid = threadIdx.x;       // 0..255
@@ -1258,9 +1260,10 @@ void launch_exl3_linear_prefill(
     cudaStream_t stream,
     bool input_prerotated
 ) {
+    static const bool cublas_explicit = (std::getenv("HF_EXL3_CUBLAS") != nullptr);
     static const int cublas_mode = []() {
         const char* s = std::getenv("HF_EXL3_CUBLAS");
-        return s ? std::atoi(s) : 0; // 1 = folded-WHT FP32-accum, 2 = folded-WHT FP16-accum, 3 = bit-exact raw-W + FP32-WHT epilogue!
+        return s ? std::atoi(s) : 3; // Default 3 = 0-ULP bit-exact raw-W + FP32-accum cuBLAS + FP32-WHT128 epilogue!
     }();
     const bool out_fp32 = (y_f32 != nullptr && y_f16 == nullptr);
     const size_t x_bytes = static_cast<size_t>(M) * w.in_features * sizeof(half);
@@ -1273,10 +1276,20 @@ void launch_exl3_linear_prefill(
                              : ((w.out_features <= 512 && w.in_features <= 2048) ? (32ULL << 20) : (64ULL << 20)));
     static const int cublas_max_n = []() {
         const char* s = std::getenv("HF_EXL3_CUBLAS_MAX_N");
-        return s ? std::atoi(s) : 8192;
+        return s ? std::atoi(s) : 5120; // N<=5120 (wq_a, wkv, wo_a, wo_b) is 1.22x..1.78x faster on cuBLAS Mode-3; N>=8192 (wq_b) wins on fused 142T!
     }();
+    // Auto Mode-3 skips <=3-bit MoE (where coalesced 2.5b/3b warp-shuffle fused 142T is faster) unless HF_EXL3_CUBLAS was explicitly forced.
+    const bool bits_prefer_cublas = cublas_explicit || (w.bits >= 4 && w.bits != 15 && w.bits != 25 && w.bits != 35);
 
-    if (cublas_mode > 0 && g_exl3_prefill_cublas != nullptr && M >= 256 &&
+    cublasHandle_t cb_handle = g_exl3_prefill_cublas;
+    if (cb_handle == nullptr && cublas_mode > 0) {
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 16) {
+            cb_handle = g_exl3_prefill_cublas_by_dev[cur_dev];
+        }
+    }
+
+    if (cublas_mode > 0 && bits_prefer_cublas && cb_handle != nullptr && M >= 256 &&
         w.out_features <= cublas_max_n &&
         (x_bytes + w_bytes + ytmp_bytes + 4096) <= scratch_lim) {
         ScratchBumpAllocator sb(scratch, scratch_lim);
@@ -1297,10 +1310,10 @@ void launch_exl3_linear_prefill(
                 exl3_dequant_wht_svh_f16_kernel<KB, false><<<dq_grid, 256, 0, stream>>>(
                     w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0, 0, w.is_mcg());
             });
-            cublasSetStream(g_exl3_prefill_cublas, stream);
+            cublasSetStream(cb_handle, stream);
             const float alpha = 1.0f, beta = 0.0f;
             cublasGemmEx(
-                g_exl3_prefill_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                cb_handle, CUBLAS_OP_T, CUBLAS_OP_N,
                 w.out_features, M, w.in_features,
                 &alpha,
                 w_eff, CUDA_R_16F, w.in_features,
@@ -1326,12 +1339,12 @@ void launch_exl3_linear_prefill(
                 w.trellis, w.svh, w_eff, w.in_features, w.out_features, 0, 0, w.is_mcg());
         });
 
-        cublasSetStream(g_exl3_prefill_cublas, stream);
+        cublasSetStream(cb_handle, stream);
         if (cublas_mode == 2) {
             const half alpha_h = __float2half(1.0f), beta_h = __float2half(0.0f);
             half* dst_h = out_fp32 ? y_tmp : y_f16;
             cublasGemmEx(
-                g_exl3_prefill_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                cb_handle, CUBLAS_OP_T, CUBLAS_OP_N,
                 w.out_features, M, w.in_features,
                 &alpha_h,
                 w_eff, CUDA_R_16F, w.in_features,
@@ -1347,7 +1360,7 @@ void launch_exl3_linear_prefill(
         } else {
             const float alpha = 1.0f, beta = 0.0f;
             cublasGemmEx(
-                g_exl3_prefill_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                cb_handle, CUBLAS_OP_T, CUBLAS_OP_N,
                 w.out_features, M, w.in_features,
                 &alpha,
                 w_eff, CUDA_R_16F, w.in_features,

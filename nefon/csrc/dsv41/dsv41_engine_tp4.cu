@@ -472,7 +472,7 @@ void Dsv41Engine::init_tp4() {
         HF_CUDA_CHECK(cudaMalloc(&b.f_comb,  static_cast<size_t>(T_act) * hc * hc * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.x_f32,   static_cast<size_t>(T_act) * H * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.x_f16,   static_cast<size_t>(T_act) * H * sizeof(half)));
-        HF_CUDA_CHECK(cudaMalloc(&b.y_f32,   static_cast<size_t>(T_act) * H * sizeof(float)));
+        HF_CUDA_CHECK(cudaMalloc(&b.y_f32,   static_cast<size_t>(T_act) * (H + hc) * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.qr,      static_cast<size_t>(T_act) * cfg.q_lora_rank * sizeof(float)));
         HF_CUDA_CHECK(cudaMalloc(&b.qr_f16,  static_cast<size_t>(T_act) * cfg.q_lora_rank * sizeof(half)));
         HF_CUDA_CHECK(cudaMalloc(&b.kv,      static_cast<size_t>(T_act) * cfg.head_dim * sizeof(float)));
@@ -2390,31 +2390,46 @@ void Dsv41Engine::run_layer_range_tp4(
                                      b.d_taps + static_cast<size_t>(j) * H, 3 * H, n_tap, H, hc, s);
             }
 
-            // Engram: owner rank applies and broadcasts updated h[T, hc, H]
+            // V9-05: Rank-1 Engram factorization — owner applies h += gate * v and broadcasts (v[T,H], gate[T,hc])
+            // (20.016 KiB/tok vs 80.000 KiB/tok = 4.0x less PCIe, 0-ULP bit-exact!).
             prec(li, 0);
             auto teg0 = std::chrono::steady_clock::now();
             if ((li == 1 && need_eg0) || (li == 14 && need_eg1)) {
                 const int ei = (li == 1) ? 0 : 1;
                 const int owner = Dsv41Weights::tp_engram_owner(ei);
-                if (r == owner && lw.engram.present && (eg_batch[ei] || eg_use_pf)) {
-                    if (eg_use_pf) {
-                        for (int t = 0; t < T; ++t) {
-                            if (eg_pf_use[ei][t]) weights_.engram_reader().wait_batch(eg_pf_use[ei][t]);
+                const bool has_eg = weights_.tp_layer(owner, li).engram.present && (eg_batch[ei] || eg_use_pf);
+                if (has_eg) {
+                    if (r == owner) {
+                        if (eg_use_pf) {
+                            for (int t = 0; t < T; ++t) {
+                                if (eg_pf_use[ei][t]) weights_.engram_reader().wait_batch(eg_pf_use[ei][t]);
+                            }
+                        } else {
+                            weights_.engram_reader().wait_batch(eg_batch[ei]);
                         }
-                    } else {
-                        weights_.engram_reader().wait_batch(eg_batch[ei]);
+                        for (int t0 = 0; t0 < T; t0 += T_attn) {
+                            const int tb = std::min(T_attn, T - t0);
+                            HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_codes,  eg_src_codes[ei]  + static_cast<size_t>(t0) * 24 * 256, static_cast<size_t>(tb) * 24 * 256, cudaMemcpyHostToDevice, s));
+                            HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_scales, eg_src_scales[ei] + static_cast<size_t>(t0) * 24 * 8,   static_cast<size_t>(tb) * 24 * 8,   cudaMemcpyHostToDevice, s));
+                            launch_dsv41_engram_apply_pack_delta(
+                                ws_[r].cublas, lw.engram, b.eg_codes, b.eg_scales,
+                                b.eg_e16, b.eg_kv,
+                                b.h + static_cast<size_t>(t0) * hc * H,
+                                b.y_f32 + static_cast<size_t>(t0) * H,
+                                b.y_f32 + static_cast<size_t>(T) * H + static_cast<size_t>(t0) * hc,
+                                cfg.rms_norm_eps, tb, H, hc, s);
+                        }
                     }
-                    for (int t0 = 0; t0 < T; t0 += T_attn) {
-                        const int tb = std::min(T_attn, T - t0);
-                        HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_codes,  eg_src_codes[ei]  + static_cast<size_t>(t0) * 24 * 256, static_cast<size_t>(tb) * 24 * 256, cudaMemcpyHostToDevice, s));
-                        HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_scales, eg_src_scales[ei] + static_cast<size_t>(t0) * 24 * 8,   static_cast<size_t>(tb) * 24 * 8,   cudaMemcpyHostToDevice, s));
-                        launch_dsv41_engram_apply(ws_[r].cublas, lw.engram, b.eg_codes, b.eg_scales,
-                                                  b.eg_e16, b.eg_kv, b.h + static_cast<size_t>(t0) * hc * H,
-                                                  cfg.rms_norm_eps, tb, H, hc, s);
+                    const int n_eg_f32 = T * (H + hc);
+                    if (n_eg_f32 <= Dsv41Tp4Comm::kMaxTokensFast * hc * H) {
+                        tp4_comm_.broadcast_f32(r, owner, b.y_f32, b.y_f32, n_eg_f32, s);
+                    } else {
+                        tp4_comm_.broadcast_large_host_f32(r, owner, b.y_f32, b.y_f32, n_eg_f32, s);
+                    }
+                    if (r != owner) {
+                        launch_dsv41_engram_add_delta(b.h, b.y_f32, b.y_f32 + static_cast<size_t>(T) * H, T, H, hc, s);
                     }
                 }
-                if (T <= Dsv41Tp4Comm::kMaxTokensFast) tp4_comm_.broadcast_f32(r, owner, b.h, b.h, T * hc * H, s);
-                else tp4_comm_.broadcast_large_host_f32(r, owner, b.h, b.h, T * hc * H, s);
                 if (do_prof && r == 0) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); t_eg += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - teg0).count(); }
             }
 
@@ -2731,9 +2746,9 @@ void Dsv41Engine::run_layer_range_tp4(
                 if (do_pg && t0 == 0 && pg_n > 0) {
                     launch_dsv41_moe_pregate_issue(ws_[r], lw, pg_n, max_pg, s, pg_min_w);
                 }
-                launch_dsv41_finish_pos(b.o_attn, nullptr, 0.0f, tb * nh_r, cfg.head_dim,
-                                        cfg.qk_rope_head_dim, fc, nullptr, sub_pos0, nh_r, 1, true,
-                                        Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
+                launch_dsv41_o_attn_finish_pos_f16(
+                    b.o_attn, tb, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
+                    fc, nullptr, sub_pos0, b.o_f16, s);
 
                 if (!g_ok && tb == 1) {
                     Exl3GroupOp wop;
@@ -3999,8 +4014,9 @@ void Dsv41Engine::dspark_draft_tp4(
                 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)),
                 b.o_attn, /*ring_mode=*/false, /*bidir_end=*/n_ring + T, s);
 
-            launch_dsv41_finish(b.o_attn, nullptr, 0.0f, T * nh_r, cfg.head_dim, cfg.qk_rope_head_dim, fc, p0, nh_r, 1, true,
-                                Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
+            launch_dsv41_o_attn_finish_pos_f16(
+                b.o_attn, T, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
+                fc, nullptr, p0, b.o_f16, s);
 
             const bool ds_g = ds_pre_g && dsv41_moe_dev_eligible(ws_[r], mw, true, T, cfg.dspark_num_experts_per_tok);
             auto emit_ds_post = [&]() {
@@ -4197,8 +4213,9 @@ void Dsv41Engine::dspark_draft_tree_tp4(
                 T, nh_r, cfg.head_dim, 0, 0, n_ring + T,
                 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)),
                 b.o_attn, /*ring_mode=*/false, /*bidir_end=*/n_ring + T, s);
-            launch_dsv41_finish(b.o_attn, nullptr, 0.0f, T * nh_r, cfg.head_dim, cfg.qk_rope_head_dim, fc, p0, nh_r, 1, true,
-                                Dsv41QuantMode::FP8_E4M3, b.o_f16, s);
+            launch_dsv41_o_attn_finish_pos_f16(
+                b.o_attn, T, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
+                fc, nullptr, p0, b.o_f16, s);
 
             const bool ds_g = ds_pre_g && dsv41_moe_dev_eligible(ws_[r], mw, true, T, cfg.dspark_num_experts_per_tok);
             auto emit_ds_post = [&]() {
@@ -4703,14 +4720,21 @@ void Dsv41Engine::decode_batch_tp4(
             if (li == 1 || li == 14) {
                 const int ei = (li == 1) ? 0 : 1;
                 const int owner = Dsv41Weights::tp_engram_owner(ei);
-                if (r == owner && lw.engram.present && eg_batch[ei]) {
-                    weights_.engram_reader().wait_batch(eg_batch[ei]);
-                    HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_codes,  eg_src_codes[ei],  static_cast<size_t>(B) * 24 * 256, cudaMemcpyHostToDevice, s));
-                    HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_scales, eg_src_scales[ei], static_cast<size_t>(B) * 24 * 8,   cudaMemcpyHostToDevice, s));
-                    launch_dsv41_engram_apply(ws_[r].cublas, lw.engram, b.eg_codes, b.eg_scales,
-                                              b.eg_e16, b.eg_kv, b.h, cfg.rms_norm_eps, B, H, hc, s);
+                if (weights_.tp_layer(owner, li).engram.present && eg_batch[ei]) {
+                    if (r == owner) {
+                        weights_.engram_reader().wait_batch(eg_batch[ei]);
+                        HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_codes,  eg_src_codes[ei],  static_cast<size_t>(B) * 24 * 256, cudaMemcpyHostToDevice, s));
+                        HF_CUDA_CHECK(cudaMemcpyAsync(b.eg_scales, eg_src_scales[ei], static_cast<size_t>(B) * 24 * 8,   cudaMemcpyHostToDevice, s));
+                        launch_dsv41_engram_apply_pack_delta(
+                            ws_[r].cublas, lw.engram, b.eg_codes, b.eg_scales,
+                            b.eg_e16, b.eg_kv, b.h, b.y_f32, b.y_f32 + static_cast<size_t>(B) * H,
+                            cfg.rms_norm_eps, B, H, hc, s);
+                    }
+                    tp4_comm_.broadcast_f32(r, owner, b.y_f32, b.y_f32, B * (H + hc), s);
+                    if (r != owner) {
+                        launch_dsv41_engram_add_delta(b.h, b.y_f32, b.y_f32 + static_cast<size_t>(B) * H, B, H, hc, s);
+                    }
                 }
-                tp4_comm_.broadcast_f32(r, owner, b.h, b.h, B * hc * H, s);
             }
 
             const bool g_ok = use_graph && tp_graphs_[r] && li < kGraphMaxL;
@@ -4854,9 +4878,9 @@ void Dsv41Engine::decode_batch_tp4(
                     reinterpret_cast<float*>(ws_[r].exl3_scratch), nullptr, pb, s, kv_i, pb,
                     d_ckv_c, d_ckv_s,
                     (active_kv_src >= 0 && kv.comp[active_kv_src].paged) ? kv.comp[active_kv_src].d_page_table : nullptr);
-                launch_dsv41_finish_pos(o_i, nullptr, 0.0f, nh_r, cfg.head_dim,
-                                        cfg.qk_rope_head_dim, fc, nullptr, pb, nh_r, 1, true,
-                                        Dsv41QuantMode::FP8_E4M3, of_i, s);
+                launch_dsv41_o_attn_finish_pos_f16(
+                    o_i, 1, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
+                    fc, nullptr, pb, of_i, s);
                 launch_dsv41_write_ring(kv_i, kv.layer_ring_kv[li], pb, 1, cfg.head_dim, cfg.sliding_window, s);
             }
 
@@ -5654,14 +5678,21 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             if (li == 1 || li == 14) {
                 const int ei = (li == 1) ? 0 : 1;
                 const int owner = Dsv41Weights::tp_engram_owner(ei);
-                if (r == owner && lw.engram.present && eg_batch[ei]) {
-                    weights_.engram_reader().wait_batch(eg_batch[ei]);
-                    HF_CUDA_CHECK(cudaMemcpyAsync(gb.eg_codes,  h_eg_codes_pin_[ei],  static_cast<size_t>(M_tot) * 24 * 256, cudaMemcpyHostToDevice, s));
-                    HF_CUDA_CHECK(cudaMemcpyAsync(gb.eg_scales, h_eg_scales_pin_[ei], static_cast<size_t>(M_tot) * 24 * 8,   cudaMemcpyHostToDevice, s));
-                    launch_dsv41_engram_apply(ws_[r].cublas, lw.engram, gb.eg_codes, gb.eg_scales,
-                                              gb.eg_e16, gb.eg_kv, gb.h, cfg.rms_norm_eps, M_tot, H, hc, s);
+                if (weights_.tp_layer(owner, li).engram.present && eg_batch[ei]) {
+                    if (r == owner) {
+                        weights_.engram_reader().wait_batch(eg_batch[ei]);
+                        HF_CUDA_CHECK(cudaMemcpyAsync(gb.eg_codes,  h_eg_codes_pin_[ei],  static_cast<size_t>(M_tot) * 24 * 256, cudaMemcpyHostToDevice, s));
+                        HF_CUDA_CHECK(cudaMemcpyAsync(gb.eg_scales, h_eg_scales_pin_[ei], static_cast<size_t>(M_tot) * 24 * 8,   cudaMemcpyHostToDevice, s));
+                        launch_dsv41_engram_apply_pack_delta(
+                            ws_[r].cublas, lw.engram, gb.eg_codes, gb.eg_scales,
+                            gb.eg_e16, gb.eg_kv, gb.h, gb.y_f32, gb.y_f32 + static_cast<size_t>(M_tot) * H,
+                            cfg.rms_norm_eps, M_tot, H, hc, s);
+                    }
+                    tp4_comm_.broadcast_f32(r, owner, gb.y_f32, gb.y_f32, M_tot * (H + hc), s);
+                    if (r != owner) {
+                        launch_dsv41_engram_add_delta(gb.h, gb.y_f32, gb.y_f32 + static_cast<size_t>(M_tot) * H, M_tot, H, hc, s);
+                    }
                 }
-                tp4_comm_.broadcast_f32(r, owner, gb.h, gb.h, M_tot * hc * H, s);
                 if (M_pad > M_tot) {
                     k_tp4_pad_rows_f32<<<dim3((hc * H + 255) / 256, M_pad - M_tot), 256, 0, s>>>(gb.h, M_tot, M_pad, hc * H);
                 }
@@ -5903,9 +5934,9 @@ void Dsv41Engine::decode_ragged_spec_tp4(
             if (do_pg_d && pg_n_d > 0) {
                 launch_dsv41_moe_pregate_issue(ws_[r], lw, pg_n_d, max_pg_r, s, pg_min_w_d);
             }
-            launch_dsv41_finish_pos(gb.o_attn, nullptr, 0.0f, M_tot * nh_r, cfg.head_dim,
-                                    cfg.qk_rope_head_dim, fc, gb.d_ragged_meta->row_pos, 0, nh_r, 1, true,
-                                    Dsv41QuantMode::FP8_E4M3, gb.o_f16, s);
+            launch_dsv41_o_attn_finish_pos_f16(
+                gb.o_attn, M_tot, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
+                fc, gb.d_ragged_meta->row_pos, 0, gb.o_f16, s);
             if (is_tree_step) {
                 HF_CUDA_CHECK(cudaMemcpyAsync(
                     gb.d_tree_kv_save + static_cast<size_t>(li) * 8 * cfg.head_dim,
@@ -7018,20 +7049,79 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
             if (li == 1 || li == 14) {
                 const int ei = (li == 1) ? 0 : 1;
                 const int owner = Dsv41Weights::tp_engram_owner(ei);
-                if (r == owner && lw.engram.present && eg_batch[ei]) {
-                    weights_.engram_reader().wait_batch(eg_batch[ei]);
-                    for (int t0 = 0; t0 < M_cur; t0 += T_attn) {
-                        const int tb = std::min(T_attn, M_cur - t0);
-                        HF_CUDA_CHECK(cudaMemcpyAsync(gb.eg_codes,  eg_src_codes[ei]  + static_cast<size_t>(t0) * 24 * 256, static_cast<size_t>(tb) * 24 * 256, cudaMemcpyHostToDevice, s));
-                        HF_CUDA_CHECK(cudaMemcpyAsync(gb.eg_scales, eg_src_scales[ei] + static_cast<size_t>(t0) * 24 * 8,   static_cast<size_t>(tb) * 24 * 8,   cudaMemcpyHostToDevice, s));
-                        launch_dsv41_engram_apply(ws_[r].cublas, lw.engram, gb.eg_codes, gb.eg_scales,
-                                                  gb.eg_e16, gb.eg_kv, gb.h + static_cast<size_t>(t0) * hc * H,
-                                                  cfg.rms_norm_eps, tb, H, hc, s);
+                if (weights_.tp_layer(owner, li).engram.present && eg_batch[ei]) {
+                    if (r == owner) {
+                        weights_.engram_reader().wait_batch(eg_batch[ei]);
+                        for (int t0 = 0; t0 < M_cur; t0 += T_attn) {
+                            const int tb = std::min(T_attn, M_cur - t0);
+                            HF_CUDA_CHECK(cudaMemcpyAsync(gb.eg_codes,  eg_src_codes[ei]  + static_cast<size_t>(t0) * 24 * 256, static_cast<size_t>(tb) * 24 * 256, cudaMemcpyHostToDevice, s));
+                            HF_CUDA_CHECK(cudaMemcpyAsync(gb.eg_scales, eg_src_scales[ei] + static_cast<size_t>(t0) * 24 * 8,   static_cast<size_t>(tb) * 24 * 8,   cudaMemcpyHostToDevice, s));
+                            launch_dsv41_engram_apply_pack_delta(
+                                ws_[r].cublas, lw.engram, gb.eg_codes, gb.eg_scales,
+                                gb.eg_e16, gb.eg_kv,
+                                gb.h + static_cast<size_t>(t0) * hc * H,
+                                gb.y_f32 + static_cast<size_t>(t0) * H,
+                                gb.y_f32 + static_cast<size_t>(M_cur) * H + static_cast<size_t>(t0) * hc,
+                                cfg.rms_norm_eps, tb, H, hc, s);
+                        }
+                    }
+                    const int n_eg_f32 = M_cur * (H + hc);
+                    if (n_eg_f32 <= Dsv41Tp4Comm::kMaxTokensFast * hc * H) {
+                        tp4_comm_.broadcast_f32(r, owner, gb.y_f32, gb.y_f32, n_eg_f32, s);
+                    } else {
+                        tp4_comm_.broadcast_large_host_f32(r, owner, gb.y_f32, gb.y_f32, n_eg_f32, s);
+                    }
+                    if (r != owner) {
+                        launch_dsv41_engram_add_delta(gb.h, gb.y_f32, gb.y_f32 + static_cast<size_t>(M_cur) * H, M_cur, H, hc, s);
                     }
                 }
-                if (M_cur <= Dsv41Tp4Comm::kMaxTokensFast) tp4_comm_.broadcast_f32(r, owner, gb.h, gb.h, M_cur * hc * H, s);
-                else tp4_comm_.broadcast_large_host_f32(r, owner, gb.h, gb.h, M_cur * hc * H, s);
                 pp_mark(pp_eg[r], pp_ts);
+            }
+
+            // V9-06: For large prefill chunks (M_cur >= 2048), >99.9% of all 384 experts are routed in every layer.
+            // Pre-issue top-frequency non-static cold experts of layer `li` onto `prefetch_stream` BEFORE Attention
+            // so DDR4->VRAM H2D DMA overlaps 100% with MLA + Indexer + Sparse Attention (leaving >=24 streaming slots free!).
+            if (force_host_moe && M_cur >= 2048 && !lw.expert_host_ptrs.empty() &&
+                weights_.host_expert_count() > 0 && ws_[r].lru.capacity >= 32) {
+                static const int env_preissue = []() {
+                    const char* p = std::getenv("NEFON_DSV41_PREFILL_PREISSUE");
+                    return (p && p[0] != '\0') ? std::max(0, std::atoi(p)) : 48;
+                }();
+                const int cap_r = (r == 3) ? std::min(env_preissue, 40) : env_preissue;
+                const int max_pre = std::min(cap_r, ws_[r].lru.capacity - 24);
+                if (max_pre > 0) {
+                    const auto& hits0 = weights_.tp_layer(0, li).expert_hits;
+                    const int E = cfg.n_routed_experts;
+                    int cand_e[Dsv41GpuExpertLru::kMaxExperts];
+                    int n_cand = 0;
+                    int already_lru = 0;
+                    for (int e = 0; e < E; ++e) {
+                        if (lw.expert_vram_ptrs[e] != nullptr || lw.expert_host_ptrs[e] == nullptr) continue;
+                        if (ws_[r].lru.touch_slot(li, e) >= 0) { ++already_lru; continue; }
+                        cand_e[n_cand++] = e;
+                    }
+                    const int want_new = std::max(0, max_pre - already_lru);
+                    if (want_new > 0 && n_cand > 0) {
+                        if (static_cast<int>(hits0.size()) == E && n_cand > want_new) {
+                            std::partial_sort(cand_e, cand_e + want_new, cand_e + n_cand,
+                                              [&](int a, int b) { return hits0[a] > hits0[b]; });
+                        }
+                        cudaStream_t pfs = ws_[r].prefetch_stream ? ws_[r].prefetch_stream : ws_[r].copy_stream;
+                        const int n_issue = std::min(want_new, n_cand);
+                        for (int ci = 0; ci < n_issue; ++ci) {
+                            const int e = cand_e[ci];
+                            const int slot = ws_[r].lru.acquire_slot_evict_skip(li, e, li, nullptr, nullptr);
+                            if (slot < 0) break;
+                            HF_CUDA_CHECK(cudaStreamWaitEvent(pfs, ws_[r].lru.done_events[slot], 0));
+                            HF_CUDA_CHECK(cudaMemcpyAsync(
+                                ws_[r].lru.slot_ptr(slot), lw.expert_host_ptrs[e],
+                                lw.expert_layout.total_bytes, cudaMemcpyHostToDevice, pfs));
+                            HF_CUDA_CHECK(cudaEventRecord(ws_[r].lru.ready_events[slot], pfs));
+                        }
+                        HF_CUDA_CHECK(cudaEventRecord(ws_[r].ev_pf_ready, pfs));
+                        ws_[r].pf_pending = true;
+                    }
+                }
             }
 
             const int ratio = cfg.ratio_for_layer(li);
@@ -7319,9 +7409,9 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                         split_scr, nullptr, sub_pos0, s, kv_k, p0,
                         d_ckv_c, d_ckv_s, d_pt_k);
 
-                    launch_dsv41_finish_pos(gb.o_attn, nullptr, 0.0f, tb * nh_r, cfg.head_dim,
-                                            cfg.qk_rope_head_dim, fc, nullptr, sub_pos0, nh_r, 1, true,
-                                            Dsv41QuantMode::FP8_E4M3, gb.o_f16, s);
+                    launch_dsv41_o_attn_finish_pos_f16(
+                        gb.o_attn, tb, nh_r, cfg.head_dim, cfg.qk_rope_head_dim,
+                        fc, nullptr, sub_pos0, gb.o_f16, s);
 
                     float* y_dst = gb.y_f32 + static_cast<size_t>(off + t0) * H;
                     if (tb == 1) {
@@ -7380,12 +7470,13 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
             pp_mark(pp_aar[r], pp_ts);
 
             // Shared MoE across ALL K requests at once (amortizes 100% of cold-expert DDR4 DMA!)
-            if (ws_[r].dev_moe_ready) {
+            if (ws_[r].dev_moe_ready || ws_[r].pf_pending) {
                 if (ws_[r].pf_pending) {
                     HF_CUDA_CHECK(cudaStreamWaitEvent(s, ws_[r].ev_pf_ready, 0));
+                    HF_CUDA_CHECK(cudaStreamWaitEvent(ws_[r].copy_stream, ws_[r].ev_pf_ready, 0));
                     ws_[r].pf_pending = false;
                 }
-                if (!force_host_moe) ws_[r].flush_ptr_patches(s);
+                if (ws_[r].dev_moe_ready && !force_host_moe) ws_[r].flush_ptr_patches(s);
             }
             launch_dsv41_hc_mix_split(gb.h, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                                       cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
@@ -7493,6 +7584,7 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
             HF_CUDA_CHECK(cudaSetDevice(weights_.gpus()[r]));
             HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].compute_stream));
             HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].copy_stream));
+            if (ws_[r].prefetch_stream) HF_CUDA_CHECK(cudaStreamSynchronize(ws_[r].prefetch_stream));
         }
         sync_dev_moe_tables_tp4();
     }

@@ -385,6 +385,30 @@ void launch_dsv41_engram_apply(
     cudaStream_t stream
 );
 
+// V9-05: 0-ULP Rank-1 Engram factorization: owner applies h += gate * v and packs (v[T, H], gate[T, hc])
+// into 20.016 KiB/tok instead of broadcasting 80.000 KiB/tok h[T, hc, H] (4.0x less PCIe!).
+void launch_dsv41_engram_apply_pack_delta(
+    cublasHandle_t cublas,
+    const Dsv41EngramLayerWeights& ew,
+    const uint8_t* d_codes,
+    const uint8_t* d_scales,
+    half* d_e_f16_scratch,
+    float* d_kv_f32_scratch,
+    float* d_h_f32,            // [T, hc, H] (in/out on owner)
+    float* d_v_out,            // [T, H] packed shared value vector
+    float* d_gate_out,         // [T, hc] packed per-stream scalar gates
+    float eps, int T, int H, int hc,
+    cudaStream_t stream
+);
+
+void launch_dsv41_engram_add_delta(
+    float* d_h_f32,            // [T, hc, H] (in/out on non-owner ranks)
+    const float* d_v_in,       // [T, H]
+    const float* d_gate_in,    // [T, hc]
+    int T, int H, int hc,
+    cudaStream_t stream
+);
+
 // 4. Vector Finish: optional RMSNorm -> optional RoPE (last rd dims) -> optional FP8/FP4 rounding
 //    Can apply to x_f32 in-place, and optionally write F16 copy and/or compressed KV storage.
 void launch_dsv41_finish(
@@ -519,6 +543,18 @@ void launch_dsv41_finish_pos(
     uint8_t* d_out_fp4_scales = nullptr,
     const int32_t* d_page_table = nullptr,
     int page_row0 = 0
+);
+
+// V9-07: Direct read-only o_attn [n_tokens, nh_r, 512] -> inv-RoPE(64) + block-32 FP8_E4M3 -> o_f16.
+// Computes GA102 1:64-rate FP64 sincos ONCE per token-CTA instead of nh_r times and skips dead FP32 DRAM writeback (0-ULP exact!).
+void launch_dsv41_o_attn_finish_pos_f16(
+    const float* d_o_attn_f32,
+    int n_tokens, int nh_r, int head_dim, int rd,
+    const float* d_cos_sin,
+    const int32_t* d_pos_ids,
+    int pos0,
+    half* d_out_f16,
+    cudaStream_t stream
 );
 
 void launch_dsv41_indexer_topk_pos(
