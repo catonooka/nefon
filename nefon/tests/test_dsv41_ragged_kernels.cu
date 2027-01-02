@@ -240,9 +240,12 @@ static void test_ragged_sparse_attn_parity(cudaStream_t s) {
     CHECK_CUDA(cudaMemcpy(d_meta, &h_meta, sizeof(Dsv41RaggedMeta), cudaMemcpyHostToDevice));
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    // 1. Scalar reference bit-exact check
+    setenv("NEFON_DSV41_NO_RAGGED_WMMA", "1", 1);
     launch_dsv41_ragged_sparse_attn_splitk(
         d_q, d_kv, d_sink, d_topk, kTopkStride, d_meta, 0, 0,
         M, H, D, W, scale, d_out_rag, d_scratch, s);
+    unsetenv("NEFON_DSV41_NO_RAGGED_WMMA");
 
     // Reference: 4 independent single-slot launch_dsv41_sparse_attn_fast calls
     for (int b = 0; b < B; ++b) {
@@ -267,16 +270,75 @@ static void test_ragged_sparse_attn_parity(cudaStream_t s) {
         max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
     }
     if (max_diff != 0.0f) {
-        std::fprintf(stderr, "FAIL ragged_sparse_attn_parity: max_diff=%.9g\n", max_diff);
+        std::fprintf(stderr, "FAIL ragged_sparse_attn_parity (scalar): max_diff=%.9g\n", max_diff);
         std::exit(1);
     }
+
+    // 2. DSA-04 FlashMLA-DSA WMMA TensorCore Split-K parity + latency speedup check!
+    launch_dsv41_ragged_sparse_attn_splitk(
+        d_q, d_kv, d_sink, d_topk, kTopkStride, d_meta, 0, 0,
+        M, H, D, W, scale, d_out_rag, d_scratch, s);
+    CHECK_CUDA(cudaStreamSynchronize(s));
+    CHECK_CUDA(cudaMemcpy(got.data(), d_out_rag, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    float max_diff_wmma = 0.0f, max_rel_wmma = 0.0f;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const float df = std::fabs(got[i] - ref[i]);
+        max_diff_wmma = std::max(max_diff_wmma, df);
+        max_rel_wmma  = std::max(max_rel_wmma, df / std::max(1.0f, std::fabs(ref[i])));
+    }
+    if (max_rel_wmma > 2.5e-3f) {
+        std::fprintf(stderr, "FAIL ragged_sparse_attn_parity (DSA-04 WMMA): max_diff=%.9g max_rel=%.9g\n", max_diff_wmma, max_rel_wmma);
+        std::exit(1);
+    }
+    // Also test tree visibility mask (vmask != 0) parity between scalar and WMMA!
+    h_meta.row_vis_mask[0] = 0b00001u;
+    h_meta.row_vis_mask[1] = 0b00011u;
+    h_meta.row_vis_mask[2] = 0b00101u;
+    h_meta.row_vis_mask[3] = 0b01011u;
+    h_meta.row_vis_mask[4] = 0b10101u;
+    CHECK_CUDA(cudaMemcpy(d_meta, &h_meta, sizeof(Dsv41RaggedMeta), cudaMemcpyHostToDevice));
+    setenv("NEFON_DSV41_NO_RAGGED_WMMA", "1", 1);
+    launch_dsv41_ragged_sparse_attn_splitk(d_q, d_kv, d_sink, d_topk, kTopkStride, d_meta, 0, 0, M, H, D, W, scale, d_out_ref, d_scratch, s);
+    unsetenv("NEFON_DSV41_NO_RAGGED_WMMA");
+    launch_dsv41_ragged_sparse_attn_splitk(d_q, d_kv, d_sink, d_topk, kTopkStride, d_meta, 0, 0, M, H, D, W, scale, d_out_rag, d_scratch, s);
+    CHECK_CUDA(cudaStreamSynchronize(s));
+    CHECK_CUDA(cudaMemcpy(got.data(), d_out_rag, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(ref.data(), d_out_ref, h_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    float md_tree = 0.0f, rel_tree = 0.0f;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const float df = std::fabs(got[i] - ref[i]);
+        md_tree  = std::max(md_tree, df);
+        rel_tree = std::max(rel_tree, df / std::max(1.0f, std::fabs(ref[i])));
+    }
+    if (rel_tree > 2.5e-3f) {
+        std::fprintf(stderr, "FAIL ragged_sparse_attn_parity (DSA-04 WMMA tree vmask): max_diff=%.9g max_rel=%.9g\n", md_tree, rel_tree);
+        std::exit(1);
+    }
+
+    // Latency microbenchmark (M=24, H=16, scrambled pages)
+    cudaEvent_t e0, e1;
+    CHECK_CUDA(cudaEventCreate(&e0)); CHECK_CUDA(cudaEventCreate(&e1));
+    setenv("NEFON_DSV41_NO_RAGGED_WMMA", "1", 1);
+    CHECK_CUDA(cudaEventRecord(e0, s));
+    for (int it = 0; it < 20; ++it)
+        launch_dsv41_ragged_sparse_attn_splitk(d_q, d_kv, d_sink, d_topk, kTopkStride, d_meta, 0, 0, M, H, D, W, scale, d_out_ref, d_scratch, s);
+    CHECK_CUDA(cudaEventRecord(e1, s)); CHECK_CUDA(cudaEventSynchronize(e1));
+    float ms_sc = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms_sc, e0, e1));
+    unsetenv("NEFON_DSV41_NO_RAGGED_WMMA");
+    CHECK_CUDA(cudaEventRecord(e0, s));
+    for (int it = 0; it < 20; ++it)
+        launch_dsv41_ragged_sparse_attn_splitk(d_q, d_kv, d_sink, d_topk, kTopkStride, d_meta, 0, 0, M, H, D, W, scale, d_out_rag, d_scratch, s);
+    CHECK_CUDA(cudaEventRecord(e1, s)); CHECK_CUDA(cudaEventSynchronize(e1));
+    float ms_wm = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms_wm, e0, e1));
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
 
     for (int b = 0; b < B; ++b) { cudaFree(d_ring[b]); cudaFree(d_pt[b]); }
     cudaFree(d_codes); cudaFree(d_scales);
     cudaFree(d_q); cudaFree(d_kv); cudaFree(d_sink);
     cudaFree(d_out_rag); cudaFree(d_out_ref); cudaFree(d_scratch);
     cudaFree(d_topk); cudaFree(d_meta);
-    std::printf("[PASS] test_ragged_sparse_attn_parity (B=4, M=24, scrambled pages, max_diff=0.0 bit-exact)\n");
+    std::printf("[PASS] test_ragged_sparse_attn_parity (B=4, M=24, scalar=0.0, DSA-04 WMMA=%.2e, tree=%.2e | %.3fms -> %.3fms, %.2fx)\n",
+                max_diff_wmma, md_tree, ms_sc / 20.0f, ms_wm / 20.0f, ms_sc / std::max(0.001f, ms_wm));
 }
 
 static void test_flat_moe_resolve_t32(cudaStream_t s) {

@@ -933,11 +933,11 @@ void launch_exl3_linear(
 ) {
     static const int pf_min_m = []() {
         const char* s = std::getenv("HF_EXL3_PREFILL_MIN_M");
-        return (s && s[0] >= '1' && s[0] <= '9') ? std::atoi(s) : 17;
+        return (s && s[0] >= '1' && s[0] <= '9') ? std::atoi(s) : 9;
     }();
     const int eff_min_m = (w.in_features <= 5120 && w.out_features <= 8192)
-        ? ((w.bits == 25) ? std::min(pf_min_m, 12) : pf_min_m)
-        : 32;
+        ? pf_min_m
+        : 16;
     if (M >= eff_min_m && (w.in_features % 64 == 0) && (w.out_features % 128 == 0)) {
         launch_exl3_linear_prefill(x, scratch, w, y_f32, y_f16, M, stream);
         return;
@@ -1049,6 +1049,30 @@ void exl3_transposed_mma_group_kernel(
             uint32_t p_lo = __ldg(tp_lane);
             uint32_t a0, a1, a2, a3;
             dq8_mul1_4bit_reg_mma_a(p_lo, lane_id, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tp_lane += kt_stride_u32;
+            x_ptr0 += 8;
+        }
+    } else if constexpr (K_BITS == 3) {
+        const Dq3LaneMeta m3(lane_id);
+        const uint32_t* tp_lane = tile_ptr + (lane_id < 24 ? lane_id : 0);
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_3bit_shfl_mma_a(__ldg(tp_lane), m3, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tp_lane += kt_stride_u32;
+            x_ptr0 += 8;
+        }
+    } else if constexpr (K_BITS == 25) {
+        const Dq25LaneMeta m25(lane_id);
+        const uint32_t* tp_lane = tile_ptr + (lane_id < 20 ? lane_id : 0);
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_25bit_shfl_mma_a(__ldg(tp_lane), m25, a0, a1, a2, a3);
             uint32_t b0 = 0u, b1 = 0u;
             if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
@@ -1301,6 +1325,30 @@ void exl3_transposed_mma_dev_group_kernel(
             tp_lane += kt_stride_u32;
             x_ptr0 += 8;
         }
+    } else if constexpr (K_BITS == 3) {
+        const Dq3LaneMeta m3(lane_id);
+        const uint32_t* tp_lane = tile_ptr + (lane_id < 24 ? lane_id : 0);
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_3bit_shfl_mma_a(__ldg(tp_lane), m3, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tp_lane += kt_stride_u32;
+            x_ptr0 += 8;
+        }
+    } else if constexpr (K_BITS == 25) {
+        const Dq25LaneMeta m25(lane_id);
+        const uint32_t* tp_lane = tile_ptr + (lane_id < 20 ? lane_id : 0);
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_25bit_shfl_mma_a(__ldg(tp_lane), m25, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tp_lane += kt_stride_u32;
+            x_ptr0 += 8;
+        }
     } else {
         for (int kt = k_start; kt < k_end; ++kt) {
             uint32_t a0, a1, a2, a3;
@@ -1531,6 +1579,36 @@ void exl3_mma_flat_kernel(
             tp_lane += kt_stride_u32;
             x_ptr0 += 8;
         }
+    } else if constexpr (K_BITS == 3) {
+        const Dq3LaneMeta m3(lane_id);
+        const uint32_t* tp_lane = tile_ptr + (lane_id < 24 ? lane_id : 0);
+        uint32_t w_cur = (k_start < k_end) ? __ldg(tp_lane) : 0u;
+        for (int kt = k_start; kt < k_end; ++kt) {
+            const uint32_t w_next = (kt + 1 < k_end) ? __ldg(tp_lane + kt_stride_u32) : 0u;
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_3bit_shfl_mma_a(w_cur, m3, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tp_lane += kt_stride_u32;
+            x_ptr0 += 8;
+            w_cur = w_next;
+        }
+    } else if constexpr (K_BITS == 25) {
+        const Dq25LaneMeta m25(lane_id);
+        const uint32_t* tp_lane = tile_ptr + (lane_id < 20 ? lane_id : 0);
+        uint32_t w_cur = (k_start < k_end) ? __ldg(tp_lane) : 0u;
+        for (int kt = k_start; kt < k_end; ++kt) {
+            const uint32_t w_next = (kt + 1 < k_end) ? __ldg(tp_lane + kt_stride_u32) : 0u;
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_25bit_shfl_mma_a(w_cur, m25, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tp_lane += kt_stride_u32;
+            x_ptr0 += 8;
+            w_cur = w_next;
+        }
     } else {
         for (int kt = k_start; kt < k_end; ++kt) {
             uint32_t a0, a1, a2, a3;
@@ -1682,7 +1760,7 @@ void launch_exl3_flat_moe_dev(
     float swiglu_limit,
     cudaStream_t stream
 ) {
-    if (max_exp <= 0 || max_rows <= 0 || T <= 0 || T > 32 ||
+    if (max_exp <= 0 || max_rows <= 0 || T <= 0 || T > 64 ||
         max_exp > Exl3FlatMoeOp::kMaxExp || max_rows > Exl3FlatMoeOp::kMaxRows ||
         (H & 127) != 0 || (inter & 127) != 0) {
         return;
@@ -2556,6 +2634,18 @@ void exl3_multi_splitk_kbit_kernel(
         for (int kt = k_start; kt < k_end; ++kt) {
             uint32_t a0, a1, a2, a3;
             dq8_mul1_3bit_shfl_mma_a(__ldg(tp_lane), m3, a0, a1, a2, a3);
+            uint32_t b0 = 0u, b1 = 0u;
+            if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
+            mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+            tp_lane += kt_stride_u32;
+            x_ptr0 += 8;
+        }
+    } else if constexpr (K_BITS == 25) {
+        const Dq25LaneMeta m25(lane_id);
+        const uint32_t* tp_lane = tile_ptr + (lane_id < 20 ? lane_id : 0);
+        for (int kt = k_start; kt < k_end; ++kt) {
+            uint32_t a0, a1, a2, a3;
+            dq8_mul1_25bit_shfl_mma_a(__ldg(tp_lane), m25, a0, a1, a2, a3);
             uint32_t b0 = 0u, b1 = 0u;
             if (valid_b) { b0 = __ldg(x_ptr0); b1 = __ldg(x_ptr0 + 4); }
             mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);

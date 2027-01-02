@@ -754,13 +754,113 @@ int main() {
             auto t1 = std::chrono::steady_clock::now();
             for (int it = 0; it < 5; ++it) run_f32_ar(true, false);
             double ms_pipe = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / 5.0;
+            // Also verify OPT-15B zero-H2D CPU-fused h_extra_cpu 0-ULP parity!
+            std::vector<float> h_extra(NP);
+            for (size_t i = 0; i < NP; ++i) h_extra[i] = std::cos(0.0007f * static_cast<float>((i % 4093) + 1)) * 0.5f;
+            {
+                std::thread th[4];
+                for (int r = 0; r < 4; ++r) {
+                    th[r] = std::thread([&, r]() {
+                        HF_CUDA_CHECK(cudaSetDevice(r));
+                        comm.allreduce_large_host_f32(r, d_fin[r], d_fout_pipe[r], TP, streams[r], nullptr, h2d_s[r], h_extra.data());
+                    });
+                }
+                for (int r = 0; r < 4; ++r) th[r].join();
+            }
+            std::vector<float> h_ref_ex(NP), h_got_ex(NP);
+            HF_CUDA_CHECK(cudaSetDevice(0));
+            HF_CUDA_CHECK(cudaMemcpy(h_got_ex.data(), d_fout_pipe[0], NP * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < NP; ++i) {
+                float v0 = std::sin(0.0005f * static_cast<float>((i % 8191) + 1) + 0.0f) * 3.0f + h_extra[i];
+                float v1 = std::sin(0.0005f * static_cast<float>((i % 8191) + 1) + 0.4f) * 3.0f;
+                float v2 = std::sin(0.0005f * static_cast<float>((i % 8191) + 1) + 0.8f) * 3.0f;
+                float v3 = std::sin(0.0005f * static_cast<float>((i % 8191) + 1) + 1.2f) * 3.0f;
+                float exp_v = ((v0 + v1) + v2) + v3;
+                if (h_got_ex[i] != exp_v) {
+                    std::fprintf(stderr, "[FAIL] OPT-15B h_extra_cpu Large-AR mismatch at i=%zu: got=%.9g exp=%.9g\n", i, h_got_ex[i], exp_v);
+                    return 1;
+                }
+            }
             for (int r = 0; r < 4; ++r) {
                 HF_CUDA_CHECK(cudaSetDevice(r));
                 cudaStreamDestroy(h2d_s[r]);
                 cudaFree(d_fin[r]); cudaFree(d_fout_seq[r]); cudaFree(d_fout_pipe[r]);
             }
-            std::printf("[PASS] Pipelined Full-Duplex Lossless FP32 Large-AR 0-ULP parity (T=%d: seq=%.2fms -> pipe=%.2fms, %.2fx)\n",
+            std::printf("[PASS] Pipelined Full-Duplex Lossless FP32 Large-AR + OPT-15B h_extra_cpu 0-ULP parity (T=%d: seq=%.2fms -> pipe=%.2fms, %.2fx)\n",
                         TP, ms_seq, ms_pipe, ms_seq / std::max(0.01, ms_pipe));
+        }
+
+        // Test V8 Sprint 2A: Fused 64-CTA Markov mr=256 Batched (B=4, strided) + Top-2 Tree exact parity!
+        {
+            const int MR = 256, B_mk = 4, T_stride = 5;
+            half* d_w2[4] = {}; half* d_m1[4] = {}; float* d_bl[4] = {}; float* d_scr[4] = {};
+            int32_t* d_g1[4] = {}; int32_t* d_g2[4] = {};
+            std::vector<half> h_m1(B_mk * MR);
+            for (int i = 0; i < B_mk * MR; ++i) h_m1[i] = __float2half_rn(0.11f * std::cos(0.13f * i + 0.2f));
+            double best1_v[B_mk], best2_v[B_mk];
+            int32_t best1_g[B_mk], best2_g[B_mk];
+            for (int b = 0; b < B_mk; ++b) { best1_v[b] = best2_v[b] = -1e30; best1_g[b] = best2_g[b] = -1; }
+            for (int r = 0; r < 4; ++r) {
+                std::vector<half> h_w2(static_cast<size_t>(lv) * MR);
+                std::vector<float> h_bl(static_cast<size_t>(B_mk) * T_stride * lv, -5.0f);
+                for (int v = 0; v < lv; ++v) {
+                    const int gid = r * lv + v;
+                    for (int k = 0; k < MR; ++k) {
+                        h_w2[static_cast<size_t>(v) * MR + k] = __float2half_rn(0.03f * std::sin(0.009f * (gid % 1009) + 0.07f * k));
+                    }
+                    for (int b = 0; b < B_mk; ++b) {
+                        float base = std::sin(0.0029f * gid + 0.5f * b) * 1.5f;
+                        if (gid == 15000 + b * 27000) base += 6.0f;      // crisp top-1
+                        if (gid == 18000 + b * 21000) base += 4.2f;      // crisp top-2
+                        h_bl[static_cast<size_t>(b) * T_stride * lv + v] = base;
+                        double dot = 0.0;
+                        for (int k = 0; k < MR; ++k) {
+                            dot += (double)__half2float(h_w2[static_cast<size_t>(v) * MR + k]) *
+                                   (double)__half2float(h_m1[b * MR + k]);
+                        }
+                        const double tot = (double)base + dot;
+                        if (tot > best1_v[b] || (tot == best1_v[b] && gid < best1_g[b])) {
+                            best2_v[b] = best1_v[b]; best2_g[b] = best1_g[b];
+                            best1_v[b] = tot; best1_g[b] = gid;
+                        } else if (tot > best2_v[b] || (tot == best2_v[b] && gid < best2_g[b])) {
+                            best2_v[b] = tot; best2_g[b] = gid;
+                        }
+                    }
+                }
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaMalloc(&d_w2[r], h_w2.size() * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&d_m1[r], h_m1.size() * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&d_bl[r], h_bl.size() * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_scr[r], 4096 * sizeof(float)));
+                HF_CUDA_CHECK(cudaMalloc(&d_g1[r], B_mk * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMalloc(&d_g2[r], B_mk * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMemcpy(d_w2[r], h_w2.data(), h_w2.size() * sizeof(half), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(d_m1[r], h_m1.data(), h_m1.size() * sizeof(half), cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(d_bl[r], h_bl.data(), h_bl.size() * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                comm.argmax_markov_batch_sharded_f32(
+                    r, d_w2[r], d_m1[r], d_bl[r], B_mk, T_stride * lv, lv, r * lv, MR,
+                    d_scr[r], d_g1[r], nullptr, streams[r], d_g2[r]);
+            }
+            for (int r = 0; r < 4; ++r) {
+                HF_CUDA_CHECK(cudaSetDevice(r));
+                HF_CUDA_CHECK(cudaStreamSynchronize(streams[r]));
+                int32_t g1[B_mk], g2[B_mk];
+                HF_CUDA_CHECK(cudaMemcpy(g1, d_g1[r], sizeof(g1), cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(g2, d_g2[r], sizeof(g2), cudaMemcpyDeviceToHost));
+                for (int b = 0; b < B_mk; ++b) {
+                    if (g1[b] != best1_g[b] || g2[b] != best2_g[b]) {
+                        std::fprintf(stderr, "[FAIL] mr=256 batch top2 mismatch r=%d b=%d got=(%d,%d) exp=(%d,%d)\n",
+                                     r, b, g1[b], g2[b], best1_g[b], best2_g[b]);
+                        return 1;
+                    }
+                }
+                cudaFree(d_w2[r]); cudaFree(d_m1[r]); cudaFree(d_bl[r]);
+                cudaFree(d_scr[r]); cudaFree(d_g1[r]); cudaFree(d_g2[r]);
+            }
+            std::printf("[PASS] TP4 Fused 64-CTA argmax_markov_batch_sharded_f32 (MR=256, B=%d, Top-2) exact parity!\n", B_mk);
         }
     }
 

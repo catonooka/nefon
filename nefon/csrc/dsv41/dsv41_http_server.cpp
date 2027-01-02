@@ -1739,10 +1739,24 @@ void Dsv41HttpServer::batch_loop() {
         int32_t ds_prev[Dsv41Engine::kMaxBatchSlots] = {};
         int n_ds = 0;
 
-        const int base_k_cap = std::min(7, std::max(0, (32 / B) - 1));
+        static const int init_max_ragged_m = [&]() {
+            int def_m = 32;
+            if (const char* e = std::getenv("NEFON_DSV41_MAX_RAGGED_M"); e && e[0] >= '1' && e[0] <= '9') {
+                def_m = std::clamp(std::atoi(e), 16, kDsv41RaggedMaxRows);
+            }
+            max_ragged_m_.store(def_m, std::memory_order_relaxed);
+            return def_m;
+        }();
+        (void)init_max_ragged_m;
+        bool any_vis_step = false;
+        for (int b = 0; b < B; ++b) {
+            if (engine_.slot_has_vision(step_slots[b])) { any_vis_step = true; break; }
+        }
+        const int max_m_step = any_vis_step ? 32 : std::clamp(max_ragged_m_.load(std::memory_order_relaxed), 16, kDsv41RaggedMaxRows);
+        const int base_k_cap = std::min(7, std::max(0, (max_m_step / B) - 1));
         const int widecopy_cap = std::clamp(widecopy_max_k_.load(std::memory_order_relaxed), base_k_cap, Dsv41KvState::kMaxSpecBackup - 1);
         const bool allow_wide_step = (B == 1) && (widecopy_cap > base_k_cap);
-        int budget_rem = 32 - B;
+        int budget_rem = std::max(0, max_m_step - B);
 
         const auto td0 = std::chrono::steady_clock::now();
         for (int b = 0; b < B; ++b) {
@@ -1918,7 +1932,7 @@ void Dsv41HttpServer::batch_loop() {
                 const int nb = std::min(8, n_ds - off);
                 std::vector<int32_t> ds_toks[8];
                 std::vector<float> ds_confs[8];
-                engine_.dspark_draft_batch_tp4(ds_slots + off, ds_prev + off, nb, ds_toks, ds_confs);
+                engine_.dspark_draft_batch_tp4(ds_slots + off, ds_prev + off, nb, ds_toks, ds_confs, std::min(5, base_k_cap));
                 for (int j = 0; j < nb; ++j) {
                     const int b = ds_indices[off + j];
                     const int s = step_slots[b];
@@ -3861,6 +3875,12 @@ void Dsv41HttpServer::run() {
             if (body.contains("ar_int16") && body["ar_int16"].is_boolean()) {
                 engine_.set_tp4_ar_int16(body["ar_int16"].get<bool>());
             }
+            if (body.contains("ar_2shot_min_t") && body["ar_2shot_min_t"].is_number_integer()) {
+                engine_.set_tp4_ar_2shot_min_t(std::clamp(body["ar_2shot_min_t"].get<int>(), 0, 64));
+            }
+            if (body.contains("max_ragged_m") && body["max_ragged_m"].is_number_integer()) {
+                max_ragged_m_.store(std::clamp(body["max_ragged_m"].get<int>(), 16, kDsv41RaggedMaxRows), std::memory_order_relaxed);
+            }
             if (body.contains("ghost_cold") && body["ghost_cold"].is_number_integer()) {
                 engine_.set_ghost_cold_mode(std::clamp(body["ghost_cold"].get<int>(), -1, 1));
             }
@@ -3908,6 +3928,8 @@ void Dsv41HttpServer::run() {
             {"moe_min_keep", engine_.moe_tail_min_keep()},
             {"ar_bf16", engine_.tp4_ar_bf16()},
             {"ar_int16", engine_.tp4_ar_int16()},
+            {"ar_2shot_min_t", engine_.tp4_ar_2shot_min_t()},
+            {"max_ragged_m", max_ragged_m_.load(std::memory_order_relaxed)},
             {"ghost_cold", engine_.ghost_cold_mode()},
             {"cpu_cold_ratio", engine_.cpu_cold_ratio()},
             {"cpu_cold_max_m", engine_.cpu_cold_max_m()},

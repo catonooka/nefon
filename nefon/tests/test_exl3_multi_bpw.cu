@@ -87,6 +87,12 @@ __global__ void exl3_multi_bpw_kernel(
         else                          hf::dq8_mul1_6bit_vara_mma_a(tp, m6, b0, b1, b2, b3);
         if (b0 != a0 || b1 != a1 || b2 != a2 || b3 != a3) atomicAdd(mismatch_dequant, 1);
     }
+    if constexpr (BITS == 3) {
+        const hf::Dq3LaneMeta m3(lane);
+        uint32_t s0, s1, s2, s3;
+        hf::dq8_mul1_3bit_shfl_mma_a(tp[lane < 24 ? lane : 0], m3, s0, s1, s2, s3);
+        if (s0 != a0 || s1 != a1 || s2 != a2 || s3 != a3) atomicAdd(mismatch_dequant, 1);
+    }
 
     // Scatter into the m16n8k16 Operand-A layout:
     //   a0 -> (n, k), a1 -> (n+8, k), a2 -> (n, k+8), a3 -> (n+8, k+8)
@@ -169,10 +175,38 @@ bool run_bits(int bits, const std::vector<uint32_t>& host_tiles, int n_tiles) {
     return ok;
 }
 
+__global__ void exl3_25bit_shfl_parity_kernel(
+    const uint32_t* __restrict__ tiles,
+    int* __restrict__ mismatch
+) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const uint32_t* tp = tiles + static_cast<size_t>(blockIdx.x) * 20;
+    uint32_t r0, r1, r2, r3;
+    hf::dq8_exl3_kbit_ldg_mma_a_rt<25>(tp, lane, false, r0, r1, r2, r3);
+    const hf::Dq25LaneMeta m25(lane);
+    uint32_t s0, s1, s2, s3;
+    hf::dq8_mul1_25bit_shfl_mma_a(tp[lane < 20 ? lane : 0], m25, s0, s1, s2, s3);
+    if (s0 != r0 || s1 != r1 || s2 != r2 || s3 != r3) atomicAdd(mismatch, 1);
+}
+
+bool run_25bit_shfl(const std::vector<uint32_t>& host_tiles, int n_tiles) {
+    TestBuffers buf = alloc_buffers(host_tiles.size());
+    if (cudaMemcpy(buf.tiles, host_tiles.data(), host_tiles.size() * sizeof(uint32_t),
+                   cudaMemcpyHostToDevice) != cudaSuccess) std::abort();
+    exl3_25bit_shfl_parity_kernel<<<n_tiles, 32>>>(buf.tiles, buf.mismatch_dequant);
+    int h_mm = -1;
+    const bool ok =
+        cudaDeviceSynchronize() == cudaSuccess &&
+        cudaMemcpy(&h_mm, buf.mismatch_dequant, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess &&
+        h_mm == 0;
+    free_buffers(buf);
+    return ok;
+}
+
 } // namespace
 
 int main() {
-    std::printf("== EXL3 multi-BPW (K = 1,2,3,4,5,6,8) ==\n");
+    std::printf("== EXL3 multi-BPW (K = 1,2,2.5,3,4,5,6,8) ==\n");
 
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaSetDevice(dev) != cudaSuccess) {
@@ -190,6 +224,12 @@ int main() {
                       "K=%d (%d u32 / %d B per tile): GPU dequant bit-exact + fragment linear parity",
                       bits, 8 * bits, 32 * bits);
         check(run_bits(bits, host_tiles, n_tiles), msg);
+    }
+    {
+        std::vector<uint32_t> host_tiles(static_cast<size_t>(n_tiles) * 20);
+        for (auto& v : host_tiles) v = rng();
+        check(run_25bit_shfl(host_tiles, n_tiles),
+              "K=2.5 (20 u32 / 80 B per tile): coalesced warp-shuffle dq8_mul1_25bit_shfl_mma_a 0-ULP bit-exact");
     }
 
     if (g_fail == 0) std::printf("ALL PASS\n");

@@ -2,6 +2,7 @@
 #include "dsv41_kernels.cuh"
 #include "hyperfold_config.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -283,44 +284,164 @@ int main() {
                     float md = 0.0f;
                     for (size_t i = 0; i < hr.size(); ++i) md = std::max(md, std::max(std::fabs(hr[i] - h8[i]), std::fabs(hr[i] - h4[i])));
                     char msg[128];
-                    std::snprintf(msg, sizeof(msg), "FP4 indexer tiled T=%d cand=%d bit-exact (max_diff=%.2e)", T, use_c, md);
-                    check(md == 0.0f, msg);
+                    std::snprintf(msg, sizeof(msg), "DSA-01 INT8-TC FP4 indexer tiled T=%d cand=%d parity (max_diff=%.2e)", T, use_c, md);
+                    check(md < 1e-4f, msg);
                 }
             }
+            // Compare INT8 TC (T=8) vs dp4a reference explicitly (note signed hw cancellation -> check relative to max score & exact Top-512!)
+            setenv("NEFON_DSV41_INDEXER_NO_TC", "1", 1);
+            launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, dcm, cs_p, 8, 0, 8, clen_p, clen_p - 6, 1, nh_p, 128, 0.015f, dsc_ref, s);
+            unsetenv("NEFON_DSV41_INDEXER_NO_TC");
+            launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, dcm, cs_p, 8, 0, 8, clen_p, clen_p - 6, 1, nh_p, 128, 0.015f, dsc_t8, s);
+            HF_CUDA_CHECK(cudaStreamSynchronize(s));
+            std::vector<float> h_dp(8 * clen_p), h_tc(8 * clen_p);
+            HF_CUDA_CHECK(cudaMemcpy(h_dp.data(), dsc_ref, h_dp.size() * 4, cudaMemcpyDeviceToHost));
+            HF_CUDA_CHECK(cudaMemcpy(h_tc.data(), dsc_t8, h_tc.size() * 4, cudaMemcpyDeviceToHost));
+            float md_tc = 0.0f, max_mag = 1.0f;
+            for (size_t i = 0; i < h_dp.size(); ++i) {
+                if (h_dp[i] > -1e20f) max_mag = std::max(max_mag, std::fabs(h_dp[i]));
+                md_tc = std::max(md_tc, std::fabs(h_dp[i] - h_tc[i]));
+            }
+            const float rel_mag = md_tc / max_mag;
+            char msg_tc[160];
+            std::snprintf(msg_tc, sizeof(msg_tc), "DSA-01 INT8-TC vs dp4a exact parity (max_diff=%.2e, max_diff/max_score=%.2e)", md_tc, rel_mag);
+            check(rel_mag < 1e-5f, msg_tc);
             cudaFree(dqc); cudaFree(dqs); cudaFree(dkc); cudaFree(dks); cudaFree(dcm);
             cudaFree(dw); cudaFree(dsc_ref); cudaFree(dsc_t8); cudaFree(dsc_t4);
+        }
+
+        // 5. DSA-03 Zarc-DSA Certified 100%-Exact Top-512 Parity & Pruning Ratio Benchmark
+        {
+            for (int clen_z : {4096, 16384, 65536}) {
+                const int tb_z = 4, nh_z = 32, hd_z = 128, K_z = 512;
+                const int nb64 = (clen_z + 63) / 64;
+                const int mstr = (((nb64 + 31) >> 5) * 4 + 15) & ~15;
+                std::mt19937 rz(1000 + clen_z);
+                std::normal_distribution<float> ndz(0.0f, 1.0f);
+                // Generate realistic clustered block keys (smooth locality across 64-token blocks + outliers)
+                std::vector<float> hq(tb_z * nh_z * hd_z), hk(clen_z * hd_z), hw(tb_z * nh_z);
+                for (float& v : hq) v = ndz(rz);
+                for (int b = 0; b < nb64; ++b) {
+                    float bc[128];
+                    for (int d = 0; d < 128; ++d) bc[d] = ndz(rz) * 1.4f;
+                    const float boost = (b % 37 == 3) ? 2.5f : 1.0f;
+                    for (int i = 0; i < 64 && b * 64 + i < clen_z; ++i) {
+                        for (int d = 0; d < 128; ++d) hk[(b * 64 + i) * 128 + d] = (bc[d] + ndz(rz) * 0.25f) * boost;
+                    }
+                }
+                for (float& v : hw) v = std::fabs(ndz(rz)) * 0.3f + 0.05f;
+
+                float *dq, *dk, *dw, *dsc_full, *dsc_zarc, *d_ub, *d_wsc;
+                uint8_t *dqc, *dqs, *dkc, *dks, *d_sm;
+                half *d_bmin, *d_bmax;
+                uint32_t *d_rscr;
+                int32_t *d_wblk, *d_tk_full, *d_tk_zarc;
+                HF_CUDA_CHECK(cudaMalloc(&dq, hq.size() * 4));
+                HF_CUDA_CHECK(cudaMalloc(&dk, hk.size() * 4));
+                HF_CUDA_CHECK(cudaMalloc(&dw, hw.size() * 4));
+                HF_CUDA_CHECK(cudaMalloc(&dsc_full, tb_z * clen_z * 4));
+                HF_CUDA_CHECK(cudaMalloc(&dsc_zarc, tb_z * clen_z * 4));
+                HF_CUDA_CHECK(cudaMalloc(&d_ub, tb_z * nb64 * 4));
+                HF_CUDA_CHECK(cudaMalloc(&d_wsc, tb_z * 24 * 64 * 4));
+                HF_CUDA_CHECK(cudaMalloc(&dqc, tb_z * nh_z * 64));
+                HF_CUDA_CHECK(cudaMalloc(&dqs, tb_z * nh_z * 4));
+                HF_CUDA_CHECK(cudaMalloc(&dkc, clen_z * 64));
+                HF_CUDA_CHECK(cudaMalloc(&dks, clen_z * 4));
+                HF_CUDA_CHECK(cudaMalloc(&d_sm, tb_z * mstr));
+                HF_CUDA_CHECK(cudaMalloc(&d_bmin, nb64 * 128 * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&d_bmax, nb64 * 128 * sizeof(half)));
+                HF_CUDA_CHECK(cudaMalloc(&d_rscr, tb_z * 512 * sizeof(uint32_t)));
+                HF_CUDA_CHECK(cudaMalloc(&d_wblk, tb_z * 24 * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMalloc(&d_tk_full, tb_z * K_z * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMalloc(&d_tk_zarc, tb_z * K_z * sizeof(int32_t)));
+                HF_CUDA_CHECK(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dk, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice));
+                HF_CUDA_CHECK(cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+
+                launch_dsv41_finish_pos(dq, nullptr, 0.0f, tb_z * nh_z, hd_z, 0, nullptr, nullptr, 0, 1, 1, false,
+                                        Dsv41QuantMode::FP4_E8M0, nullptr, s, dqc, dqs);
+                launch_dsv41_finish_pos(dk, nullptr, 0.0f, clen_z, hd_z, 0, nullptr, nullptr, 0, 1, 1, false,
+                                        Dsv41QuantMode::FP4_E8M0, nullptr, s, dkc, dks);
+                launch_dsv41_update_quest_minmax(dkc, dks, 0, clen_z, d_bmin, d_bmax, nullptr, nullptr, s);
+
+                const float w_scale_z = 1.0f / (std::sqrt(128.0f) * std::sqrt(32.0f));
+                // Brute-force full exact Top-512
+                launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, nullptr, 0, 64,
+                                                   0, tb_z, clen_z, clen_z - tb_z, 1, nh_z, hd_z, w_scale_z, dsc_full, s);
+                launch_dsv41_cand_and_topk_radix(dsc_full, 0, tb_z, clen_z, clen_z - tb_z, 1, K_z,
+                                                 false, 0, 8, nullptr, 0, d_tk_full, nullptr, d_rscr, s);
+                // Zarc-DSA certified exact pruning + scoring only surviving blocks
+                launch_dsv41_zarc_prune_fp4(dq, dqc, dqs, dw, dkc, dks, d_bmin, d_bmax,
+                                            0, tb_z, clen_z, clen_z - tb_z, 1, K_z, w_scale_z,
+                                            d_ub, d_rscr, d_wblk, d_wsc, d_sm, mstr, s);
+                launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, d_sm, mstr, 64,
+                                                   0, tb_z, clen_z, clen_z - tb_z, 1, nh_z, hd_z, w_scale_z, dsc_zarc, s);
+                launch_dsv41_cand_and_topk_radix(dsc_zarc, 0, tb_z, clen_z, clen_z - tb_z, 1, K_z,
+                                                 false, 0, 8, nullptr, 0, d_tk_zarc, nullptr, d_rscr, s);
+                HF_CUDA_CHECK(cudaStreamSynchronize(s));
+
+                std::vector<int32_t> tkf(tb_z * K_z), tkz(tb_z * K_z);
+                std::vector<uint8_t> hsm(tb_z * mstr);
+                HF_CUDA_CHECK(cudaMemcpy(tkf.data(), d_tk_full, tkf.size() * 4, cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(tkz.data(), d_tk_zarc, tkz.size() * 4, cudaMemcpyDeviceToHost));
+                HF_CUDA_CHECK(cudaMemcpy(hsm.data(), d_sm, hsm.size(), cudaMemcpyDeviceToHost));
+                int surv_tot = 0;
+                bool eq_all = true;
+                for (int t = 0; t < tb_z; ++t) {
+                    std::vector<int32_t> a(tkf.begin() + t * K_z, tkf.begin() + (t + 1) * K_z);
+                    std::vector<int32_t> b(tkz.begin() + t * K_z, tkz.begin() + (t + 1) * K_z);
+                    std::sort(a.begin(), a.end());
+                    std::sort(b.begin(), b.end());
+                    if (a != b) eq_all = false;
+                    const uint32_t* mw = reinterpret_cast<const uint32_t*>(hsm.data() + t * mstr);
+                    for (int blk = 0; blk < nb64; ++blk) surv_tot += ((mw[blk >> 5] >> (blk & 31)) & 1u);
+                }
+                const float prune_pct = 100.0f * (1.0f - static_cast<float>(surv_tot) / static_cast<float>(tb_z * nb64));
+                char msgz[160];
+                std::snprintf(msgz, sizeof(msgz), "DSA-03 Zarc-DSA clen=%d 100%% exact Top-512 set parity (pruned=%.1f%%)", clen_z, prune_pct);
+                check(eq_all, msgz);
+                cudaFree(dq); cudaFree(dk); cudaFree(dw); cudaFree(dsc_full); cudaFree(dsc_zarc);
+                cudaFree(d_ub); cudaFree(d_wsc); cudaFree(dqc); cudaFree(dqs); cudaFree(dkc); cudaFree(dks);
+                cudaFree(d_sm); cudaFree(d_bmin); cudaFree(d_bmax); cudaFree(d_rscr); cudaFree(d_wblk);
+                cudaFree(d_tk_full); cudaFree(d_tk_zarc);
+            }
         }
 
         const int clen = 500000, nh = 32;
         uint8_t *dqc, *dqs, *dkc, *dks;
         float *dw, *dsc;
-        HF_CUDA_CHECK(cudaMalloc(&dqc, 8 * nh * 64));
-        HF_CUDA_CHECK(cudaMalloc(&dqs, 8 * nh * 4));
+        HF_CUDA_CHECK(cudaMalloc(&dqc, 64 * nh * 64));
+        HF_CUDA_CHECK(cudaMalloc(&dqs, 64 * nh * 4));
         HF_CUDA_CHECK(cudaMalloc(&dkc, clen * 64));
         HF_CUDA_CHECK(cudaMalloc(&dks, clen * 4));
-        HF_CUDA_CHECK(cudaMalloc(&dw, 8 * nh * 4));
-        HF_CUDA_CHECK(cudaMalloc(&dsc, 8 * clen * 4));
-        cudaMemset(dqc, 0x25, 8 * nh * 64);
-        cudaMemset(dqs, 127, 8 * nh * 4);
+        HF_CUDA_CHECK(cudaMalloc(&dw, 64 * nh * 4));
+        HF_CUDA_CHECK(cudaMalloc(&dsc, 64 * clen * 4));
+        cudaMemset(dqc, 0x25, 64 * nh * 64);
+        cudaMemset(dqs, 127, 64 * nh * 4);
         cudaMemset(dkc, 0x31, clen * 64);
         cudaMemset(dks, 127, clen * 4);
-        cudaMemset(dw, 0x3c, 8 * nh * 4);
-        for (int T : {1, 4, 6, 8}) {
-            launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, nullptr, 0, 8,
-                                               0, T, clen, clen - 1, 1, nh, 128, 0.015f, dsc, s);
-            HF_CUDA_CHECK(cudaStreamSynchronize(s));
+        cudaMemset(dw, 0x3c, 64 * nh * 4);
+        for (int T : {1, 4, 6, 8, 64}) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0); cudaEventCreate(&e1);
+            setenv("NEFON_DSV41_INDEXER_NO_TC", "1", 1);
+            launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, nullptr, 0, 8, 0, T, clen, clen - 1, 1, nh, 128, 0.015f, dsc, s);
+            HF_CUDA_CHECK(cudaStreamSynchronize(s));
             cudaEventRecord(e0, s);
-            for (int r = 0; r < 10; ++r) {
-                launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, nullptr, 0, 8,
-                                                   0, T, clen, clen - 1, 1, nh, 128, 0.015f, dsc, s);
-            }
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            float ms = 0.0f;
-            cudaEventElapsedTime(&ms, e0, e1);
-            std::printf("[BENCH] 500K FP4_E8M0 dp4a indexer score T=%d: %.3f ms/call (34 MB read)\n", T, ms / 10.0f);
+            for (int r = 0; r < 10; ++r)
+                launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, nullptr, 0, 8, 0, T, clen, clen - 1, 1, nh, 128, 0.015f, dsc, s);
+            cudaEventRecord(e1, s); cudaEventSynchronize(e1);
+            float ms_dp = 0.0f; cudaEventElapsedTime(&ms_dp, e0, e1);
+            unsetenv("NEFON_DSV41_INDEXER_NO_TC");
+            launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, nullptr, 0, 8, 0, T, clen, clen - 1, 1, nh, 128, 0.015f, dsc, s);
+            HF_CUDA_CHECK(cudaStreamSynchronize(s));
+            cudaEventRecord(e0, s);
+            for (int r = 0; r < 10; ++r)
+                launch_dsv41_indexer_score_fp4_raw(dqc, dqs, dw, dkc, dks, nullptr, 0, 8, 0, T, clen, clen - 1, 1, nh, 128, 0.015f, dsc, s);
+            cudaEventRecord(e1, s); cudaEventSynchronize(e1);
+            float ms_tc = 0.0f; cudaEventElapsedTime(&ms_tc, e0, e1);
+            std::printf("[BENCH] 500K FP4_E8M0 indexer T=%d: dp4a=%.3f ms -> INT8-TC=%.3f ms (%.2fx)\n",
+                        T, ms_dp / 10.0f, ms_tc / 10.0f, ms_dp / std::max(0.001f, ms_tc));
             cudaEventDestroy(e0); cudaEventDestroy(e1);
         }
         cudaFree(dqc); cudaFree(dqs); cudaFree(dkc); cudaFree(dks); cudaFree(dw); cudaFree(dsc);

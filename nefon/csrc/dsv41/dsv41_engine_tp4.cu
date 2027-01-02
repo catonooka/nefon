@@ -167,9 +167,9 @@ __global__ void k_tp4_add_strided_f32(
 }
 
 static inline int tp4_graph_bucket(int M, int& M_pad) {
-    static constexpr int kBuckets[12] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32};
-    if (M <= 0 || M > 32) { M_pad = M; return -1; }
-    for (int bi = 0; bi < 12; ++bi) {
+    static constexpr int kBuckets[14] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64};
+    if (M <= 0 || M > 64) { M_pad = M; return -1; }
+    for (int bi = 0; bi < 14; ++bi) {
         if (M <= kBuckets[bi]) { M_pad = kBuckets[bi]; return bi; }
     }
     M_pad = M;
@@ -417,7 +417,7 @@ void Dsv41Engine::init_tp4() {
     const size_t idx_work_elems = idx_q_elems + idx_w_elems + idx_qr_elems + idx_scores_elems;
 
     tap_cap_ = (max_batch_slots_ > 1) ? std::min(512, T_act) : std::min(128, T_act);
-    head_logits_cap_ = 32;
+    head_logits_cap_ = 64;
 
     const bool fp32_kv = (std::getenv("NEFON_DSV41_FP32_KV") && std::getenv("NEFON_DSV41_FP32_KV")[0] == '1');
     paged_kv_enabled_ = !fp32_kv && !(std::getenv("NEFON_DSV41_PAGED_KV") && std::getenv("NEFON_DSV41_PAGED_KV")[0] == '0');
@@ -532,10 +532,10 @@ void Dsv41Engine::init_tp4() {
         HF_CUDA_CHECK(cudaMalloc(&b.d_tree_pair_pos,  8 * sizeof(int32_t)));
         HF_CUDA_CHECK(cudaMalloc(&b.d_tree_win_rows,  8 * sizeof(int32_t)));
         if (r == 0) {
-            HF_CUDA_CHECK(cudaMalloc(&b.d_y_cpu_f32, static_cast<size_t>(32) * H * sizeof(float)));
+            HF_CUDA_CHECK(cudaMalloc(&b.d_y_cpu_f32, static_cast<size_t>(64) * H * sizeof(float)));
         }
         if (opts_.enable_dspark && weights_.num_mtp_layers() == 3) {
-            const int dsb = std::max(cfg.dspark_block_size, 32);
+            const int dsb = std::max(cfg.dspark_block_size, 40);
             const int ds_seed_cap = std::min(128, tap_cap_);
             HF_CUDA_CHECK(cudaMalloc(&b.d_taps,         static_cast<size_t>(tap_cap_) * 3 * H * sizeof(float)));
             HF_CUDA_CHECK(cudaMalloc(&b.d_ds_main_x,    static_cast<size_t>(ds_seed_cap) * H * sizeof(float)));
@@ -561,14 +561,14 @@ void Dsv41Engine::init_tp4() {
     HF_CUDA_CHECK(cudaHostAlloc(&h_is_vis_stage_, static_cast<size_t>(T_act) * sizeof(uint8_t), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaHostAlloc(&h_row_alphas_stage_, static_cast<size_t>(T_act) * sizeof(float), cudaHostAllocPortable));
     HF_CUDA_CHECK(cudaHostAlloc(&h_argmax_pin_,  static_cast<size_t>(head_logits_cap_) * sizeof(int32_t), cudaHostAllocPortable));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_tok_pin_,  32 * sizeof(int32_t), cudaHostAllocPortable));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_conf_pin_, 32 * sizeof(float),   cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_tok_pin_,  64 * sizeof(int32_t), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_dspark_conf_pin_, 64 * sizeof(float),   cudaHostAllocPortable));
     for (int r = 0; r < 4; ++r) {
         HF_CUDA_CHECK(cudaHostAlloc(&h_ragged_meta_pin_[r], sizeof(Dsv41RaggedMeta), cudaHostAllocPortable));
     }
     HF_CUDA_CHECK(cudaHostAlloc(&h_ragged_keep_pin_, kDsv41RaggedMaxSlots * sizeof(int32_t), cudaHostAllocPortable));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_x_cpu_f16_, static_cast<size_t>(32) * H * sizeof(half), cudaHostAllocPortable));
-    HF_CUDA_CHECK(cudaHostAlloc(&h_y_cpu_f32_, static_cast<size_t>(32) * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_x_cpu_f16_, static_cast<size_t>(64) * H * sizeof(half), cudaHostAllocPortable));
+    HF_CUDA_CHECK(cudaHostAlloc(&h_y_cpu_f32_, static_cast<size_t>(64) * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped));
     HF_CUDA_CHECK(cudaSetDevice(gpus[0]));
     HF_CUDA_CHECK(cudaHostGetDevicePointer(&d_y_cpu_mapped_, h_y_cpu_f32_, 0));
 
@@ -659,7 +659,7 @@ void Dsv41Engine::init_tp4() {
                     ephem_added += ws_[r].lru.add_ephemeral_region(gpus[r], static_cast<uint8_t*>(base_p) + keep_b, total_b - keep_b);
                 }
             };
-            add_tail(b.h,                 static_cast<size_t>(T_act) * hc * H * sizeof(float), 4ULL << 20);
+            add_tail(b.h,                 static_cast<size_t>(T_act) * hc * H * sizeof(float), 6ULL << 20);
             add_tail(ws_[r].exl3_scratch, ws_[r].exl3_scratch_bytes,                           36ULL << 20);
             add_tail(b.x_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20);
             add_tail(b.y_f32,             static_cast<size_t>(T_act) * H * sizeof(float),      4ULL << 20);
@@ -2886,17 +2886,17 @@ void Dsv41Engine::run_layer_range_tp4(
                                         solo_ub_alpha, nullptr, s, solo_vl_iso, 0u, ws_[r].cublas);
             }
             if (T <= Dsv41Tp4Comm::kMaxTokensFast) {
-                tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.h, b.f_post, b.f_comb, T, hc, s);
+                tp4_comm_.allreduce_hc_post_f32(r, b.y_f32, b.h, b.f_post, b.f_comb, T, hc, s, nullptr, b.f_pre, b.pre);
             } else {
                 auto tmar0 = std::chrono::steady_clock::now();
                 tp4_comm_.allreduce_large_host_f32(r, b.y_f32, b.y_f32, T, s, b.x_f32, ws_[r].copy_stream);
                 if (do_prof && r == 0 && T > 8) t_mar += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tmar0).count();
                 launch_dsv41_hc_post(b.y_f32, b.h, b.f_post, b.f_comb, T, H, hc, b.h, s);
+                HF_CUDA_CHECK(cudaMemcpyAsync(b.pre, b.f_pre, static_cast<size_t>(T) * hc * sizeof(float), cudaMemcpyDeviceToDevice, s));
             }
             if (unbound_sidecar_.loaded && solo_ub_alpha > 0.0f) {
                 apply_dsv41_sidecar_unbound_proj(unbound_sidecar_, r, li, b.h, T, H, hc, solo_ub_alpha, nullptr, s);
             }
-            HF_CUDA_CHECK(cudaMemcpyAsync(b.pre, b.f_pre, static_cast<size_t>(T) * hc * sizeof(float), cudaMemcpyDeviceToDevice, s));
             prec(li, 7);
             if (do_prof && r == 0) { HF_CUDA_CHECK(cudaStreamSynchronize(s)); t_moe += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tmo0).count(); }
         }
@@ -3236,7 +3236,7 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
     const int* slot_grammar_stride
 ) {
     out_toks.assign(M_rows, -1);
-    if (M_rows <= 0 || B <= 0 || M_rows > 32) return;
+    if (M_rows <= 0 || B <= 0 || M_rows > 64) return;
 
     bool any_sup = false;
     if (slot_sup_tok && slot_sup_bias) {
@@ -3260,15 +3260,15 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
     }
 
     constexpr int kCap = 256;
-    // Place per-row metadata BEFORE `cands[32 * kCap]` so D2H copies only active `M_rows` rows (~8-12 KB instead of 66 KB)!
+    // Place per-row metadata BEFORE `cands[64 * kCap]` so D2H copies only active `M_rows` rows!
     struct RankScratch32 {
-        int32_t cnt[32];
-        float rmax[32];
-        int32_t rarg[32];
-        Tp4LogitCand cands[32 * kCap];
-        float delta[32];
-        int32_t sup_tok[32];
-        float sup_bias[32];
+        int32_t cnt[64];
+        float rmax[64];
+        int32_t rarg[64];
+        Tp4LogitCand cands[64 * kCap];
+        float delta[64];
+        int32_t sup_tok[64];
+        float sup_bias[64];
     };
     static std::mutex s_scr32_mu;
     static RankScratch32* h_pin32[4] = {};
@@ -3287,7 +3287,7 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
     static const bool grammar_gpu_fast = !(std::getenv("NEFON_DSV41_GRAMMAR_GPU_FAST") && std::getenv("NEFON_DSV41_GRAMMAR_GPU_FAST")[0] == '0');
     const auto& cfg = weights_.config();
     const int vocab = cfg.vocab_size;
-    float h_delta[32] = {};
+    float h_delta[64] = {};
     bool need_cands = false;
     for (int b = 0; b < B; ++b) {
         const bool has_gm = (slot_grammar_mask && slot_grammar_mask[b] != nullptr);
@@ -3297,8 +3297,8 @@ void Dsv41Engine::compute_head_sample_ragged_tp4(
         if (dval > 0.0f) need_cands = true;
         for (int lt = 0; lt < slot_len[b]; ++lt) h_delta[slot_off[b] + lt] = dval;
     }
-    int32_t h_sup_tok[32];
-    float h_sup_bias[32];
+    int32_t h_sup_tok[64];
+    float h_sup_bias[64];
     for (int m = 0; m < M_rows; ++m) { h_sup_tok[m] = -1; h_sup_bias[m] = 0.0f; }
     if (any_sup) {
         for (int b = 0; b < B; ++b) {
@@ -4016,12 +4016,12 @@ void Dsv41Engine::dspark_draft_tp4(
         }
 
         // GPU-resident single-pass Markov head chain (i = 0..T-1) inside the SAME run_tp4_parallel (0 extra host sync!).
-        // Fused 64-CTA vectorized uint4 dot+add+argmax when mr==128 (opt-out NEFON_DSV41_FUSED_MARKOV=0).
+        // Fused 64-CTA vectorized uint4 dot+add+argmax for mr==128 AND mr==256 (opt-out NEFON_DSV41_FUSED_MARKOV=0).
         const int mr = cfg.dspark_markov_rank;
         const int lv = Dsv41Weights::tp_vocab_size(r);
         const int vo = Dsv41Weights::tp_vocab_offset(r);
         static const bool fused_markov = !(std::getenv("NEFON_DSV41_FUSED_MARKOV") && std::getenv("NEFON_DSV41_FUSED_MARKOV")[0] == '0');
-        const bool use_fused_mk = fused_markov && (mr == 128);
+        const bool use_fused_mk = fused_markov && (mr == 128 || mr == 256);
         const float alpha = 1.0f, beta = 0.0f;
         if (!use_fused_mk) HF_CUBLAS_CHECK(cublasSetStream(ws_[r].cublas, s));
         for (int i = 0; i < T; ++i) {
@@ -4205,19 +4205,16 @@ void Dsv41Engine::dspark_draft_tree_tp4(
         };
         if (ds_pre_g) tp4_run_graph_slot(tp_graphs_[r]->ds_head.exec, tp_graphs_[r]->ds_head.state, true, s, emit_ds_head);
         else emit_ds_head();
-    });
 
-    // 2. Branching Markov head reusing already-computed d_ds_logits[0..T-1] (<0.15ms extra!):
-    //    Slots in d_argmax_gid: [0..4]=main(t0_a..t4_a), [5]=t0_b(top2@0), [6]=t1_alt0(after t0_b), [7]=t1_b(top2@1)
-    const int mr = cfg.dspark_markov_rank;
-    run_tp4_parallel([&](int r) {
-        auto& b = gb_[r];
-        auto s = ws_[r].compute_stream;
-        const auto& m2 = weights_.tp_mtp_layer(r, 2);
+        // 2. Branching Markov head inside SAME run_tp4_parallel (0 extra host barrier!) with fused 64-CTA top-1/top-2 (mr=128/256)
+        //    Slots in d_argmax_gid: [0..4]=main(t0_a..t4_a), [5]=t0_b(top2@0), [6]=t1_alt0(after t0_b), [7]=t1_b(top2@1)
+        const int mr = cfg.dspark_markov_rank;
         const int lv = Dsv41Weights::tp_vocab_size(r);
         const int vo = Dsv41Weights::tp_vocab_offset(r);
+        static const bool fused_markov_tree = !(std::getenv("NEFON_DSV41_FUSED_MARKOV") && std::getenv("NEFON_DSV41_FUSED_MARKOV")[0] == '0');
+        const bool use_fused_mk = fused_markov_tree && (mr == 128 || mr == 256);
         const float alpha = 1.0f, beta = 0.0f;
-        HF_CUBLAS_CHECK(cublasSetStream(ws_[r].cublas, s));
+        if (!use_fused_mk) HF_CUBLAS_CHECK(cublasSetStream(ws_[r].cublas, s));
         for (int i = 0; i < T; ++i) {
             const int32_t* d_prev = (i > 0) ? (b.d_argmax_gid + i - 1) : nullptr;
             k_tp4_gather_bf16_row_to_f16<<<1, mr, 0, s>>>(m2.markov_w1, d_prev, prev_tok, b.d_ds_m1_f16, mr);
@@ -4226,31 +4223,46 @@ void Dsv41Engine::dspark_draft_tree_tp4(
                     b.y_f32 + static_cast<size_t>(i) * H, m2.markov_w1, m2.confidence_proj,
                     d_prev, prev_tok, H, mr, b.d_ds_conf + i);
             }
-            HF_CUBLAS_CHECK(cublasGemmEx(
-                ws_[r].cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                lv, 1, mr, &alpha, m2.markov_w2, CUDA_R_16F, mr,
-                b.d_ds_m1_f16, CUDA_R_16F, mr, &beta, b.d_ds_m_logits, CUDA_R_32F, lv,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            k_tp4_add_f32<<<(lv + 255) / 256, 256, 0, s>>>(b.d_ds_logits + static_cast<size_t>(i) * lv, b.d_ds_m_logits, lv);
-            tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + i, nullptr, s);
-            if (i == 0) {
-                k_tp4_mask_token_f32<<<1, 1, 0, s>>>(b.d_ds_m_logits, b.d_argmax_gid + 0, vo, lv, -1e30f);
-                tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + 5, nullptr, s);
-            } else if (i == 1) {
-                k_tp4_mask_token_f32<<<1, 1, 0, s>>>(b.d_ds_m_logits, b.d_argmax_gid + 1, vo, lv, -1e30f);
-                tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + 7, nullptr, s);
+            if (use_fused_mk) {
+                int32_t* gid2 = (i == 0) ? (b.d_argmax_gid + 5) : ((i == 1) ? (b.d_argmax_gid + 7) : nullptr);
+                tp4_comm_.argmax_markov_sharded_f32(
+                    r, m2.markov_w2, b.d_ds_m1_f16,
+                    b.d_ds_logits + static_cast<size_t>(i) * lv,
+                    lv, vo, mr, b.d_ds_m_logits, b.d_argmax_gid + i, nullptr, s, gid2);
+            } else {
+                HF_CUBLAS_CHECK(cublasGemmEx(
+                    ws_[r].cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    lv, 1, mr, &alpha, m2.markov_w2, CUDA_R_16F, mr,
+                    b.d_ds_m1_f16, CUDA_R_16F, mr, &beta, b.d_ds_m_logits, CUDA_R_32F, lv,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                k_tp4_add_f32<<<(lv + 255) / 256, 256, 0, s>>>(b.d_ds_logits + static_cast<size_t>(i) * lv, b.d_ds_m_logits, lv);
+                tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + i, nullptr, s);
+                if (i == 0) {
+                    k_tp4_mask_token_f32<<<1, 1, 0, s>>>(b.d_ds_m_logits, b.d_argmax_gid + 0, vo, lv, -1e30f);
+                    tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + 5, nullptr, s);
+                } else if (i == 1) {
+                    k_tp4_mask_token_f32<<<1, 1, 0, s>>>(b.d_ds_m_logits, b.d_argmax_gid + 1, vo, lv, -1e30f);
+                    tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + 7, nullptr, s);
+                }
             }
         }
         if (T >= 2) {
             // Compute Branch B0 continuation t1_alt0 from t0_b (gid[5]) using already-computed d_ds_logits[1]!
             k_tp4_gather_bf16_row_to_f16<<<1, mr, 0, s>>>(m2.markov_w1, b.d_argmax_gid + 5, 0, b.d_ds_m1_f16, mr);
-            HF_CUBLAS_CHECK(cublasGemmEx(
-                ws_[r].cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                lv, 1, mr, &alpha, m2.markov_w2, CUDA_R_16F, mr,
-                b.d_ds_m1_f16, CUDA_R_16F, mr, &beta, b.d_ds_m_logits, CUDA_R_32F, lv,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            k_tp4_add_f32<<<(lv + 255) / 256, 256, 0, s>>>(b.d_ds_logits + static_cast<size_t>(1) * lv, b.d_ds_m_logits, lv);
-            tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + 6, nullptr, s);
+            if (use_fused_mk) {
+                tp4_comm_.argmax_markov_sharded_f32(
+                    r, m2.markov_w2, b.d_ds_m1_f16,
+                    b.d_ds_logits + static_cast<size_t>(1) * lv,
+                    lv, vo, mr, b.d_ds_m_logits, b.d_argmax_gid + 6, nullptr, s);
+            } else {
+                HF_CUBLAS_CHECK(cublasGemmEx(
+                    ws_[r].cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    lv, 1, mr, &alpha, m2.markov_w2, CUDA_R_16F, mr,
+                    b.d_ds_m1_f16, CUDA_R_16F, mr, &beta, b.d_ds_m_logits, CUDA_R_32F, lv,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                k_tp4_add_f32<<<(lv + 255) / 256, 256, 0, s>>>(b.d_ds_logits + static_cast<size_t>(1) * lv, b.d_ds_m_logits, lv);
+                tp4_comm_.argmax_sharded_f32(r, b.d_ds_m_logits, 1, lv, vo, b.d_argmax_gid + 6, nullptr, s);
+            }
         }
         if (r == 0) {
             HF_CUDA_CHECK(cudaMemcpyAsync(h_dspark_tok_pin_, b.d_argmax_gid, 8 * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
@@ -4930,7 +4942,8 @@ void Dsv41Engine::get_slot_token_history(int slot, std::vector<int32_t>& out) co
 
 void Dsv41Engine::dspark_draft_batch_tp4(
     const int* slots, const int32_t* prev_toks, int B_ds,
-    std::vector<int32_t>* out_tokens, std::vector<float>* out_confs
+    std::vector<int32_t>* out_tokens, std::vector<float>* out_confs,
+    int max_draft_k
 ) {
     if (B_ds <= 0 || !opts_.enable_dspark || weights_.num_mtp_layers() < 3) return;
     for (int b = 0; b < B_ds; ++b) {
@@ -4948,8 +4961,8 @@ void Dsv41Engine::dspark_draft_batch_tp4(
     const auto& cfg = weights_.config();
     const int H = cfg.hidden_size;
     const int hc = cfg.hc_mult;
-    const int T_ds = (B_ds <= 6) ? cfg.dspark_block_size : std::min(cfg.dspark_block_size, 4);
-    const int M_ds = B_ds * T_ds; // <= 32!
+    const int T_ds = std::min({cfg.dspark_block_size, std::max(1, max_draft_k), 40 / B_ds});
+    const int M_ds = B_ds * T_ds; // <= 40!
     const int hpg = cfg.num_attention_heads / cfg.o_groups;
     const int nl = cfg.num_hidden_layers;
 
@@ -5065,17 +5078,15 @@ void Dsv41Engine::dspark_draft_batch_tp4(
         k_tp4_hc_collapse<<<dim3((H + 255) / 256, M_ds), 256, 0, s>>>(gb.d_ds_h, gb.d_ds_pre, gb.y_f32, M_ds, H, hc);
         launch_dsv41_hc_pre_rmsnorm(gb.d_ds_h, gb.d_ds_pre, m2.mtp_norm, cfg.rms_norm_eps, M_ds, H, hc, nullptr, gb.x_f16, s);
         launch_exl3_linear(gb.x_f16, ws_[r].exl3_scratch, weights_.tp_lm_head(r), gb.d_ds_logits, nullptr, M_ds, s);
-    });
 
-    const int mr = cfg.dspark_markov_rank;
-    run_tp4_parallel([&](int r) {
-        auto& gb = gb_[r];
-        auto s = ws_[r].compute_stream;
-        const auto& m2 = weights_.tp_mtp_layer(r, 2);
+        // Fused single-dispatch batched Markov head (0 extra host sync, fused 64-CTA mr=128/256!)
+        const int mr = cfg.dspark_markov_rank;
         const int lv = Dsv41Weights::tp_vocab_size(r);
         const int vo = Dsv41Weights::tp_vocab_offset(r);
+        static const bool fused_markov_b = !(std::getenv("NEFON_DSV41_FUSED_MARKOV") && std::getenv("NEFON_DSV41_FUSED_MARKOV")[0] == '0');
+        const bool use_fused_mk = fused_markov_b && (mr == 128 || mr == 256);
         const float alpha = 1.0f, beta = 0.0f;
-        HF_CUBLAS_CHECK(cublasSetStream(ws_[r].cublas, s));
+        if (!use_fused_mk) HF_CUBLAS_CHECK(cublasSetStream(ws_[r].cublas, s));
         for (int i = 0; i < T_ds; ++i) {
             const int32_t* d_prev = (i > 0) ? (gb.d_argmax_gid + (i - 1) * B_ds) : gb.d_ds_prev_toks;
             k_tp4_gather_bf16_rows_to_f16<<<B_ds, mr, 0, s>>>(m2.markov_w1, d_prev, gb.d_ds_m1_f16, B_ds, mr);
@@ -5083,16 +5094,24 @@ void Dsv41Engine::dspark_draft_batch_tp4(
                 k_tp4_dspark_conf_dot_batch<<<B_ds, 256, 0, s>>>(
                     gb.y_f32, m2.markov_w1, m2.confidence_proj, d_prev, B_ds, T_ds, i, H, mr, gb.d_ds_conf + i * B_ds);
             }
-            HF_CUBLAS_CHECK(cublasGemmEx(
-                ws_[r].cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                lv, B_ds, mr, &alpha,
-                m2.markov_w2, CUDA_R_16F, mr,
-                gb.d_ds_m1_f16, CUDA_R_16F, mr,
-                &beta, gb.d_ds_m_logits, CUDA_R_32F, lv,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-            k_tp4_add_strided_f32<<<dim3((lv + 255) / 256, B_ds), 256, 0, s>>>(
-                gb.d_ds_logits, gb.d_ds_m_logits, B_ds, T_ds, i, lv);
-            tp4_comm_.argmax_sharded_f32(r, gb.d_ds_m_logits, B_ds, lv, vo, gb.d_argmax_gid + i * B_ds, nullptr, s);
+            if (use_fused_mk) {
+                tp4_comm_.argmax_markov_batch_sharded_f32(
+                    r, m2.markov_w2, gb.d_ds_m1_f16,
+                    gb.d_ds_logits + static_cast<size_t>(i) * lv,
+                    B_ds, T_ds * lv, lv, vo, mr,
+                    gb.d_ds_m_logits, gb.d_argmax_gid + i * B_ds, nullptr, s);
+            } else {
+                HF_CUBLAS_CHECK(cublasGemmEx(
+                    ws_[r].cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    lv, B_ds, mr, &alpha,
+                    m2.markov_w2, CUDA_R_16F, mr,
+                    gb.d_ds_m1_f16, CUDA_R_16F, mr,
+                    &beta, gb.d_ds_m_logits, CUDA_R_32F, lv,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                k_tp4_add_strided_f32<<<dim3((lv + 255) / 256, B_ds), 256, 0, s>>>(
+                    gb.d_ds_logits, gb.d_ds_m_logits, B_ds, T_ds, i, lv);
+                tp4_comm_.argmax_sharded_f32(r, gb.d_ds_m_logits, B_ds, lv, vo, gb.d_argmax_gid + i * B_ds, nullptr, s);
+            }
         }
         if (r == 0) {
             HF_CUDA_CHECK(cudaMemcpyAsync(h_dspark_tok_pin_, gb.d_argmax_gid, static_cast<size_t>(M_ds) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
@@ -5202,13 +5221,13 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     float slot_sup_bias[kMaxBatchSlots] = {};
     for (int i = 0; i < kMaxBatchSlots; ++i) slot_sup_tok[i] = -1;
     bool any_unbound_dec = false;
-    float h_dec_alphas[32] = {};
+    float h_dec_alphas[64] = {};
     uint64_t* slot_rng[kMaxBatchSlots] = {};
     const int32_t* slot_drafts[kMaxBatchSlots] = {};
     const uint32_t* slot_grammar_mask[kMaxBatchSlots] = {};
     int slot_forced_cnt[kMaxBatchSlots] = {};
     int slot_grammar_stride[kMaxBatchSlots] = {};
-    int32_t packed_toks[32] = {};
+    int32_t packed_toks[64] = {};
     int M_tot = 0;
     bool any_spec = false;
 
@@ -5221,7 +5240,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
         pos0_arr[b] = pb;
         const int max_k_for_slot = std::min(
             Dsv41KvState::kMaxSpecBackup - 1,
-            std::max(0, (32 - M_tot) - (B - b))); // reserve >=1 row for each remaining slot
+            std::max(0, (kDsv41RaggedMaxRows - M_tot) - (B - b))); // reserve >=1 row for each remaining slot
         const int K_b = std::min(static_cast<int>(inputs[b].drafts.size()), max_k_for_slot);
         const int len_b = 1 + K_b;
         if (K_b > 0) any_spec = true;
@@ -5443,11 +5462,15 @@ void Dsv41Engine::decode_ragged_spec_tp4(
     }
 
     const char* pg_env_d = std::getenv("NEFON_DSV41_PREGATE");
-    const bool use_pregate_d = (pg_env_d && pg_env_d[0] == '1') && (M_pad <= 8) && (weights_.host_expert_count() > 0) &&
+    const bool use_pregate_d = (pg_env_d && pg_env_d[0] == '1') && (M_pad <= 64) && (weights_.host_expert_count() > 0) &&
                                !(std::getenv("NEFON_DSV41_DEV_MOE") && std::getenv("NEFON_DSV41_DEV_MOE")[0] == '0');
     int max_pg_d = 2;
     if (const char* pm = std::getenv("NEFON_DSV41_PREGATE_MAX"); pm && pm[0] >= '0' && pm[0] <= '9') {
         max_pg_d = std::atoi(pm);
+    }
+    int max_pg_batch = std::min(4, max_pg_d * 2);
+    if (const char* pbm = std::getenv("NEFON_DSV41_PREGATE_BATCH_MAX"); pbm && pbm[0] >= '0' && pbm[0] <= '9') {
+        max_pg_batch = std::atoi(pbm);
     }
     float pg_min_w_d = 0.22f;
     if (const char* pw = std::getenv("NEFON_DSV41_PREGATE_MIN_W"); pw && pw[0] != '\0') {
@@ -5609,9 +5632,10 @@ void Dsv41Engine::decode_ragged_spec_tp4(
 
             const float* eff_gb_d = (core_sidecar_.layer_dev(r, li) && core_sidecar_.layer_dev(r, li)->gate_bias)
                 ? core_sidecar_.layer_dev(r, li)->gate_bias : lw.gate_bias;
-            const bool do_pg_d = use_pregate_d && max_pg_d > 0 && (vl_row_mask == 0u) &&
+            const int max_pg_r = (M_pad <= 8) ? max_pg_d : ((r == 3) ? std::min(2, max_pg_batch) : max_pg_batch);
+            const bool do_pg_d = use_pregate_d && max_pg_r > 0 && (vl_row_mask == 0u) &&
                                  ws_[r].dev_moe_ready && ws_[r].lru.capacity >= 64 &&
-                                 (M_pad * cfg.num_experts_per_tok <= 64);
+                                 (M_pad * cfg.num_experts_per_tok <= Dsv41DevMoePlan::kMaxRoutes);
             const bool g_ok = use_graph && tp_graphs_[r] && li < kGraphMaxL;
             auto emit_attn_pre = [&]() {
                 launch_dsv41_hc_mix_split(gb.h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
@@ -5840,7 +5864,7 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)),
                 gb.o_attn, reinterpret_cast<float*>(ws_[r].exl3_scratch), s);
             if (do_pg_d && pg_n_d > 0) {
-                launch_dsv41_moe_pregate_issue(ws_[r], lw, pg_n_d, max_pg_d, s, pg_min_w_d);
+                launch_dsv41_moe_pregate_issue(ws_[r], lw, pg_n_d, max_pg_r, s, pg_min_w_d);
             }
             launch_dsv41_finish_pos(gb.o_attn, nullptr, 0.0f, M_tot * nh_r, cfg.head_dim,
                                     cfg.qk_rope_head_dim, fc, gb.d_ragged_meta->row_pos, 0, nh_r, 1, true,
@@ -6103,11 +6127,10 @@ void Dsv41Engine::decode_ragged_spec_tp4(
                                         0.0f, (any_unbound_dec && unbound_sidecar_.loaded) ? gb.d_row_alphas : nullptr, s,
                                         false, vl_row_mask, ws_[r].cublas);
             }
-            tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_pad, hc, s, d_cpu_ar_extra);
+            tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_pad, hc, s, d_cpu_ar_extra, gb.f_pre, gb.pre);
             if (any_unbound_dec && unbound_sidecar_.loaded) {
                 apply_dsv41_sidecar_unbound_proj(unbound_sidecar_, r, li, gb.h, M_pad, H, hc, 0.0f, gb.d_row_alphas, s);
             }
-            HF_CUDA_CHECK(cudaMemcpyAsync(gb.pre, gb.f_pre, static_cast<size_t>(M_pad) * hc * sizeof(float), cudaMemcpyDeviceToDevice, s));
         }
         if (rprof) {
             HF_CUDA_CHECK(cudaStreamSynchronize(s));
@@ -6895,11 +6918,15 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                                        static_cast<size_t>(new_off[k]) * p_row_b,
                                        static_cast<size_t>(src_off[k]) * p_row_b,
                                        static_cast<size_t>(new_len[k]) * p_row_b, s);
-                        if (gb.topk_idx && t_row_b > 0) {
-                            shift_left_d2d(reinterpret_cast<uint8_t*>(gb.topk_idx),
-                                           static_cast<size_t>(new_off[k]) * t_row_b,
-                                           static_cast<size_t>(src_off[k]) * t_row_b,
-                                           static_cast<size_t>(new_len[k]) * t_row_b, s);
+                        if (gb.topk_idx && cur_topk_cnt[k] > 0) {
+                            // Row stride inside req k's topk slice is cur_topk_cnt[k] (<= cfg.index_topk; equals
+                            // cfg.index_topk whenever cur_clen >= 512). Shift from cur_off[k]*index_topk + trim*tk_k!
+                            const size_t tk_k = static_cast<size_t>(cur_topk_cnt[k]);
+                            const size_t trim_k = static_cast<size_t>(src_off[k] - cur_off[k]);
+                            const size_t dst_b = static_cast<size_t>(new_off[k]) * t_row_b;
+                            const size_t src_b = static_cast<size_t>(cur_off[k]) * t_row_b + trim_k * tk_k * sizeof(int32_t);
+                            const size_t len_b = static_cast<size_t>(new_len[k]) * tk_k * sizeof(int32_t);
+                            shift_left_d2d(reinterpret_cast<uint8_t*>(gb.topk_idx), dst_b, src_b, len_b, s);
                         }
                         if (gb.cand_mask && c_row_b > 0) {
                             shift_left_d2d(gb.cand_mask,
@@ -7364,12 +7391,15 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
                     if (pf_prof_cpu) {
                         pf_bar.total_cpu_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
                     }
-                    // Reuse gb.x_f32 (unused during MoE, only needed later by allreduce_large_host_f32) -> 0 extra VRAM!
-                    const int n_elems = M_cur * H;
-                    HF_CUDA_CHECK(cudaMemcpyAsync(gb.x_f32, h_y_pf_f32_,
-                                                  static_cast<size_t>(n_elems) * sizeof(float),
-                                                  cudaMemcpyHostToDevice, s));
-                    k_tp4_add_f32<<<(n_elems + 255) / 256, 256, 0, s>>>(gb.x_f32, gb.y_f32, n_elems);
+                    // OPT-15B: When M_cur > kMaxTokensFast (65..8192), skip the 160 MiB H2D round-trip completely —
+                    // allreduce_large_host_f32 fuses h_y_pf_f32_ directly into CPU AVX2 reduction (0-ULP exact)!
+                    if (M_cur <= Dsv41Tp4Comm::kMaxTokensFast) {
+                        const int n_elems = M_cur * H;
+                        HF_CUDA_CHECK(cudaMemcpyAsync(gb.x_f32, h_y_pf_f32_,
+                                                      static_cast<size_t>(n_elems) * sizeof(float),
+                                                      cudaMemcpyHostToDevice, s));
+                        k_tp4_add_f32<<<(n_elems + 255) / 256, 256, 0, s>>>(gb.x_f32, gb.y_f32, n_elems);
+                    }
                 }
             } else {
                 launch_dsv41_moe_forward_dev(ws_[r], lw, false, 0, gb.x_f16, gb.moe_idx, gb.moe_w, M_cur, H,
@@ -7384,7 +7414,8 @@ void Dsv41Engine::prefill_multi_tp4(const MultiPrefillReq* reqs, int K) {
             if (M_cur <= Dsv41Tp4Comm::kMaxTokensFast) {
                 tp4_comm_.allreduce_hc_post_f32(r, gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_cur, hc, s);
             } else {
-                tp4_comm_.allreduce_large_host_f32(r, gb.y_f32, gb.y_f32, M_cur, s, gb.x_f32, ws_[r].copy_stream);
+                const float* h_pf_cpu_extra = (force_host_moe && layer_pf_cpu && pf_bar.n_cpu_tasks > 0) ? h_y_pf_f32_ : nullptr;
+                tp4_comm_.allreduce_large_host_f32(r, gb.y_f32, gb.y_f32, M_cur, s, gb.x_f32, ws_[r].copy_stream, h_pf_cpu_extra);
                 launch_dsv41_hc_post(gb.y_f32, gb.h, gb.f_post, gb.f_comb, M_cur, H, hc, gb.h, s);
             }
             if (any_unbound_batch && unbound_sidecar_.loaded) {

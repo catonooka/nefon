@@ -228,6 +228,54 @@ void exl3_prefill_gemm_142t_kernel(
             } else {
                 dequant_4tiles_generic();
             }
+        } else if constexpr (K_BITS == 3) {
+            if (!is_mcg) {
+                const Dq3LaneMeta m3(lane_id);
+                const uint32_t* tp_lane = tp + (lane_id < 24 ? lane_id : 0);
+                uint32_t bws[4] = {
+                    __ldg(tp_lane + 0 * kt_stride_u32),
+                    __ldg(tp_lane + 1 * kt_stride_u32),
+                    __ldg(tp_lane + 2 * kt_stride_u32),
+                    __ldg(tp_lane + 3 * kt_stride_u32)
+                };
+                #pragma unroll
+                for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_3bit_shfl_mma_a(bws[kt_loc], m3, a0, a1, a2, a3);
+                    const int bk0 = kt_loc * 16 + k_loc0;
+                    const int bk1 = kt_loc * 16 + k_loc1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = a1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
+                }
+            } else {
+                dequant_4tiles_generic();
+            }
+        } else if constexpr (K_BITS == 25) {
+            if (!is_mcg) {
+                const Dq25LaneMeta m25(lane_id);
+                const uint32_t* tp_lane = tp + (lane_id < 20 ? lane_id : 0);
+                uint32_t bws[4] = {
+                    __ldg(tp_lane + 0 * kt_stride_u32),
+                    __ldg(tp_lane + 1 * kt_stride_u32),
+                    __ldg(tp_lane + 2 * kt_stride_u32),
+                    __ldg(tp_lane + 3 * kt_stride_u32)
+                };
+                #pragma unroll
+                for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_25bit_shfl_mma_a(bws[kt_loc], m25, a0, a1, a2, a3);
+                    const int bk0 = kt_loc * 16 + k_loc0;
+                    const int bk1 = kt_loc * 16 + k_loc1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = a1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
+                }
+            } else {
+                dequant_4tiles_generic();
+            }
         } else {
             dequant_4tiles_generic();
         }
@@ -352,6 +400,54 @@ void exl3_prefill_gemm_142t_kernel(
                     *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = *reinterpret_cast<const uint32_t*>(&f01);
                     *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = *reinterpret_cast<const uint32_t*>(&f11);
                     c0 = n0; c1 = n1; c2 = n2;
+                }
+            } else {
+                dequant_4tiles_generic();
+            }
+        } else if constexpr (K_BITS == 3) {
+            if (!is_mcg) {
+                const Dq3LaneMeta m3(lane_id);
+                const uint32_t* tp_lane = tp + (lane_id < 24 ? lane_id : 0);
+                uint32_t bws[4] = {
+                    __ldg(tp_lane + 0 * kt_stride_u32),
+                    __ldg(tp_lane + 1 * kt_stride_u32),
+                    __ldg(tp_lane + 2 * kt_stride_u32),
+                    __ldg(tp_lane + 3 * kt_stride_u32)
+                };
+                #pragma unroll
+                for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_3bit_shfl_mma_a(bws[kt_loc], m3, a0, a1, a2, a3);
+                    const int bk0 = kt_loc * 16 + k_loc0;
+                    const int bk1 = kt_loc * 16 + k_loc1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = a1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
+                }
+            } else {
+                dequant_4tiles_generic();
+            }
+        } else if constexpr (K_BITS == 25) {
+            if (!is_mcg) {
+                const Dq25LaneMeta m25(lane_id);
+                const uint32_t* tp_lane = tp + (lane_id < 20 ? lane_id : 0);
+                uint32_t bws[4] = {
+                    __ldg(tp_lane + 0 * kt_stride_u32),
+                    __ldg(tp_lane + 1 * kt_stride_u32),
+                    __ldg(tp_lane + 2 * kt_stride_u32),
+                    __ldg(tp_lane + 3 * kt_stride_u32)
+                };
+                #pragma unroll
+                for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                    uint32_t a0, a1, a2, a3;
+                    dq8_mul1_25bit_shfl_mma_a(bws[kt_loc], m25, a0, a1, a2, a3);
+                    const int bk0 = kt_loc * 16 + k_loc0;
+                    const int bk1 = kt_loc * 16 + k_loc1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk0]) = a0;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk0]) = a1;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn0][bk1]) = a2;
+                    *reinterpret_cast<uint32_t*>(&smem.gemm.B[bn1][bk1]) = a3;
                 }
             } else {
                 dequant_4tiles_generic();
@@ -957,6 +1053,54 @@ void exl3_dequant_wht_svh_f16_kernel(
                 *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = *reinterpret_cast<const uint32_t*>(&f01);
                 *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = *reinterpret_cast<const uint32_t*>(&f11);
                 c0 = n0; c1 = n1; c2 = n2;
+            }
+        } else {
+            dequant_4tiles_sb_generic();
+        }
+    } else if constexpr (K_BITS == 3) {
+        if (!is_mcg) {
+            const Dq3LaneMeta m3(lane_id);
+            const uint32_t* tp_lane = tp + (lane_id < 24 ? lane_id : 0);
+            uint32_t bws[4] = {
+                __ldg(tp_lane + 0 * kt_stride_u32),
+                __ldg(tp_lane + 1 * kt_stride_u32),
+                __ldg(tp_lane + 2 * kt_stride_u32),
+                __ldg(tp_lane + 3 * kt_stride_u32)
+            };
+            #pragma unroll
+            for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_3bit_shfl_mma_a(bws[kt_loc], m3, a0, a1, a2, a3);
+                const int bk0 = kt_loc * 16 + k_loc0;
+                const int bk1 = kt_loc * 16 + k_loc1;
+                *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
+                *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = a1;
+                *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
+                *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
+            }
+        } else {
+            dequant_4tiles_sb_generic();
+        }
+    } else if constexpr (K_BITS == 25) {
+        if (!is_mcg) {
+            const Dq25LaneMeta m25(lane_id);
+            const uint32_t* tp_lane = tp + (lane_id < 20 ? lane_id : 0);
+            uint32_t bws[4] = {
+                __ldg(tp_lane + 0 * kt_stride_u32),
+                __ldg(tp_lane + 1 * kt_stride_u32),
+                __ldg(tp_lane + 2 * kt_stride_u32),
+                __ldg(tp_lane + 3 * kt_stride_u32)
+            };
+            #pragma unroll
+            for (int kt_loc = 0; kt_loc < 4; ++kt_loc) {
+                uint32_t a0, a1, a2, a3;
+                dq8_mul1_25bit_shfl_mma_a(bws[kt_loc], m25, a0, a1, a2, a3);
+                const int bk0 = kt_loc * 16 + k_loc0;
+                const int bk1 = kt_loc * 16 + k_loc1;
+                *reinterpret_cast<uint32_t*>(&s_B[bn0][bk0]) = a0;
+                *reinterpret_cast<uint32_t*>(&s_B[bn1][bk0]) = a1;
+                *reinterpret_cast<uint32_t*>(&s_B[bn0][bk1]) = a2;
+                *reinterpret_cast<uint32_t*>(&s_B[bn1][bk1]) = a3;
             }
         } else {
             dequant_4tiles_sb_generic();

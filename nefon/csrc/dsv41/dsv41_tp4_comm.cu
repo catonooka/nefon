@@ -106,10 +106,20 @@ __global__ void k_dsv41_tp4_allreduce(
     Tp4FlagSlot* __restrict__ flags, // [kSlots, kMaxCtas, 4]
     uint32_t* __restrict__ cta_seq,  // [kMaxCtas]
     int T, int H, int hc, int stride_elems,
-    const float* __restrict__ d_extra_in = nullptr
+    const float* __restrict__ d_extra_in = nullptr,
+    const float* __restrict__ d_copy_pre_src = nullptr,
+    float* __restrict__ d_copy_pre_dst = nullptr
 ) {
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
+    if constexpr (kFuseHcPost) {
+        if (b == 0 && d_copy_pre_src != nullptr && d_copy_pre_dst != nullptr) {
+            const int n_pre = T * hc;
+            for (int i = tid; i < n_pre; i += blockDim.x) {
+                d_copy_pre_dst[i] = d_copy_pre_src[i];
+            }
+        }
+    }
     // 256 floats/CTA per token -> 64 float4 vectors/token; use threads 0..63 for T=1 or all 256 across (t, d4)
     const int d0 = b * 256;
     const int n_vec4 = T * 64; // 64 float4s = 256 floats per token
@@ -594,126 +604,242 @@ __global__ void k_dsv41_tp4_local_argmax(
     }
 }
 
-// Stage 1 (64 CTAs x 256 threads): fused Markov dot (mr==128, vectorized uint4 loads) + base_logits add + block argmax.
+struct Tp4Top2Pair {
+    float v1;
+    int32_t g1;
+    float v2;
+    int32_t g2;
+};
+
+__device__ __forceinline__ void tp4_top2_insert(float& v1, int32_t& g1, float& v2, int32_t& g2, float v, int32_t g) {
+    if (v > v1 || (v == v1 && g < g1)) {
+        if (g != g1) { v2 = v1; g2 = g1; }
+        v1 = v; g1 = g;
+    } else if (g != g1 && (v > v2 || (v == v2 && g < g2))) {
+        v2 = v; g2 = g;
+    }
+}
+
+// Stage 1 (dim3(64, B_rows) x 256 threads): 100%-coalesced warp/half-warp-per-row fused Markov dot
+// (MR=256: 8 warps/CTA x 32 lanes = 512 B/load; MR=128: 16 half-warps/CTA x 16 lanes = 256 B/load)
+// + strided base_logits add + block top-1 (or top-2) argmax!
+template <int MR, bool WANT_TOP2>
 __global__ void k_dsv41_tp4_markov_block_argmax(
-    const half* __restrict__ w2,       // [local_vocab, 128] row-major F16
-    const half* __restrict__ m1,       // [128] F16
-    const float* __restrict__ base_lg, // [local_vocab] F32
-    int local_vocab, int vocab_offset,
-    Tp4ArgmaxPair* __restrict__ out_pairs // [gridDim.x]
+    const half* __restrict__ w2,       // [local_vocab, MR] row-major F16
+    const half* __restrict__ m1,       // [B_rows, MR] F16
+    const float* __restrict__ base_lg, // [B_rows, base_row_stride] F32 (only first local_vocab used)
+    int B_rows, int base_row_stride, int local_vocab, int vocab_offset,
+    Tp4ArgmaxPair* __restrict__ out_pairs,   // [B_rows, gridDim.x] (when !WANT_TOP2)
+    Tp4Top2Pair*   __restrict__ out_top2     // [B_rows, gridDim.x] (when WANT_TOP2)
 ) {
-    __shared__ uint4 s_m1_u4[16]; // 128 halfs = 16 uint4s = 256 bytes
+    constexpr int kVec = MR / 8;         // 16 for MR=128, 32 for MR=256 (1 uint4 per lane -> 100% coalesced!)
+    constexpr int kGroups = 256 / kVec;  // 16 half-warps for MR=128, 8 warps for MR=256
+    __shared__ uint4 s_m1_u4[kVec];
     const int tid = threadIdx.x;
-    if (tid < 16) {
-        s_m1_u4[tid] = reinterpret_cast<const uint4*>(m1)[tid];
+    const int row = blockIdx.y;
+    if (row >= B_rows) return;
+    if (tid < kVec) {
+        s_m1_u4[tid] = reinterpret_cast<const uint4*>(m1 + static_cast<size_t>(row) * MR)[tid];
     }
     __syncthreads();
 
-    const int stride = gridDim.x * blockDim.x;
-    int v = blockIdx.x * blockDim.x + tid;
-    float bv = -1e38f;
-    int32_t bi = vocab_offset;
+    const int grp  = tid / kVec;   // 0..kGroups-1
+    const int lane = tid % kVec;   // 0..kVec-1
+    const uint4 x8 = s_m1_u4[lane];
+    const half2* xh = reinterpret_cast<const half2*>(&x8);
+    const float2 xf0 = __half22float2(xh[0]);
+    const float2 xf1 = __half22float2(xh[1]);
+    const float2 xf2 = __half22float2(xh[2]);
+    const float2 xf3 = __half22float2(xh[3]);
+
+    const float* base_row = base_lg + static_cast<size_t>(row) * base_row_stride;
+    const int stride = gridDim.x * kGroups;
+    int v = blockIdx.x * kGroups + grp;
+    float bv1 = -1e38f, bv2 = -1e38f;
+    int32_t bi1 = 0x7FFFFFFF, bi2 = 0x7FFFFFFF;
     for (; v < local_vocab; v += stride) {
-        const uint4* wrow = reinterpret_cast<const uint4*>(w2 + static_cast<size_t>(v) * 128);
-        float dot = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 16; ++k) {
-            const uint4 w8 = __ldg(wrow + k);
-            const uint4 x8 = s_m1_u4[k];
-            const half2* wh = reinterpret_cast<const half2*>(&w8);
-            const half2* xh = reinterpret_cast<const half2*>(&x8);
-            #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const float2 wf = __half22float2(wh[u]);
-                const float2 xf = __half22float2(xh[u]);
-                dot += wf.x * xf.x + wf.y * xf.y;
+        const uint4* wrow = reinterpret_cast<const uint4*>(w2 + static_cast<size_t>(v) * MR);
+        const uint4 w8 = __ldg(wrow + lane);
+        const half2* wh = reinterpret_cast<const half2*>(&w8);
+        const float2 wf0 = __half22float2(wh[0]);
+        const float2 wf1 = __half22float2(wh[1]);
+        const float2 wf2 = __half22float2(wh[2]);
+        const float2 wf3 = __half22float2(wh[3]);
+        float dot = (wf0.x * xf0.x + wf0.y * xf0.y) + (wf1.x * xf1.x + wf1.y * xf1.y) +
+                    (wf2.x * xf2.x + wf2.y * xf2.y) + (wf3.x * xf3.x + wf3.y * xf3.y);
+        if constexpr (kVec == 32) {
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, 16);
+        }
+        dot += __shfl_down_sync(0xFFFFFFFFu, dot, 8);
+        dot += __shfl_down_sync(0xFFFFFFFFu, dot, 4);
+        dot += __shfl_down_sync(0xFFFFFFFFu, dot, 2);
+        dot += __shfl_down_sync(0xFFFFFFFFu, dot, 1);
+        if (lane == 0) {
+            const float tot = base_row[v] + dot;
+            const int32_t gid = v + vocab_offset;
+            if constexpr (WANT_TOP2) {
+                tp4_top2_insert(bv1, bi1, bv2, bi2, tot, gid);
+            } else {
+                if (tot > bv1 || (tot == bv1 && gid < bi1)) {
+                    bv1 = tot;
+                    bi1 = gid;
+                }
             }
         }
-        const float tot = base_lg[v] + dot;
-        if (tot > bv || (tot == bv && (v + vocab_offset) < bi)) {
-            bv = tot;
-            bi = v + vocab_offset;
-        }
     }
 
-    __shared__ float s_v[256];
-    __shared__ int32_t s_i[256];
-    s_v[tid] = bv;
-    s_i[tid] = bi;
+    __shared__ float s_v1[kGroups];
+    __shared__ int32_t s_i1[kGroups];
+    __shared__ float s_v2[kGroups];
+    __shared__ int32_t s_i2[kGroups];
+    if (lane == 0) {
+        s_v1[grp] = bv1;
+        s_i1[grp] = bi1;
+        if constexpr (WANT_TOP2) {
+            s_v2[grp] = bv2;
+            s_i2[grp] = bi2;
+        }
+    }
     __syncthreads();
-    for (int st = 128; st > 0; st >>= 1) {
+    for (int st = kGroups >> 1; st > 0; st >>= 1) {
         if (tid < st) {
-            if (s_v[tid + st] > s_v[tid] || (s_v[tid + st] == s_v[tid] && s_i[tid + st] < s_i[tid])) {
-                s_v[tid] = s_v[tid + st];
-                s_i[tid] = s_i[tid + st];
+            if constexpr (WANT_TOP2) {
+                float tv1 = s_v1[tid], tv2 = s_v2[tid];
+                int32_t ti1 = s_i1[tid], ti2 = s_i2[tid];
+                tp4_top2_insert(tv1, ti1, tv2, ti2, s_v1[tid + st], s_i1[tid + st]);
+                tp4_top2_insert(tv1, ti1, tv2, ti2, s_v2[tid + st], s_i2[tid + st]);
+                s_v1[tid] = tv1; s_i1[tid] = ti1;
+                s_v2[tid] = tv2; s_i2[tid] = ti2;
+            } else {
+                if (s_v1[tid + st] > s_v1[tid] || (s_v1[tid + st] == s_v1[tid] && s_i1[tid + st] < s_i1[tid])) {
+                    s_v1[tid] = s_v1[tid + st];
+                    s_i1[tid] = s_i1[tid + st];
+                }
             }
         }
         __syncthreads();
     }
     if (tid == 0) {
-        out_pairs[blockIdx.x].val = s_v[0];
-        out_pairs[blockIdx.x].gid = s_i[0];
+        const size_t idx = static_cast<size_t>(row) * gridDim.x + blockIdx.x;
+        if constexpr (WANT_TOP2) {
+            out_top2[idx] = {s_v1[0], s_i1[0], s_v2[0], s_i2[0]};
+        } else {
+            out_pairs[idx].val = s_v1[0];
+            out_pairs[idx].gid = s_i1[0];
+        }
     }
 }
 
-// Stage 2 (kMaxCtas=20 CTAs so cta_seq stays in sync): CTA 0 reduces `n_pairs` (<= 256), exchanges across TP4 barrier.
+// Stage 2 (kMaxCtas=20 CTAs so cta_seq stays in sync): reduces `n_pairs` per row for B_rows, exchanges across TP4 barrier.
+template <bool WANT_TOP2>
 __global__ void k_dsv41_tp4_reduce_pairs_argmax(
-    int rank, const Tp4ArgmaxPair* __restrict__ in_pairs, int n_pairs,
+    int rank,
+    const Tp4ArgmaxPair* __restrict__ in_pairs,
+    const Tp4Top2Pair*   __restrict__ in_top2,
+    int B_rows, int n_pairs,
     Tp4ArgmaxPair* __restrict__ shared_pairs,
     Tp4FlagSlot* __restrict__ flags,
     uint32_t* __restrict__ cta_seq,
     int32_t* __restrict__ d_out_gid,
-    float* __restrict__ d_out_val
+    float* __restrict__ d_out_val,
+    int32_t* __restrict__ d_out_gid2
 ) {
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
     const uint32_t seq = tp4_cta_begin<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(cta_seq, b);
     const uint32_t slot = seq & (Dsv41Tp4Comm::kSlots - 1);
 
-    if (b == 0) {
-        __shared__ float s_v[256];
-        __shared__ int32_t s_i[256];
-        float bv = -1e38f;
-        int32_t bi = 0x7FFFFFFF;
-        for (int i = tid; i < n_pairs; i += blockDim.x) {
-            const float v = in_pairs[i].val;
-            const int32_t g = in_pairs[i].gid;
-            if (v > bv || (v == bv && g < bi)) { bv = v; bi = g; }
-        }
-        s_v[tid] = bv;
-        s_i[tid] = bi;
-        __syncthreads();
-        for (int st = 128; st > 0; st >>= 1) {
-            if (tid < st) {
-                if (s_v[tid + st] > s_v[tid] || (s_v[tid + st] == s_v[tid] && s_i[tid + st] < s_i[tid])) {
-                    s_v[tid] = s_v[tid + st];
-                    s_i[tid] = s_i[tid + st];
-                }
+    __shared__ float s_v1[256];
+    __shared__ int32_t s_i1[256];
+    __shared__ float s_v2[256];
+    __shared__ int32_t s_i2[256];
+
+    for (int row = b; row < B_rows; row += Dsv41Tp4Comm::kMaxCtas) {
+        float bv1 = -1e38f, bv2 = -1e38f;
+        int32_t bi1 = 0x7FFFFFFF, bi2 = 0x7FFFFFFF;
+        if constexpr (WANT_TOP2) {
+            const Tp4Top2Pair* rp = in_top2 + static_cast<size_t>(row) * n_pairs;
+            for (int i = tid; i < n_pairs; i += blockDim.x) {
+                tp4_top2_insert(bv1, bi1, bv2, bi2, rp[i].v1, rp[i].g1);
+                tp4_top2_insert(bv1, bi1, bv2, bi2, rp[i].v2, rp[i].g2);
             }
+            s_v1[tid] = bv1; s_i1[tid] = bi1;
+            s_v2[tid] = bv2; s_i2[tid] = bi2;
             __syncthreads();
-        }
-        if (tid == 0) {
-            Tp4ArgmaxPair* dst = shared_pairs + (static_cast<size_t>(slot) * 4 + rank) * Dsv41Tp4Comm::kMaxArgmaxTokens;
-            st_wt_f32(&dst->val, s_v[0]);
-            __stwt(&dst->gid, s_i[0]);
+            for (int st = 128; st > 0; st >>= 1) {
+                if (tid < st) {
+                    float tv1 = s_v1[tid], tv2 = s_v2[tid];
+                    int32_t ti1 = s_i1[tid], ti2 = s_i2[tid];
+                    tp4_top2_insert(tv1, ti1, tv2, ti2, s_v1[tid + st], s_i1[tid + st]);
+                    tp4_top2_insert(tv1, ti1, tv2, ti2, s_v2[tid + st], s_i2[tid + st]);
+                    s_v1[tid] = tv1; s_i1[tid] = ti1;
+                    s_v2[tid] = tv2; s_i2[tid] = ti2;
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                Tp4ArgmaxPair* dst = shared_pairs + (static_cast<size_t>(slot) * 4 + rank) * Dsv41Tp4Comm::kMaxArgmaxTokens + row * 2;
+                st_wt_f32(&dst[0].val, s_v1[0]); __stwt(&dst[0].gid, s_i1[0]);
+                st_wt_f32(&dst[1].val, s_v2[0]); __stwt(&dst[1].gid, s_i2[0]);
+            }
+        } else {
+            const Tp4ArgmaxPair* rp = in_pairs + static_cast<size_t>(row) * n_pairs;
+            for (int i = tid; i < n_pairs; i += blockDim.x) {
+                const float v = rp[i].val;
+                const int32_t g = rp[i].gid;
+                if (v > bv1 || (v == bv1 && g < bi1)) { bv1 = v; bi1 = g; }
+            }
+            s_v1[tid] = bv1;
+            s_i1[tid] = bi1;
+            __syncthreads();
+            for (int st = 128; st > 0; st >>= 1) {
+                if (tid < st) {
+                    if (s_v1[tid + st] > s_v1[tid] || (s_v1[tid + st] == s_v1[tid] && s_i1[tid + st] < s_i1[tid])) {
+                        s_v1[tid] = s_v1[tid + st];
+                        s_i1[tid] = s_i1[tid + st];
+                    }
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                Tp4ArgmaxPair* dst = shared_pairs + (static_cast<size_t>(slot) * 4 + rank) * Dsv41Tp4Comm::kMaxArgmaxTokens + row;
+                st_wt_f32(&dst->val, s_v1[0]);
+                __stwt(&dst->gid, s_i1[0]);
+            }
         }
         __syncthreads();
     }
 
     tp4_cta_barrier<Dsv41Tp4Comm::kSlots, Dsv41Tp4Comm::kMaxCtas>(flags, rank, b, seq, slot);
 
-    if (b == 0 && tid == 0) {
-        float best_v = -1e38f;
-        int32_t best_g = 0;
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const Tp4ArgmaxPair* p = shared_pairs + (static_cast<size_t>(slot) * 4 + r) * Dsv41Tp4Comm::kMaxArgmaxTokens;
-            const float v = ld_cv_f32(&p->val);
-            const int32_t g = __ldcv(&p->gid);
-            if (v > best_v || (v == best_v && g < best_g)) { best_v = v; best_g = g; }
+    if (tid == 0) {
+        for (int row = b; row < B_rows; row += Dsv41Tp4Comm::kMaxCtas) {
+            if constexpr (WANT_TOP2) {
+                float best_v1 = -1e38f, best_v2 = -1e38f;
+                int32_t best_g1 = 0x7FFFFFFF, best_g2 = 0x7FFFFFFF;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const Tp4ArgmaxPair* p = shared_pairs + (static_cast<size_t>(slot) * 4 + r) * Dsv41Tp4Comm::kMaxArgmaxTokens + row * 2;
+                    tp4_top2_insert(best_v1, best_g1, best_v2, best_g2, ld_cv_f32(&p[0].val), __ldcv(&p[0].gid));
+                    tp4_top2_insert(best_v1, best_g1, best_v2, best_g2, ld_cv_f32(&p[1].val), __ldcv(&p[1].gid));
+                }
+                if (d_out_gid)  d_out_gid[row]  = best_g1;
+                if (d_out_val)  d_out_val[row]  = best_v1;
+                if (d_out_gid2) d_out_gid2[row] = best_g2;
+            } else {
+                float best_v = -1e38f;
+                int32_t best_g = 0;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const Tp4ArgmaxPair* p = shared_pairs + (static_cast<size_t>(slot) * 4 + r) * Dsv41Tp4Comm::kMaxArgmaxTokens + row;
+                    const float v = ld_cv_f32(&p->val);
+                    const int32_t g = __ldcv(&p->gid);
+                    if (v > best_v || (v == best_v && g < best_g)) { best_v = v; best_g = g; }
+                }
+                if (d_out_gid) d_out_gid[row] = best_g;
+                if (d_out_val) d_out_val[row] = best_v;
+            }
         }
-        if (d_out_gid) d_out_gid[0] = best_g;
-        if (d_out_val) d_out_val[0] = best_v;
     }
 }
 
@@ -793,7 +919,7 @@ void Dsv41Tp4Comm::init(const int gpu_ids[kRanks], int /*max_chunk_tokens*/) {
     ar_large_bf16_ = (lbf_env != nullptr && lbf_env[0] == '1');
     const char* i16 = std::getenv("NEFON_DSV41_AR_INT16");
     ar_int16_ = (i16 && i16[0] == '1');
-    ar_2shot_min_t_ = 2;
+    ar_2shot_min_t_ = 4;
     if (const char* e2s = std::getenv("NEFON_DSV41_AR_2SHOT_MIN_T"); e2s && e2s[0]) {
         ar_2shot_min_t_ = std::max(0, std::atoi(e2s));
     } else if (const char* e2b = std::getenv("NEFON_DSV41_AR_2SHOT"); e2b && e2b[0] == '0') {
@@ -847,7 +973,9 @@ void Dsv41Tp4Comm::allreduce_hc_post_f32(
     int rank, const float* d_in, float* d_h,
     const float* d_post, const float* d_comb,
     int T, int hc, cudaStream_t stream,
-    const float* d_extra_in
+    const float* d_extra_in,
+    const float* d_copy_pre_src,
+    float* d_copy_pre_dst
 ) {
     if (T <= 0) return;
     uint8_t* base = static_cast<uint8_t*>(d_base_[rank]);
@@ -857,11 +985,13 @@ void Dsv41Tp4Comm::allreduce_hc_post_f32(
     for (int t0 = 0; t0 < T; t0 += kMaxTokensFast) {
         const int tb = std::min(kMaxTokensFast, T - t0);
         const float* ext_sub = d_extra_in ? (d_extra_in + static_cast<size_t>(t0) * kHidden) : nullptr;
+        const float* cps_sub = d_copy_pre_src ? (d_copy_pre_src + static_cast<size_t>(t0) * hc) : nullptr;
+        float*       cpd_sub = d_copy_pre_dst ? (d_copy_pre_dst + static_cast<size_t>(t0) * hc) : nullptr;
         const bool use_2shot = (!ar_bf16_ && !ar_int16_ && ar_2shot_min_t_ > 0 && tb >= ar_2shot_min_t_ &&
                                 static_cast<size_t>(tb) * kHidden <= static_cast<size_t>(stride) / 2);
-        if (ar_bf16_) k_dsv41_tp4_allreduce<true, 1><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub);
-        else if (ar_int16_) k_dsv41_tp4_allreduce<true, 2><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub);
-        else if (use_2shot) k_dsv41_tp4_allreduce<true, 3><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub);
+        if (ar_bf16_) k_dsv41_tp4_allreduce<true, 1><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub, cps_sub, cpd_sub);
+        else if (ar_int16_) k_dsv41_tp4_allreduce<true, 2><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub, cps_sub, cpd_sub);
+        else if (use_2shot) k_dsv41_tp4_allreduce<true, 3><<<kMaxCtas, 256, 0, stream>>>(rank, d_in + static_cast<size_t>(t0) * kHidden, nullptr, d_h + static_cast<size_t>(t0) * hc * kHidden, d_post + static_cast<size_t>(t0) * hc, d_comb + static_cast<size_t>(t0) * hc * hc, data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub, cps_sub, cpd_sub);
         else k_dsv41_tp4_allreduce<true, 0><<<kMaxCtas, 256, 0, stream>>>(
             rank,
             d_in + static_cast<size_t>(t0) * kHidden,
@@ -869,7 +999,7 @@ void Dsv41Tp4Comm::allreduce_hc_post_f32(
             d_h + static_cast<size_t>(t0) * hc * kHidden,
             d_post + static_cast<size_t>(t0) * hc,
             d_comb + static_cast<size_t>(t0) * hc * hc,
-            data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub);
+            data, flags, d_cta_seq_[rank], tb, kHidden, hc, stride, ext_sub, cps_sub, cpd_sub);
     }
 }
 
@@ -903,7 +1033,8 @@ void Dsv41Tp4Comm::host_barrier() {
 }
 
 void Dsv41Tp4Comm::allreduce_large_host_f32(
-    int rank, const float* d_in, float* d_out, int T, cudaStream_t stream, void* d_bf16_scratch, cudaStream_t h2d_stream
+    int rank, const float* d_in, float* d_out, int T, cudaStream_t stream,
+    void* d_bf16_scratch, cudaStream_t h2d_stream, const float* h_extra_cpu
 ) {
     if (T <= 0) return;
     if (std::getenv("NEFON_DSV41_AR_LARGE_ZC") && std::getenv("NEFON_DSV41_AR_LARGE_ZC")[0] == '1') {
@@ -1047,26 +1178,38 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
         return;
     }
 
-    // Lossless FP32 canonical order ((v0 + v1) + v2) + v3
-    auto avx_sum_f32_slice = [&](float* const h_r[kRanks], size_t nf) {
+    // Lossless FP32 canonical order ((v0 + v1) + v2) + v3 (+ optional host CPU-cold contribution directly in AVX2!)
+    auto avx_sum_f32_slice = [&](float* const h_r[kRanks], size_t nf, int t_off) {
         const size_t s0 = (nf * static_cast<size_t>(rank)) / kRanks;
         const size_t s1 = (nf * static_cast<size_t>(rank + 1)) / kRanks;
         float* __restrict__ p0 = h_r[0];
         const float* __restrict__ p1 = h_r[1];
         const float* __restrict__ p2 = h_r[2];
         const float* __restrict__ p3 = h_r[3];
+        const float* __restrict__ pe = h_extra_cpu ? (h_extra_cpu + static_cast<size_t>(t_off) * kHidden) : nullptr;
         size_t i = s0;
 #if !defined(__CUDA_ARCH__) && defined(__AVX2__)
-        for (; i + 8 <= s1; i += 8) {
-            __m256 v0 = _mm256_loadu_ps(p0 + i);
-            __m256 v1 = _mm256_loadu_ps(p1 + i);
-            __m256 v2 = _mm256_loadu_ps(p2 + i);
-            __m256 v3 = _mm256_loadu_ps(p3 + i);
-            _mm256_storeu_ps(p0 + i, _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(v0, v1), v2), v3));
+        if (pe != nullptr) {
+            for (; i + 8 <= s1; i += 8) {
+                __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(p0 + i), _mm256_loadu_ps(pe + i));
+                __m256 v1 = _mm256_loadu_ps(p1 + i);
+                __m256 v2 = _mm256_loadu_ps(p2 + i);
+                __m256 v3 = _mm256_loadu_ps(p3 + i);
+                _mm256_storeu_ps(p0 + i, _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(v0, v1), v2), v3));
+            }
+        } else {
+            for (; i + 8 <= s1; i += 8) {
+                __m256 v0 = _mm256_loadu_ps(p0 + i);
+                __m256 v1 = _mm256_loadu_ps(p1 + i);
+                __m256 v2 = _mm256_loadu_ps(p2 + i);
+                __m256 v3 = _mm256_loadu_ps(p3 + i);
+                _mm256_storeu_ps(p0 + i, _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(v0, v1), v2), v3));
+            }
         }
 #endif
         for (; i < s1; ++i) {
-            p0[i] = ((p0[i] + p1[i]) + p2[i]) + p3[i];
+            const float v0 = pe ? (p0[i] + pe[i]) : p0[i];
+            p0[i] = ((v0 + p1[i]) + p2[i]) + p3[i];
         }
     };
 
@@ -1115,7 +1258,7 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
                 launch_d2h_f32(step + 1);
             }
 
-            avx_sum_f32_slice(h_slots[cur], nf);
+            avx_sum_f32_slice(h_slots[cur], nf, t0);
             host_barrier();
 
             HF_CUDA_CHECK(cudaMemcpyAsync(d_out + static_cast<size_t>(t0) * kHidden, h_slots[cur][0],
@@ -1142,7 +1285,7 @@ void Dsv41Tp4Comm::allreduce_large_host_f32(
         HF_CUDA_CHECK(cudaStreamSynchronize(stream));
         host_barrier();
 
-        avx_sum_f32_slice(h_r, nf);
+        avx_sum_f32_slice(h_r, nf, t0);
         host_barrier();
 
         HF_CUDA_CHECK(cudaMemcpyAsync(d_out + static_cast<size_t>(t0) * kHidden, h_r[0],
@@ -1300,20 +1443,63 @@ void Dsv41Tp4Comm::argmax_sharded_f32(
 void Dsv41Tp4Comm::argmax_markov_sharded_f32(
     int rank, const void* d_markov_w2_f16, const void* d_m1_f16, const float* d_base_logits,
     int local_vocab, int vocab_offset, int markov_rank,
-    void* d_pair_scratch, int32_t* d_out_gid, float* d_out_val, cudaStream_t stream
+    void* d_pair_scratch, int32_t* d_out_gid, float* d_out_val, cudaStream_t stream,
+    int32_t* d_out_gid2
 ) {
-    if (local_vocab <= 0 || markov_rank != 128) return;
+    argmax_markov_batch_sharded_f32(
+        rank, d_markov_w2_f16, d_m1_f16, d_base_logits,
+        1, local_vocab, local_vocab, vocab_offset, markov_rank,
+        d_pair_scratch, d_out_gid, d_out_val, stream, d_out_gid2);
+}
+
+void Dsv41Tp4Comm::argmax_markov_batch_sharded_f32(
+    int rank, const void* d_markov_w2_f16, const void* d_m1_f16, const float* d_base_logits,
+    int B_rows, int base_row_stride, int local_vocab, int vocab_offset, int markov_rank,
+    void* d_pair_scratch, int32_t* d_out_gid, float* d_out_val, cudaStream_t stream,
+    int32_t* d_out_gid2
+) {
+    if (local_vocab <= 0 || B_rows <= 0 || (markov_rank != 128 && markov_rank != 256)) return;
     constexpr int kBlocks = 64;
-    auto* scratch_pairs = reinterpret_cast<Tp4ArgmaxPair*>(d_pair_scratch);
-    k_dsv41_tp4_markov_block_argmax<<<kBlocks, 256, 0, stream>>>(
-        reinterpret_cast<const half*>(d_markov_w2_f16),
-        reinterpret_cast<const half*>(d_m1_f16),
-        d_base_logits, local_vocab, vocab_offset, scratch_pairs);
+    const bool want_top2 = (d_out_gid2 != nullptr);
+    const int max_b_chunk = want_top2 ? (kMaxArgmaxTokens / 2) : kMaxArgmaxTokens;
     uint8_t* base = static_cast<uint8_t*>(d_base_[rank]);
     auto* flags = reinterpret_cast<Tp4FlagSlot*>(base + off_flags_);
     auto* pairs = reinterpret_cast<Tp4ArgmaxPair*>(base + off_argmax_);
-    k_dsv41_tp4_reduce_pairs_argmax<<<kMaxCtas, 256, 0, stream>>>(
-        rank, scratch_pairs, kBlocks, pairs, flags, d_cta_seq_[rank], d_out_gid, d_out_val);
+    const auto* w2_h = reinterpret_cast<const half*>(d_markov_w2_f16);
+    const auto* m1_h = reinterpret_cast<const half*>(d_m1_f16);
+
+    for (int b0 = 0; b0 < B_rows; b0 += max_b_chunk) {
+        const int bc = std::min(max_b_chunk, B_rows - b0);
+        const half*  m1_sub = m1_h + static_cast<size_t>(b0) * markov_rank;
+        const float* lg_sub = d_base_logits + static_cast<size_t>(b0) * base_row_stride;
+        int32_t* g1_sub = d_out_gid  ? (d_out_gid  + b0) : nullptr;
+        float*   v1_sub = d_out_val  ? (d_out_val  + b0) : nullptr;
+        int32_t* g2_sub = d_out_gid2 ? (d_out_gid2 + b0) : nullptr;
+        dim3 s1_grid(kBlocks, bc);
+        if (want_top2) {
+            auto* scr2 = reinterpret_cast<Tp4Top2Pair*>(d_pair_scratch);
+            if (markov_rank == 256) {
+                k_dsv41_tp4_markov_block_argmax<256, true><<<s1_grid, 256, 0, stream>>>(
+                    w2_h, m1_sub, lg_sub, bc, base_row_stride, local_vocab, vocab_offset, nullptr, scr2);
+            } else {
+                k_dsv41_tp4_markov_block_argmax<128, true><<<s1_grid, 256, 0, stream>>>(
+                    w2_h, m1_sub, lg_sub, bc, base_row_stride, local_vocab, vocab_offset, nullptr, scr2);
+            }
+            k_dsv41_tp4_reduce_pairs_argmax<true><<<kMaxCtas, 256, 0, stream>>>(
+                rank, nullptr, scr2, bc, kBlocks, pairs, flags, d_cta_seq_[rank], g1_sub, v1_sub, g2_sub);
+        } else {
+            auto* scr1 = reinterpret_cast<Tp4ArgmaxPair*>(d_pair_scratch);
+            if (markov_rank == 256) {
+                k_dsv41_tp4_markov_block_argmax<256, false><<<s1_grid, 256, 0, stream>>>(
+                    w2_h, m1_sub, lg_sub, bc, base_row_stride, local_vocab, vocab_offset, scr1, nullptr);
+            } else {
+                k_dsv41_tp4_markov_block_argmax<128, false><<<s1_grid, 256, 0, stream>>>(
+                    w2_h, m1_sub, lg_sub, bc, base_row_stride, local_vocab, vocab_offset, scr1, nullptr);
+            }
+            k_dsv41_tp4_reduce_pairs_argmax<false><<<kMaxCtas, 256, 0, stream>>>(
+                rank, scr1, nullptr, bc, kBlocks, pairs, flags, d_cta_seq_[rank], g1_sub, v1_sub, nullptr);
+        }
+    }
 }
 
 } // namespace dsv41

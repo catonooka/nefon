@@ -19,9 +19,9 @@ public:
     static constexpr int kRanks = 4;
     static constexpr int kSlots = 16;          // power of 2; >= 4 guarantees zero overwrite race
     static constexpr int kMaxCtas = 20;        // 20 * 256 = 5120 (H)
-    static constexpr int kMaxTokensFast = 32;  // zero-sync mapped fast path for ragged batched decode/verify
+    static constexpr int kMaxTokensFast = 64;  // zero-sync mapped fast path for ragged batched decode/verify
     static constexpr int kHidden = 5120;
-    static constexpr int kMaxArgmaxTokens = 32;
+    static constexpr int kMaxArgmaxTokens = 64;
 
     Dsv41Tp4Comm() = default;
     ~Dsv41Tp4Comm() { release(); }
@@ -46,14 +46,16 @@ public:
     void allreduce_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream,
                        const float* d_extra_in = nullptr);
 
-    // Fused AllReduce + HyperConnection post-residual update:
+    // Fused AllReduce + HyperConnection post-residual update (+ optional d_copy_pre_src->d_copy_pre_dst fusion):
     //   y[t, d] = sum_r d_in_r[t, d] (+ d_extra_in[t, d] on rank 0 if non-null, e.g. mapped host CPU-cold sum)
     //   h[t, s, d] = post[t, s] * y[t, d] + sum_k comb[t, k, s] * h[t, k, d]
     void allreduce_hc_post_f32(
         int rank, const float* d_in, float* d_h,
         const float* d_post, const float* d_comb,
         int T, int hc, cudaStream_t stream,
-        const float* d_extra_in = nullptr
+        const float* d_extra_in = nullptr,
+        const float* d_copy_pre_src = nullptr,
+        float* d_copy_pre_dst = nullptr
     );
 
     // Fast broadcast of arbitrary float buffer (n_floats <= kMaxTokensFast * 4 * kHidden) from src_rank to all ranks.
@@ -71,7 +73,8 @@ public:
     // When h2d_stream != nullptr (distinct from stream) and BF16 is enabled for T >= 1024, pipelines
     // D2H of tile k+1 on `stream` concurrently with AVX2 sum + H2D of tile k on `h2d_stream` (full-duplex PCIe).
     void allreduce_large_host_f32(int rank, const float* d_in, float* d_out, int T, cudaStream_t stream,
-                                  void* d_bf16_scratch = nullptr, cudaStream_t h2d_stream = nullptr);
+                                  void* d_bf16_scratch = nullptr, cudaStream_t h2d_stream = nullptr,
+                                  const float* h_extra_cpu = nullptr);
     void broadcast_large_host_f32(int rank, int src_rank, const float* d_src, float* d_dst, int n_floats, cudaStream_t stream);
     void allgather_large_host_bytes(int rank, const void* d_src, void* d_dst,
                                     const size_t rank_offs[kRanks], const size_t rank_bytes[kRanks],
@@ -84,12 +87,21 @@ public:
         int32_t* d_out_gid, float* d_out_val, cudaStream_t stream
     );
 
-    // Fused 64-CTA parallel DSpark Markov-dot + logit-add + TP4 sharded argmax for T=1 (mr==128).
-    // Eliminates cuBLAS N=1 GEMV + k_tp4_add_f32 + 1-CTA argmax bottleneck (reuses `d_pair_scratch` >= 512 B).
+    // Fused 64-CTA parallel DSpark Markov-dot + logit-add + TP4 sharded argmax (supports mr==128 AND mr==256!).
+    // Eliminates cuBLAS GEMV + k_tp4_add_f32 + 1-CTA argmax bottleneck (reuses `d_pair_scratch`).
     void argmax_markov_sharded_f32(
         int rank, const void* d_markov_w2_f16, const void* d_m1_f16, const float* d_base_logits,
         int local_vocab, int vocab_offset, int markov_rank,
-        void* d_pair_scratch, int32_t* d_out_gid, float* d_out_val, cudaStream_t stream
+        void* d_pair_scratch, int32_t* d_out_gid, float* d_out_val, cudaStream_t stream,
+        int32_t* d_out_gid2 = nullptr
+    );
+
+    // Batched B_rows variant of argmax_markov_sharded_f32 (supports mr==128 and mr==256, strided base_logits!).
+    void argmax_markov_batch_sharded_f32(
+        int rank, const void* d_markov_w2_f16, const void* d_m1_f16, const float* d_base_logits,
+        int B_rows, int base_row_stride, int local_vocab, int vocab_offset, int markov_rank,
+        void* d_pair_scratch, int32_t* d_out_gid, float* d_out_val, cudaStream_t stream,
+        int32_t* d_out_gid2 = nullptr
     );
 
 private:
@@ -98,7 +110,7 @@ private:
     bool ar_bf16_ = false;
     bool ar_int16_ = false;
     bool ar_large_bf16_ = false;
-    int  ar_2shot_min_t_ = 2; // Asymmetric Fast-Rank 2-Shot FP32 AR for T >= min_t (0 = disabled)
+    int  ar_2shot_min_t_ = 4; // Asymmetric Fast-Rank 2-Shot FP32 AR for T >= min_t (0 = disabled)
     int gpus_[kRanks] = {};
     size_t host_bytes_ = 0;
     void* h_base_ = nullptr;

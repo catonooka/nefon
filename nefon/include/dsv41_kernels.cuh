@@ -167,9 +167,9 @@ private:
 
 // Persistent per-device scratch & cuBLAS handles (zero runtime allocation inside layer loop).
 
-// Zero-sync GPU-resident MoE routing plan & miss packet (for T <= 32 ragged decode/verify).
+// Zero-sync GPU-resident MoE routing plan & miss packet (for T <= 64 ragged decode/verify).
 struct Dsv41DevMoePlan {
-    static constexpr int kMaxRoutes = 192;      // T <= 32, top_k <= 6
+    static constexpr int kMaxRoutes = 384;      // T <= 64, top_k <= 6
     static constexpr int kLegacyRoutes = 48;    // legacy bucket path (T <= 8 only)
     static constexpr int kNumBuckets = 4;       // M = 1, 2, 4, 8
     Exl3FlatMoeOp  flat_op;                     // flat-CSR variable-M fused descriptor (0 dummy padding)
@@ -183,7 +183,7 @@ struct Dsv41DevMoePlan {
 };
 
 struct Dsv41DevMoeMiss {
-    static constexpr int kMaxRoutes = 192;
+    static constexpr int kMaxRoutes = 384;
     int32_t  miss_cnt;
     uint32_t n_vram_hit;
     uint32_t n_lru_hit;
@@ -259,7 +259,7 @@ struct Dsv41DeviceWorkspace {
     uint64_t stat_pg_hits = 0;
     int      pg_issued_layer = -1;
     int      pg_issued_cnt = 0;
-    int      pg_issued_exp[16] = {};
+    int      pg_issued_exp[32] = {};
     uint64_t stat_ghost_skipped = 0;
     uint32_t step_dirty_mask = 0;
     int32_t  last_exact_prefix = 999;
@@ -272,10 +272,10 @@ struct Dsv41DeviceWorkspace {
     Dsv41DevMoePlan* d_moe_plan = nullptr;
     Dsv41DevMoeMiss* d_moe_miss = nullptr;
     Dsv41DevMoeMiss* h_moe_miss = nullptr;        // pinned
-    int32_t*         d_pg_idx = nullptr;          // [64]
-    float*           d_pg_w = nullptr;            // [64]
-    int32_t*         h_pg_idx = nullptr;          // pinned [64]
-    float*           h_pg_w = nullptr;            // pinned [64]
+    int32_t*         d_pg_idx = nullptr;          // [384]
+    float*           d_pg_w = nullptr;            // [384]
+    int32_t*         h_pg_idx = nullptr;          // pinned [384]
+    float*           h_pg_w = nullptr;            // pinned [384]
     int32_t*         d_exact_prefix = nullptr;    // [1] constant addr for CUDA-Graph-safe ghost-cold gating
     int32_t*         h_exact_prefix = nullptr;    // pinned [1]
     struct TailSkipCfg {
@@ -760,7 +760,7 @@ void launch_dsv41_moe_pregate_issue(
 // ============================================================================
 // Ragged Batched Speculative Decode Kernels (M_tot <= 32, B <= 16, Paged FP4 KV)
 // ============================================================================
-static constexpr int kDsv41RaggedMaxRows   = 32;
+static constexpr int kDsv41RaggedMaxRows   = 64;
 static constexpr int kDsv41RaggedMaxSlots  = 16;
 static constexpr int kDsv41RaggedMaxLayers = 40;
 
@@ -847,6 +847,18 @@ void launch_dsv41_ragged_sparse_attn_splitk(
     float* d_out_f32,             // [M, H, D]
     float* d_split_scratch,
     cudaStream_t stream
+);
+
+void launch_dsv41_zarc_prune_fp4(
+    const float* d_q_f32, const uint8_t* d_q_codes, const uint8_t* d_q_scales,
+    const float* d_w, const uint8_t* d_ik_codes, const uint8_t* d_ik_scales,
+    const half* d_ik_bmin, const half* d_ik_bmax,
+    int t_base, int tb, int clen, int pos0, int ratio,
+    int index_topk, float w_scale,
+    float* d_ub_scratch, uint32_t* d_rscr,
+    int32_t* d_warm_blks, float* d_warm_scores,
+    uint8_t* d_surv_mask, int mask_stride,
+    cudaStream_t stream, const int32_t* d_page_table = nullptr, int page_k0 = 0
 );
 
 } // namespace dsv41

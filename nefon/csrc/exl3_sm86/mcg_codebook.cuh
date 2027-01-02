@@ -1124,6 +1124,54 @@ __device__ __forceinline__ void dq8_mul1_3bit_shfl_mma_a(
     dq8_mul1_3bit_reg_mma_a(u0, u1, m3.s2, a0, a1, a2, a3);
 }
 
+// Precomputed lane metadata for coalesced single-load 2.5-bit EXL3 decode (K_BITS=25, K2=5, KA=2, NW=20, span=24).
+// Lanes 0..19 load all 20 u32 words (80 B) of the 16x16 tile in 1 coalesced warp load; 4 register shuffles unpack all 8 weights
+// bit-for-bit identically to dq8_exl3_kbit_ldg_mma_a<25, false> with 4x fewer L1TEX loads!
+struct Dq25LaneMeta {
+    int off_hi0, off_lo0, sh0;
+    int off_hi1, off_lo1, sh1;
+    __device__ __forceinline__ explicit Dq25LaneMeta(int lane_id) {
+        constexpr int NW = 20;
+        const int e7 = (lane_id * 4 + 4) * 5 + 128 * 5;
+        const int e0 = e7 - 10;
+        const int hi0 = (e0 - 1) >> 5;
+        const int lo0 = (e0 - 24) >> 5;
+        off_hi0 = hi0 % NW;
+        off_lo0 = lo0 % NW;
+        sh0 = ((hi0 + 1) << 5) - e0;
+        const int hi1 = (e7 - 1) >> 5;
+        const int lo1 = (e7 - 24) >> 5;
+        off_hi1 = hi1 % NW;
+        off_lo1 = lo1 % NW;
+        sh1 = ((hi1 + 1) << 5) - e7;
+    }
+};
+
+__device__ __forceinline__ void dq8_mul1_25bit_shfl_mma_a(
+    uint32_t w_lane, const Dq25LaneMeta& m25,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3
+) {
+    const uint32_t u_hi0 = __shfl_sync(0xFFFFFFFFu, w_lane, m25.off_hi0);
+    const uint32_t u_lo0 = __shfl_sync(0xFFFFFFFFu, w_lane, m25.off_lo0);
+    const uint32_t u_hi1 = __shfl_sync(0xFFFFFFFFu, w_lane, m25.off_hi1);
+    const uint32_t u_lo1 = __shfl_sync(0xFFFFFFFFu, w_lane, m25.off_lo1);
+#if defined(__HIP_PLATFORM_AMD__)
+    const uint32_t x0 = __builtin_amdgcn_alignbit(u_lo0, u_hi0, static_cast<uint32_t>(m25.sh0));
+    const uint32_t x1 = __builtin_amdgcn_alignbit(u_lo1, u_hi1, static_cast<uint32_t>(m25.sh1));
+#else
+    const uint32_t x0 = fsh_u32(u_hi0, u_lo0, m25.sh0);
+    const uint32_t x1 = fsh_u32(u_hi1, u_lo1, m25.sh1);
+#endif
+    half2 f00 = decode_mul1_2(x0 >> 8, x0 >> 5);
+    half2 f01 = decode_mul1_2(x0 >> 3, x0);
+    half2 f10 = decode_mul1_2(x1 >> 8, x1 >> 5);
+    half2 f11 = decode_mul1_2(x1 >> 3, x1);
+    a0 = *reinterpret_cast<const uint32_t*>(&f00);
+    a1 = *reinterpret_cast<const uint32_t*>(&f10);
+    a2 = *reinterpret_cast<const uint32_t*>(&f01);
+    a3 = *reinterpret_cast<const uint32_t*>(&f11);
+}
+
 template <int K_BITS>
 __device__ __forceinline__ void dq8_exl3_kbit_ldg_mma_a_rt(
     const uint32_t* __restrict__ tile_ptr,

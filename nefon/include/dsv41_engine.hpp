@@ -310,7 +310,8 @@ public:
     void get_slot_token_history(int slot, std::vector<int32_t>& out) const;
     void dspark_draft_batch_tp4(
         const int* slots, const int32_t* prev_toks, int B_ds,
-        std::vector<int32_t>* out_tokens, std::vector<float>* out_confs
+        std::vector<int32_t>* out_tokens, std::vector<float>* out_confs,
+        int max_draft_k = 5
     );
     // 3-Branch 8-Node lossless DSpark Markov Tree drafter for solo B=1 decode (<0.15ms extra Markov GEMV).
     void dspark_draft_tree_tp4(
@@ -356,6 +357,8 @@ public:
     void set_tp4_ar_bf16(bool v) { if (tp4_comm_.ar_bf16() != v) { tp4_comm_.set_ar_bf16(v); invalidate_tp4_graphs(); } }
     bool tp4_ar_int16() const { return tp4_comm_.ar_int16(); }
     void set_tp4_ar_int16(bool v) { if (tp4_comm_.ar_int16() != v) { tp4_comm_.set_ar_int16(v); invalidate_tp4_graphs(); } }
+    int  tp4_ar_2shot_min_t() const { return tp4_comm_.ar_2shot_min_t(); }
+    void set_tp4_ar_2shot_min_t(int m) { if (tp4_comm_.ar_2shot_min_t() != m) { tp4_comm_.set_ar_2shot_min_t(m); invalidate_tp4_graphs(); } }
     int ghost_cold_mode() const { return ghost_cold_mode_; }
     void set_ghost_cold_mode(int m) { ghost_cold_mode_ = m; }
     float cpu_cold_ratio() const { return cpu_cold_ratio_; }
@@ -668,11 +671,11 @@ private:
     float** d_ring_ptrs_[4] = {};
     float** d_bak_ptrs_[4] = {};
 
-    static constexpr int kMaxEgPrefetch = 32;
+    static constexpr int kMaxEgPrefetch = 64;
     Dsv41RaggedMeta* h_ragged_meta_pin_[4] = {};
     int32_t*         h_ragged_keep_pin_ = nullptr;
-    half*            h_x_cpu_f16_ = nullptr;  // pinned [32, H] D2H MoE input for CPU cold pool
-    float*           h_y_cpu_f32_ = nullptr;  // pinned+mapped [32, H] CPU cold-expert partial sum
+    half*            h_x_cpu_f16_ = nullptr;  // pinned [64, H] D2H MoE input for CPU cold pool
+    float*           h_y_cpu_f32_ = nullptr;  // pinned+mapped [64, H] CPU cold-expert partial sum
     float*           d_y_cpu_mapped_ = nullptr; // GPU-0 zero-copy mapped ptr into h_y_cpu_f32_
     half*            h_x_pf_f16_ = nullptr;   // lazily allocated pinned [h_pf_cpu_cap_t_, H] for NEF-06 hybrid prefill
     float*           h_y_pf_f32_ = nullptr;   // lazily allocated pinned [h_pf_cpu_cap_t_, H] for NEF-06 hybrid prefill
@@ -693,7 +696,7 @@ private:
     };
     static constexpr int kGraphMaxL = 48;
     static constexpr int kGraphMaxT = 8;
-    static constexpr int kGraphBuckets = 12; // {1,2,3,4,5,6,7,8,12,16,24,32}
+    static constexpr int kGraphBuckets = 14; // {1,2,3,4,5,6,7,8,12,16,24,32,48,64}
     struct Tp4RankGraphs {
         Tp4GraphSlot attn_pre[kGraphMaxL][kGraphBuckets][2];
         Tp4GraphSlot attn_post[kGraphMaxL][kGraphBuckets];
