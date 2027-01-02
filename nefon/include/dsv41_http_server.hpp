@@ -127,7 +127,7 @@ private:
     std::atomic<bool> yield_flag_{false};
     std::atomic<int> active_batch_{0};
     std::atomic<bool> dspark_tree_enabled_{false};
-    std::atomic<int> tree_max_nodes_{8};
+    std::atomic<int> tree_max_nodes_{6};
     std::atomic<int> widecopy_max_k_{31};
     std::atomic<int> max_ragged_m_{48};
     void start_batch_loop();

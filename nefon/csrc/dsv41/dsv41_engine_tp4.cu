@@ -4323,7 +4323,7 @@ void Dsv41Engine::dspark_draft_tree_tp4(
 
     const int32_t eos_id = tokenizer_.eos_token_id();
     const int cap_nodes = std::min(8, max_nodes);
-    float cum_th = (dspark_cum_th_ >= 0.0f) ? dspark_cum_th_ : 0.18f;
+    float cum_th = (dspark_cum_th_ >= 0.0f) ? dspark_cum_th_ : 0.22f;
     if (dspark_cum_th_ < 0.0f) {
         if (const char* cm = std::getenv("NEFON_DSV41_DSPARK_CUM"); cm && cm[0] != '\0') {
             cum_th = std::clamp(static_cast<float>(std::atof(cm)), 0.0f, 1.0f);
